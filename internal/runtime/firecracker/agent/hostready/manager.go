@@ -2,6 +2,7 @@ package hostready
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -20,6 +21,13 @@ const DefaultInterval = 5 * time.Minute
 // failed readiness pass so a node whose daemon recovers shortly after a
 // timeout is relabeled promptly instead of waiting the full DefaultInterval.
 const DefaultFailureRetryInterval = 15 * time.Second
+
+// DefaultVolumeStoreCheckTimeout bounds each volumeStore admission check so a
+// stalled hard-mounted NFS call or .init.lock wait cannot freeze host readiness
+// convergence or leave fast-sandbox.io/volume-store-ready stale.
+const DefaultVolumeStoreCheckTimeout = 15 * time.Second
+
+const reasonVolumeStoreCheckTimedOut = "VolumeStoreCheckTimedOut"
 
 // Settings is the mutable subset of the manager configuration, re-read
 // before every pass (a mounted ConfigMap file can retune the thresholds,
@@ -46,6 +54,9 @@ type ManagerConfig struct {
 	VolumeStore *VolumeStoreConfig
 	// VolumeStoreDeps overrides volumeStore observations/backend assembly (tests).
 	VolumeStoreDeps VolumeStoreDeps
+	// VolumeStoreCheckTimeout bounds how long pass waits for a single
+	// volumeStore check (0 = DefaultVolumeStoreCheckTimeout).
+	VolumeStoreCheckTimeout time.Duration
 	// Interval is the recheck cadence (0 = DefaultInterval).
 	Interval time.Duration
 	// FailureRetryInterval is the recheck cadence after a failed pass
@@ -75,7 +86,18 @@ type Manager struct {
 	mu              sync.RWMutex
 	last            *Report
 	lastVolumeStore VolumeStoreReport
+	vsFlight        *volumeStoreFlight
 	checked         time.Time
+}
+
+type volumeStoreFlight struct {
+	key    string
+	done   chan VolumeStoreReport
+	cancel context.CancelFunc
+}
+
+func volumeStoreConfigKey(cfg VolumeStoreConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%t|%s|%v", cfg.MountPath, cfg.Driver, cfg.DeliveryMode, cfg.AllowRootDevice, cfg.StateRoot, cfg.SeedSizes)
 }
 
 // NewManager assembles the readiness manager.
@@ -186,7 +208,7 @@ func (m *Manager) pass(ctx context.Context) bool {
 		if vsCfg.StateRoot == "" {
 			vsCfg.StateRoot = m.current.Check.StateRoot
 		}
-		volumeStoreReport = CheckVolumeStoreMount(ctx, vsCfg, m.config.VolumeStoreDeps)
+		volumeStoreReport = m.runVolumeStoreCheck(ctx, vsCfg)
 		volumeStoreHealthy = volumeStoreReport.Ready
 		readyVal := volumeStoreReport.Ready
 		volumeStoreReady = &readyVal
@@ -196,6 +218,7 @@ func (m *Manager) pass(ctx context.Context) bool {
 			klog.Warningf("volume store readiness check degraded: driver=%s reason=%s message=%s", volumeStoreReport.Driver, volumeStoreReport.Reason, volumeStoreReport.Message)
 		}
 	} else {
+		m.cancelVolumeStoreFlight()
 		m.mu.RLock()
 		wasConfigured := m.lastVolumeStore.Configured
 		m.mu.RUnlock()
@@ -240,6 +263,113 @@ func (m *Manager) VolumeStoreSnapshot() VolumeStoreReport {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.lastVolumeStore
+}
+
+func (m *Manager) volumeStoreTimeout() time.Duration {
+	if m.config.VolumeStoreCheckTimeout > 0 {
+		return m.config.VolumeStoreCheckTimeout
+	}
+	return DefaultVolumeStoreCheckTimeout
+}
+
+func (m *Manager) cancelVolumeStoreFlight() {
+	m.mu.Lock()
+	flight := m.vsFlight
+	m.mu.Unlock()
+	if flight != nil {
+		flight.cancel()
+	}
+}
+
+func (m *Manager) finishVolumeStoreFlight(flight *volumeStoreFlight) {
+	m.mu.Lock()
+	if m.vsFlight == flight {
+		m.vsFlight = nil
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) checkInFlightVolumeStore(key string) (VolumeStoreReport, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	flight := m.vsFlight
+	if flight == nil {
+		return VolumeStoreReport{}, false
+	}
+	select {
+	case rep := <-flight.done:
+		m.vsFlight = nil
+		if flight.key == key {
+			return rep, true
+		}
+		return VolumeStoreReport{}, false
+	default:
+		return VolumeStoreReport{
+			Configured: true,
+			Ready:      false,
+			Reason:     reasonVolumeStoreCheckTimedOut,
+			Message:    "previous volume store check is still blocked",
+		}, true
+	}
+}
+
+// runVolumeStoreCheck executes CheckVolumeStoreMount under a bounded deadline
+// and single-flight guard. Uninterruptible kernel calls (such as a hung
+// hard-mounted NFS syscall) therefore time out cleanly without leaking
+// goroutines or blocking FirecrackerReady publication.
+func (m *Manager) runVolumeStoreCheck(ctx context.Context, cfg VolumeStoreConfig) VolumeStoreReport {
+	key := volumeStoreConfigKey(cfg)
+	if rep, handled := m.checkInFlightVolumeStore(key); handled {
+		return rep
+	}
+
+	timeout := m.volumeStoreTimeout()
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	flight := &volumeStoreFlight{
+		key:    key,
+		done:   make(chan VolumeStoreReport, 1),
+		cancel: cancel,
+	}
+	m.mu.Lock()
+	if m.vsFlight != nil {
+		m.mu.Unlock()
+		cancel()
+		return VolumeStoreReport{
+			Configured: true,
+			Ready:      false,
+			Reason:     reasonVolumeStoreCheckTimedOut,
+			Message:    "previous volume store check is still blocked",
+		}
+	}
+	m.vsFlight = flight
+	m.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		rep := CheckVolumeStoreMount(checkCtx, cfg, m.config.VolumeStoreDeps)
+		flight.done <- rep
+		m.finishVolumeStoreFlight(flight)
+	}()
+
+	select {
+	case rep := <-flight.done:
+		m.finishVolumeStoreFlight(flight)
+		return rep
+	case <-checkCtx.Done():
+		cancel()
+		select {
+		case rep := <-flight.done:
+			m.finishVolumeStoreFlight(flight)
+			return rep
+		default:
+			return VolumeStoreReport{
+				Configured: true,
+				Ready:      false,
+				Reason:     reasonVolumeStoreCheckTimedOut,
+				Message:    fmt.Sprintf("volume store check timed out after %s: %v", timeout, checkCtx.Err()),
+			}
+		}
+	}
 }
 
 // Snapshot returns the last report and whether one has completed.

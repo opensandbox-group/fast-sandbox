@@ -392,3 +392,74 @@ func TestManagerWithdrawsVolumeStoreLabelWhenUnconfiguredByHotReload(t *testing.
 	assert.Equal(t, "true", client.node.Labels[LabelFirecrackerNode])
 	assert.False(t, manager.VolumeStoreSnapshot().Configured)
 }
+
+func TestManagerIsolatesBlockedVolumeStoreCheckAndWithdrawsLabel(t *testing.T) {
+	assetsDir := filepath.Join(t.TempDir(), "fc")
+	require.NoError(t, os.MkdirAll(assetsDir, 0o755))
+	fake, _ := healthyProbes(t)
+	client := &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}
+
+	var calls atomic.Int32
+	var shouldBlock atomic.Bool
+	blockCh := make(chan struct{})
+
+	manager := NewManager(ManagerConfig{
+		NodeName:                "node-1",
+		Client:                  client,
+		Check:                   CheckConfig{StateRoot: t.TempDir(), AssetsDir: assetsDir},
+		Assets:                  &AssetConfig{Dir: assetsDir, ReleaseBase: "http://127.0.0.1:1", VerifyBinary: func(string) error { return nil }},
+		Probes:                  fake.probes(assetsDir),
+		VolumeStoreCheckTimeout: 50 * time.Millisecond,
+		VolumeStore: &VolumeStoreConfig{
+			MountPath:       t.TempDir(),
+			Driver:          "posix",
+			AllowRootDevice: true,
+		},
+		VolumeStoreDeps: VolumeStoreDeps{
+			StatFS: func(string) (int64, error) { return 0x58465342, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				calls.Add(1)
+				if shouldBlock.Load() {
+					// Simulate an uninterruptible kernel NFS call ignoring ctx cancellation.
+					<-blockCh
+				}
+				drv := drivertest.NewFakeBlockDriver(nil)
+				return drv.Assembled(), volumecontract.CapabilityReport{
+					Driver: volumecatalog.DriverKindPOSIX,
+					State:  volumecontract.CapabilityReady,
+					Reason: "Ready",
+				}, nil
+			},
+		},
+	})
+
+	// Pass 1: healthy -> both labels published.
+	require.True(t, manager.pass(context.Background()))
+	assert.Equal(t, "true", client.node.Labels[LabelFirecrackerNode])
+	assert.Equal(t, "true", client.node.Labels[LabelVolumeStoreReady])
+
+	// Pass 2: blocked storage check times out promptly without blocking host readiness.
+	shouldBlock.Store(true)
+	start := time.Now()
+	require.False(t, manager.pass(context.Background()))
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, "true", client.node.Labels[LabelFirecrackerNode])
+	_, hasVS := client.node.Labels[LabelVolumeStoreReady]
+	assert.False(t, hasVS, "volume-store-ready must be withdrawn on timeout")
+	report, ok := manager.Snapshot()
+	require.True(t, ok)
+	assert.True(t, report.Ready, "FirecrackerReady must remain true while storage is blocked")
+	assert.Equal(t, "VolumeStoreCheckTimedOut", manager.VolumeStoreSnapshot().Reason)
+
+	// Pass 3 while still blocked must not spawn a second goroutine.
+	callsDuringBlock := calls.Load()
+	require.False(t, manager.pass(context.Background()))
+	assert.Equal(t, callsDuringBlock, calls.Load(), "single-flight must prevent goroutine pile-up")
+
+	// Unblock storage and verify subsequent pass recovers cleanly.
+	shouldBlock.Store(false)
+	close(blockCh)
+	require.Eventually(t, func() bool {
+		return manager.pass(context.Background()) && client.node.Labels[LabelVolumeStoreReady] == "true"
+	}, 2*time.Second, 10*time.Millisecond)
+}
