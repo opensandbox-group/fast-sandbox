@@ -238,10 +238,17 @@ func (t *VolumeClaimTracker) RegisterInformer(ctx context.Context, c ctrlcache.C
 				t.SyncSandbox(sb)
 			}
 		},
-		UpdateFunc: func(_, newObj any) {
-			if sb := sandboxFromEvent(newObj); sb != nil {
-				t.SyncSandbox(sb)
+		UpdateFunc: func(oldObj, newObj any) {
+			sb := sandboxFromEvent(newObj)
+			if sb == nil {
+				return
 			}
+			// A delete and re-create under the same name can arrive as one
+			// update after a relist; the old UID gets no DeleteFunc call.
+			if old := sandboxFromEvent(oldObj); old != nil && old.UID != sb.UID {
+				t.Release(old.Namespace, old.Name, old.UID)
+			}
+			t.SyncSandbox(sb)
 		},
 		DeleteFunc: func(obj any) {
 			if sb := sandboxFromEvent(obj); sb != nil {
