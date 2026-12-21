@@ -1360,6 +1360,43 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		}
 	})
 
+	t.Run("freeze_fails_closed_on_occluded_writable_volume_after_restart", func(t *testing.T) {
+		// Helper restarted with no Tier-1 handles; /dev/vdb's only mount is
+		// occluded by a tmpfs overmount while /dev/vdc is visible. Freeze must
+		// fail closed without freezing /dev/vdc.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/a rw - ext4 /dev/vdb rw,commit=30",
+			"21 20 0:30 / /mnt/a rw - tmpfs tmpfs rw",
+			"22 10 254:32 / /mnt/b rw - ext4 /dev/vdc rw,commit=30",
+		)
+		out := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-occ-rw")
+		if !strings.Contains(out.Error, "occluded") || !strings.Contains(out.Error, "/dev/vdb") {
+			t.Fatalf("expected occluded writable volume freeze error, got %q", out.Error)
+		}
+		if len(h.freezes) != 0 {
+			t.Fatalf("freeze must fail before freezing any volume when an occluded writable volume has no handle, got freezes=%v", h.freezes)
+		}
+
+		// Occluded read-only volume does not need FIFREEZE and must not block freeze.
+		hRO := newVolHarness(t)
+		hRO.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hRO.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		hRO.setMountInfo(t,
+			"20 10 254:16 / /mnt/a ro - ext4 /dev/vdb ro,noload",
+			"21 20 0:30 / /mnt/a rw - tmpfs tmpfs rw",
+			"22 10 254:32 / /mnt/b rw - ext4 /dev/vdc rw,commit=30",
+		)
+		if out := hRO.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-occ-ro"); out.Error != "" || len(hRO.freezes) != 1 {
+			t.Fatalf("occluded read-only volume must not block freeze: err=%q freezes=%v", out.Error, hRO.freezes)
+		}
+		if out := hRO.callQuiesceOp(VolumeQuiesceThaw, 0, "op-occ-ro"); out.Error != "" {
+			t.Fatalf("thaw after occluded RO freeze: %s", out.Error)
+		}
+	})
+
 	t.Run("mountinfo_nbsp_and_nonblocking_capabilities_during_volume_op", func(t *testing.T) {
 		entries := parseMountInfo([]byte("20 10 254:16 /sub\u00a0dir /mnt/a\u00a0-\u00a0b ro - ext4 /dev/vdb ro,noload\n"))
 		if len(entries) != 1 || entries[0].root != "/sub\u00a0dir" || entries[0].mountPoint != "/mnt/a\u00a0-\u00a0b" || entries[0].mountOpts != "ro" {

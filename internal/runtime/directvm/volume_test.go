@@ -1712,15 +1712,19 @@ func TestCoordinatorPrepareResumeLeakRePausesFailedClaimAndRetainsOwnershipOnErr
 	_, stillExists := h.store.get(id2.SandboxUID)
 	require.True(t, stillExists, "Preparing record must be retained when re-pausing leaked PrepareResume claim fails")
 
-	// Once storage recovers, Recover re-pauses ws-leak-1 and forgets the Preparing record.
+	// Once storage recovers, retrying via DeleteSandbox (Fastlet's
+	// cleanupFailedCreate path) re-pauses ws-leak-1 without calling Release
+	// and forgets the Preparing record cleanly.
 	volDriver.mu.Lock()
 	delete(volDriver.recoverErr, "ws-leak-1")
 	delete(volDriver.prepareResumeLeak, "ws-leak-1")
 	volDriver.mu.Unlock()
-	_, err = h.coord.Recover(context.Background())
-	require.NoError(t, err)
+	require.NoError(t, h.coord.DeleteSandbox(context.Background(), id2))
 	_, stillExists = h.store.get(id2.SandboxUID)
 	assert.False(t, stillExists)
+	volDriver.mu.Lock()
+	assert.Empty(t, volDriver.releaseCalls, "DeleteSandbox retry of Preparing checkpoint resume must not call Release")
+	volDriver.mu.Unlock()
 
 	// Case 2: ws-leak-1 leaks again, rollback succeeds immediately -> both
 	// claims are re-paused, record forgotten, and attempt 3 resumes cleanly.

@@ -42,10 +42,10 @@ func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int
 	}
 }
 
-func (v *volumeState) rehydrateLocked() error {
+func (v *volumeState) rehydrateLocked() ([]mountInfoEntry, error) {
 	raw, err := os.ReadFile(v.env.mountInfoPath)
 	if err != nil {
-		return fmt.Errorf("read mountinfo: %w", err)
+		return nil, fmt.Errorf("read mountinfo: %w", err)
 	}
 	entries := parseMountInfo(raw)
 	topIdxByMount := make(map[string]int, len(entries))
@@ -71,7 +71,7 @@ func (v *volumeState) rehydrateLocked() error {
 			for _, h := range rehydrated {
 				_ = v.env.closeFD(h.fd)
 			}
-			return fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
+			return nil, fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
 		}
 		key := entry.source
 		uuid, uuidErr := v.env.readMountUUID(fd)
@@ -91,7 +91,42 @@ func (v *volumeState) rehydrateLocked() error {
 	for k, h := range rehydrated {
 		v.fds[k] = h
 	}
-	return nil
+	return entries, nil
+}
+
+// checkUnhandledWritableVolumesLocked fails closed when mountinfo reports any
+// writable Tier-2 volume device that has no open handle in v.fds (for example,
+// after helper restart when the volume's only mount point is occluded by a
+// non-volume overmount).
+func (v *volumeState) checkUnhandledWritableVolumesLocked(entries []mountInfoEntry) error {
+	handled := make(map[string]struct{}, len(v.fds))
+	for _, h := range v.fds {
+		if h.fd >= 0 {
+			handled[filepath.Base(h.devPath)] = struct{}{}
+		}
+	}
+	_, occludedDevs, _ := planTier2Unmounts(entries)
+	var errs []error
+	reported := make(map[string]struct{})
+	for _, entry := range entries {
+		if !isTier2VolumeMount(entry) || hasMountOpt(entry.superOpts, "ro") {
+			continue
+		}
+		devBase := filepath.Base(entry.source)
+		if _, ok := handled[devBase]; ok {
+			continue
+		}
+		if _, dup := reported[devBase]; dup {
+			continue
+		}
+		reported[devBase] = struct{}{}
+		if occludedDevs[devBase] {
+			errs = append(errs, fmt.Errorf("writable volume %s (%s) is occluded and has no freeze handle", entry.source, entry.mountPoint))
+		} else {
+			errs = append(errs, fmt.Errorf("writable volume %s (%s) has no freeze handle", entry.source, entry.mountPoint))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (v *volumeState) cancelFreezeTimerLocked() {
@@ -132,7 +167,11 @@ func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) err
 	if v.closed {
 		return errors.New("guest control service closed")
 	}
-	if err := v.rehydrateLocked(); err != nil {
+	entries, err := v.rehydrateLocked()
+	if err != nil {
+		return err
+	}
+	if err := v.checkUnhandledWritableVolumesLocked(entries); err != nil {
 		return err
 	}
 	if v.anyFrozenLocked() && (operationID == "" || v.freezeOwner != operationID) {
@@ -205,7 +244,7 @@ func (v *volumeState) thawVolumes(operationID string) error {
 	if v.anyFrozenLocked() && v.freezeOwner != operationID {
 		return errors.New("freeze operation ID mismatch")
 	}
-	if err := v.rehydrateLocked(); err != nil {
+	if _, err := v.rehydrateLocked(); err != nil {
 		return err
 	}
 	v.cancelFreezeTimerLocked()
@@ -243,7 +282,7 @@ func (v *volumeState) unmountVolumes() error {
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
-	if err := v.rehydrateLocked(); err != nil {
+	if _, err := v.rehydrateLocked(); err != nil {
 		return err
 	}
 	v.cancelFreezeTimerLocked()

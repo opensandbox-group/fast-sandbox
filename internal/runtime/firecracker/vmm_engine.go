@@ -1461,23 +1461,71 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		dumpSpan.SetAttributes(attribute.String("fast_sandbox.diff_fallback_reason", plan.diffFallbackReason))
 	}
 
-	if plan.freezeRWVolumes {
-		if err := e.freezeRWVolumesForPause(ctx, plan.sandboxID, state, endpoint, client); err != nil {
-			plan.pauseWindow = time.Since(pauseStarted)
-			return fmt.Errorf("freeze guest volumes before pause: %w", err)
-		}
-	}
-
-	if err := client.Pause(ctx); err != nil {
-		plan.pauseWindow = time.Since(pauseStarted)
-		if plan.freezeRWVolumes {
-			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
-		}
-		return fmt.Errorf("pause microVM: %w", err)
+	if err := e.pauseVMForFullSnapshotWindow(ctx, client, endpoint, plan, state, pauseStarted); err != nil {
+		return err
 	}
 
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
 	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
+}
+
+func (e *VMMEngine) pauseVMForFullSnapshotWindow(
+	ctx context.Context,
+	client *Client,
+	endpoint string,
+	plan *dumpPlan,
+	state *SandboxState,
+	pauseStarted time.Time,
+) error {
+	if !plan.freezeRWVolumes {
+		if err := client.Pause(ctx); err != nil {
+			plan.pauseWindow = time.Since(pauseStarted)
+			return fmt.Errorf("pause microVM: %w", err)
+		}
+		return nil
+	}
+
+	// Capture host monotonic time strictly before sending QuiesceVolumes("freeze")
+	// as a conservative upper bound on the guest's autoThaw lease timer.
+	freezeDeadline := time.Now().Add(volumeQuiesceFreezeLease)
+	if err := e.freezeRWVolumesForPause(ctx, plan.sandboxID, state, endpoint, client); err != nil {
+		plan.pauseWindow = time.Since(pauseStarted)
+		return fmt.Errorf("freeze guest volumes before pause: %w", err)
+	}
+	if !time.Now().Before(freezeDeadline) {
+		plan.pauseWindow = time.Since(pauseStarted)
+		e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+		return errors.New("volume freeze lease expired before microVM pause")
+	}
+
+	pauseCtx, cancelPause := context.WithDeadline(ctx, freezeDeadline)
+	pauseErr := client.Pause(pauseCtx)
+	cancelPause()
+	if pauseErr != nil {
+		plan.pauseWindow = time.Since(pauseStarted)
+		causeErr := fmt.Errorf("pause microVM: %w", pauseErr)
+		// If pauseCtx timed out after Firecracker already processed PATCH /vm,
+		// rollbackPausedCaptureClient resumes and thaws the VM; only thaw
+		// directly when the VM remained running so we never double-thaw or
+		// block trying to thaw a still-paused VM.
+		timeout := plan.bootTimeout
+		if timeout <= 0 {
+			timeout = e.bootTimeoutOrDefault()
+		}
+		inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeout)*time.Second)
+		vmState, stateErr := client.VMState(inspectCtx)
+		cancelInspect()
+		if stateErr == nil && vmState == vmRunning {
+			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+			return causeErr
+		}
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, causeErr)
+	}
+	if !time.Now().Before(freezeDeadline) {
+		plan.pauseWindow = time.Since(pauseStarted)
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, errors.New("volume freeze lease expired before microVM pause acknowledgement"))
+	}
+	return nil
 }
 
 func (e *VMMEngine) finishFullSnapshotWindow(

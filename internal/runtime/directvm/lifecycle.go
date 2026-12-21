@@ -691,6 +691,15 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
 		return err
 	}
+	if record.Phase == InstancePhasePreparing && isCheckpointResumePreparing(record) {
+		if err := c.rePausePreparingCheckpointVolumes(ctx, record); err != nil {
+			return err
+		}
+		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+			alreadyExited:     false,
+			skipVolumeRelease: true,
+		})
+	}
 	if record.RollbackCheckpointVolumes {
 		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
 			alreadyExited:          false,

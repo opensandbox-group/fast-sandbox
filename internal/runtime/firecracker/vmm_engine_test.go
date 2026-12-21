@@ -41,6 +41,7 @@ type vmmFakeServer struct {
 	failPath         map[string]int
 	failResume       bool
 	onSnapshotCreate func()
+	onPatchVM        func(state string)
 	patchStates      []string
 }
 
@@ -121,6 +122,9 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.state = vmRunning
+		}
+		if s.onPatchVM != nil {
+			s.onPatchVM(req["state"])
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:

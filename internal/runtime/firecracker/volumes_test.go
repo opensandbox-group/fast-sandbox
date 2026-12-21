@@ -793,6 +793,79 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		assert.Equal(t, vmRunning, server.currentState())
 		assert.Equal(t, []guestcontrol.VolumeQuiesceAction{guestcontrol.VolumeQuiesceFreeze, guestcontrol.VolumeQuiesceThaw}, actions)
 	})
+
+	t.Run("freeze_lease_expired_before_pause_ack_rolls_back_and_aborts", func(t *testing.T) {
+		origLease := volumeQuiesceFreezeLease
+		volumeQuiesceFreezeLease = 25 * time.Millisecond
+		t.Cleanup(func() { volumeQuiesceFreezeLease = origLease })
+
+		stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-lease-exp")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", ReadOnly: false, VolumeEpoch: 1},
+		}
+
+		var actions []guestcontrol.VolumeQuiesceAction
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+				actions = append(actions, action)
+				if action == guestcontrol.VolumeQuiesceFreeze {
+					// Spend longer than volumeQuiesceFreezeLease so the lease has
+					// already expired before PATCH /vm (Paused) can complete.
+					time.Sleep(40 * time.Millisecond)
+				}
+				return nil
+			},
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "freeze lease expired")
+		assert.Equal(t, vmRunning, server.currentState(), "expired freeze lease must not leave VM paused")
+		assert.Equal(t, []guestcontrol.VolumeQuiesceAction{guestcontrol.VolumeQuiesceFreeze, guestcontrol.VolumeQuiesceThaw}, actions)
+		assert.Empty(t, server.recordedCalls(), "VMM pause must not be sent after freeze lease already expired")
+	})
+
+	t.Run("pause_stalled_past_freeze_lease_rolls_back_paused_vm_and_thaws_once", func(t *testing.T) {
+		origLease := volumeQuiesceFreezeLease
+		volumeQuiesceFreezeLease = 35 * time.Millisecond
+		t.Cleanup(func() { volumeQuiesceFreezeLease = origLease })
+
+		stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-pause-stall")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", ReadOnly: false, VolumeEpoch: 1},
+		}
+		server.onPatchVM = func(state string) {
+			if state == vmPaused {
+				// Simulate Firecracker pausing the VM but acknowledging PATCH /vm
+				// after the freeze lease deadline has elapsed.
+				time.Sleep(60 * time.Millisecond)
+			}
+		}
+
+		var actions []guestcontrol.VolumeQuiesceAction
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+				actions = append(actions, action)
+				return nil
+			},
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Equal(t, vmRunning, server.currentState(), "late pause after freeze lease expiry must roll back and resume VM")
+		assert.Equal(t, []guestcontrol.VolumeQuiesceAction{guestcontrol.VolumeQuiesceFreeze, guestcontrol.VolumeQuiesceThaw}, actions)
+		assert.NotContains(t, server.recordedCalls(), "PUT /snapshot/create", "must abort before creating snapshot")
+	})
 }
 
 func TestVMMEngineCheckpointResumeOrderingAndThawRollback(t *testing.T) {
