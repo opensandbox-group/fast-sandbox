@@ -1086,7 +1086,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 
 	vmstatePath := plan.vmstateFilePath()
 	memoryPath := plan.memoryFilePath()
-	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath)
+	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath, nil)
 	if err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()

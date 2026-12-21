@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -949,6 +950,9 @@ type snapshotManifestEntries struct {
 	MemorySnapshot        *artifacts.VMMemorySnapshot
 	Cache                 map[string]string
 	Names                 []string
+	// Verified holds the proof of every hashed staged file (staged name ->
+	// digest bound to the file identity it was computed on).
+	Verified map[string]agentpull.VerifiedFile
 }
 
 func inspectStagedMemorySnapshot(staging, memoryPath string, isOCI bool) *artifacts.VMMemorySnapshot {
@@ -994,7 +998,23 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	return info.Size(), nil
 }
 
-func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
+// manifestHashedNames returns the staged files whose digest goes into the
+// manifest. The memory and vmstate of an OCI set are sized, not hashed.
+func manifestHashedNames(bundleFiles []string, isOCI bool) []string {
+	names := make([]string, 0, len(bundleFiles))
+	for _, name := range bundleFiles {
+		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// collectSnapshotManifestEntries describes the staged files of a snapshot
+// set. Digests proven earlier (known) are reused while their proof still
+// matches the file; the other files are hashed concurrently.
+func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool, known map[string]agentpull.VerifiedFile) (snapshotManifestEntries, error) {
 	bundleFiles, err := stagedBundleFiles(staging)
 	if err != nil {
 		return snapshotManifestEntries{}, err
@@ -1005,7 +1025,10 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 	}
 	files, stateFiles := map[string]artifacts.ManifestFile{}, map[string]artifacts.ManifestFile{}
 	var sizeBytes, rootfsSize int64
-	cache := map[string]string{}
+	cache, verified, err := hashStagedFiles(staging, manifestHashedNames(bundleFiles, isOCI), known)
+	if err != nil {
+		return snapshotManifestEntries{}, err
+	}
 	for _, name := range bundleFiles {
 		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
 			size, statErr := statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath)
@@ -1048,10 +1071,76 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 		MemorySnapshot: inspectStagedMemorySnapshot(staging, memoryPath, isOCI),
 		Cache:          cache,
 		Names:          bundleFiles,
+		Verified:       verified,
 	}, nil
 }
 
-func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string) (int64, error) {
+// hashStagedFile hashes one staged file and proves the file identity it
+// hashed (a variable so tests can count the reads).
+var hashStagedFile = agentpull.HashAndTrackFile
+
+// hashStagedFiles returns the checksum cache of the named staged files
+// (path -> sha256) and their proofs (name -> VerifiedFile). A file whose
+// proof in known still matches it is not read again. The other files are
+// hashed concurrently, so the set costs its largest file instead of the sum
+// of all of them; SHA256File and HashAndTrackFile use per-call buffers.
+func hashStagedFiles(staging string, names []string, known map[string]agentpull.VerifiedFile) (map[string]string, map[string]agentpull.VerifiedFile, error) {
+	cache := make(map[string]string, len(names))
+	verified := make(map[string]agentpull.VerifiedFile, len(names))
+	// Known digests go into the maps before any hashing goroutine starts:
+	// from then on only the goroutines write them, under the lock.
+	var misses []string
+	for _, name := range names {
+		path := filepath.Join(staging, name)
+		if proof, ok := known[name]; ok && proofHolds(path, proof) {
+			cache[path] = proof.SHA256()
+			verified[name] = proof
+			continue
+		}
+		misses = append(misses, name)
+	}
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		errs []error
+	)
+	for _, name := range misses {
+		path := filepath.Join(staging, name)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sum, _, proof, err := hashStagedFile(path)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("checksum %s: %w", name, err))
+				return
+			}
+			cache[path] = sum
+			verified[name] = proof
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, nil, err
+	}
+	return cache, verified, nil
+}
+
+// proofHolds reports whether path is still the unmodified file proof was
+// computed on.
+func proofHolds(path string, proof agentpull.VerifiedFile) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return proof.MatchesFile(file)
+}
+
+// assembleSnapshotManifestWithFiles writes the manifest and SHA256SUMS of a
+// staged snapshot set (see collectSnapshotManifestEntries for known).
+func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string, known map[string]agentpull.VerifiedFile) (int64, error) {
 	state, err := loadState(sandboxDir)
 	if err != nil {
 		return 0, err
@@ -1061,7 +1150,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 		return 0, err
 	}
 	isOCI := isOCICheckpointOrTemplateRef(sourceRef)
-	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI)
+	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI, known)
 	if err != nil {
 		return 0, err
 	}
