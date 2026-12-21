@@ -90,62 +90,89 @@ func (s *Store) ReconcileOrphans(ctx context.Context, isSandboxAlive volumecontr
 
 	var errs []error
 	for _, nsEntry := range nsEntries {
-		if ctx != nil && ctx.Err() != nil {
-			errs = append(errs, ctx.Err())
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			errs = append(errs, ctxErr)
 			break
 		}
 		if !nsEntry.IsDir() || strings.HasPrefix(nsEntry.Name(), ".") {
 			continue
 		}
-		namespace := nsEntry.Name()
-		nsDir := s.layout.NamespaceDir(namespace)
-		claimEntries, readErr := os.ReadDir(nsDir)
-		if readErr != nil {
-			if !errors.Is(readErr, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("read namespace claims dir %q: %w", nsDir, readErr))
-			}
-			continue
-		}
-
-		for _, claimEntry := range claimEntries {
-			if ctx != nil && ctx.Err() != nil {
-				errs = append(errs, ctx.Err())
-				break
-			}
-			if !claimEntry.IsDir() {
-				continue
-			}
-			name := claimEntry.Name()
-			if strings.HasPrefix(name, ".deleting-") {
-				if sweepErr := s.sweepStaleDeletingDir(filepath.Join(nsDir, name), now, staleAfter); sweepErr != nil {
-					errs = append(errs, sweepErr)
-				}
-				continue
-			}
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-
-			inv, invErr := ReadLeaseInventory(s.layout.ClaimLeasesDir(namespace, name))
-			if invErr != nil {
-				if !errors.Is(invErr, os.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("read leases for %s/%s: %w", namespace, name, invErr))
-				}
-				continue
-			}
-			if !hasMatchingLease(inv, shouldInspect) {
-				continue
-			}
-			_, recErr := s.reconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
-				Namespace: namespace,
-				ClaimName: name,
-			}, shouldInspect, isSandboxAlive, true)
-			if recErr != nil {
-				errs = append(errs, recErr)
-			}
+		if nsErr := s.reconcileNamespaceOrphans(ctx, nsEntry.Name(), now, staleAfter, shouldInspect, isSandboxAlive); nsErr != nil {
+			errs = append(errs, nsErr)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func (s *Store) reconcileNamespaceOrphans(
+	ctx context.Context,
+	namespace string,
+	now time.Time,
+	staleAfter time.Duration,
+	shouldInspect func(LeaseRecord) bool,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+) error {
+	nsDir := s.layout.NamespaceDir(namespace)
+	claimEntries, err := os.ReadDir(nsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read namespace claims dir %q: %w", nsDir, err)
+	}
+
+	var errs []error
+	for _, entry := range claimEntries {
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			errs = append(errs, ctxErr)
+			break
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		if entryErr := s.reconcileOrphanDirEntry(ctx, namespace, nsDir, entry.Name(), now, staleAfter, shouldInspect, isSandboxAlive); entryErr != nil {
+			errs = append(errs, entryErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) reconcileOrphanDirEntry(
+	ctx context.Context,
+	namespace, nsDir, name string,
+	now time.Time,
+	staleAfter time.Duration,
+	shouldInspect func(LeaseRecord) bool,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+) error {
+	if strings.HasPrefix(name, ".deleting-") {
+		return s.sweepStaleDeletingDir(filepath.Join(nsDir, name), now, staleAfter)
+	}
+	if strings.HasPrefix(name, ".") {
+		return nil
+	}
+	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(namespace, name))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read leases for %s/%s: %w", namespace, name, err)
+	}
+	if !hasMatchingLease(inv, shouldInspect) {
+		return nil
+	}
+	_, err = s.reconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace: namespace,
+		ClaimName: name,
+	}, shouldInspect, isSandboxAlive, true)
+	return err
 }
 
 func hasMatchingLease(inv LeaseInventory, match func(LeaseRecord) bool) bool {
@@ -284,10 +311,7 @@ func (s *Store) reconcileContendedClaim(
 	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if req.ExpectedSandboxUID != "" {
-				return volumecontract.VolumeClaimReconcileResult{}, s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
-			}
-			return volumecontract.VolumeClaimReconcileResult{}, nil
+			return volumecontract.VolumeClaimReconcileResult{}, s.cleanupExpectedStagedDirs(req)
 		}
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
@@ -302,47 +326,65 @@ func (s *Store) reconcileContendedClaim(
 	if err != nil {
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
-
 	if req.ExpectedSandboxUID != "" {
-		hasExpectedRW := inv.RW != nil && inv.RW.SandboxUID == req.ExpectedSandboxUID
-		expectedRO, hasExpectedRO := inv.RO[req.ExpectedSandboxUID]
-		if !hasExpectedRW && !hasExpectedRO {
-			ctlErr := unlockCtl()
-			sweepErr := s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
-			return volumecontract.VolumeClaimReconcileResult{}, errors.Join(ctlErr, sweepErr)
-		}
-		if hasExpectedRW || !hasSharedLock || expectedRO.State != LeaseStatePaused {
-			if skipContended {
-				return volumecontract.VolumeClaimReconcileResult{}, nil
-			}
-			return volumecontract.VolumeClaimReconcileResult{}, fmt.Errorf("%w: claim %s/%s lock held", ErrLockContended, req.Namespace, req.ClaimName)
-		}
-		alive, checkErr := isSandboxAlive(ctx, req.Namespace, expectedRO.SandboxName, expectedRO.SandboxUID)
-		if checkErr != nil {
-			return volumecontract.VolumeClaimReconcileResult{}, checkErr
-		}
-		if alive {
-			return volumecontract.VolumeClaimReconcileResult{}, nil
-		}
-		if err := removeIfExists(s.layout.ClaimROLeasePath(req.Namespace, req.ClaimName, expectedRO.SandboxUID)); err != nil {
-			return volumecontract.VolumeClaimReconcileResult{}, err
-		}
-		ctlErr := unlockCtl()
-		sweepErr := s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
-		return volumecontract.VolumeClaimReconcileResult{ReclaimedLeases: 1}, errors.Join(ctlErr, sweepErr)
+		return s.reconcileContendedExpectedUID(ctx, req, inv, hasSharedLock, skipContended, unlockCtl, isSandboxAlive)
 	}
-
 	if !hasSharedLock {
 		return volumecontract.VolumeClaimReconcileResult{}, nil
 	}
+	return s.reconcileContendedPausedROX(ctx, req, inv, filter, isSandboxAlive)
+}
 
+func (s *Store) cleanupExpectedStagedDirs(req volumecontract.VolumeClaimReconcileRequest) error {
+	if req.ExpectedSandboxUID == "" {
+		return nil
+	}
+	return s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
+}
+
+func (s *Store) reconcileContendedExpectedUID(
+	ctx context.Context,
+	req volumecontract.VolumeClaimReconcileRequest,
+	inv LeaseInventory,
+	hasSharedLock, skipContended bool,
+	unlockCtl func() error,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+) (volumecontract.VolumeClaimReconcileResult, error) {
+	hasExpectedRW := inv.RW != nil && inv.RW.SandboxUID == req.ExpectedSandboxUID
+	expectedRO, hasExpectedRO := inv.RO[req.ExpectedSandboxUID]
+	if !hasExpectedRW && !hasExpectedRO {
+		return volumecontract.VolumeClaimReconcileResult{}, errors.Join(unlockCtl(), s.cleanupExpectedStagedDirs(req))
+	}
+	if hasExpectedRW || !hasSharedLock || expectedRO.State != LeaseStatePaused {
+		if skipContended {
+			return volumecontract.VolumeClaimReconcileResult{}, nil
+		}
+		return volumecontract.VolumeClaimReconcileResult{}, fmt.Errorf("%w: claim %s/%s lock held", ErrLockContended, req.Namespace, req.ClaimName)
+	}
+	alive, checkErr := isSandboxAlive(ctx, req.Namespace, expectedRO.SandboxName, expectedRO.SandboxUID)
+	if checkErr != nil {
+		return volumecontract.VolumeClaimReconcileResult{}, checkErr
+	}
+	if alive {
+		return volumecontract.VolumeClaimReconcileResult{}, nil
+	}
+	if err := removeIfExists(s.layout.ClaimROLeasePath(req.Namespace, req.ClaimName, expectedRO.SandboxUID)); err != nil {
+		return volumecontract.VolumeClaimReconcileResult{}, err
+	}
+	return volumecontract.VolumeClaimReconcileResult{ReclaimedLeases: 1}, errors.Join(unlockCtl(), s.cleanupExpectedStagedDirs(req))
+}
+
+func (s *Store) reconcileContendedPausedROX(
+	ctx context.Context,
+	req volumecontract.VolumeClaimReconcileRequest,
+	inv LeaseInventory,
+	filter func(LeaseRecord) bool,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+) (volumecontract.VolumeClaimReconcileResult, error) {
 	var res volumecontract.VolumeClaimReconcileResult
 	var checkErrs []error
 	for uid, rec := range inv.RO {
-		if rec.State != LeaseStatePaused {
-			continue
-		}
-		if filter != nil && !filter(rec) {
+		if rec.State != LeaseStatePaused || (filter != nil && !filter(rec)) {
 			continue
 		}
 		alive, checkErr := isSandboxAlive(ctx, req.Namespace, rec.SandboxName, rec.SandboxUID)
@@ -362,53 +404,48 @@ func (s *Store) reconcileContendedClaim(
 	return res, errors.Join(checkErrs...)
 }
 
-func (s *Store) reconcileClaimUnderExclusiveLocks(
+type leaseReclaimPlan struct {
+	deadRW            bool
+	crashedRunningRWO bool
+	deadROUIDs        map[string]struct{}
+	deadUIDs          map[string]struct{}
+	checkErrs         []error
+}
+
+func (p *leaseReclaimPlan) reclaimedCount() int {
+	n := len(p.deadROUIDs)
+	if p.deadRW {
+		n++
+	}
+	return n
+}
+
+func (s *Store) classifyClaimLeases(
 	ctx context.Context,
 	req volumecontract.VolumeClaimReconcileRequest,
+	inv LeaseInventory,
 	filter func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
-) (res volumecontract.VolumeClaimReconcileResult, deletingDir string, autoDeleteUID string, retErr error) {
-	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
-	if err != nil {
-		return res, "", "", err
+) leaseReclaimPlan {
+	plan := leaseReclaimPlan{
+		deadROUIDs: make(map[string]struct{}),
+		deadUIDs:   make(map[string]struct{}),
 	}
-	if inv.Empty() {
-		return res, "", "", nil
-	}
-
-	metaPath := s.layout.ClaimMetaPath(req.Namespace, req.ClaimName)
-	meta, metaErr := ReadMeta(metaPath)
-	metaExists := metaErr == nil
-	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
-		return res, "", "", metaErr
-	}
-
-	var checkErrs []error
-	deadRW := false
-	crashedRunningRWO := false
-	deadROUIDs := make(map[string]struct{})
-	deadUIDs := make(map[string]struct{})
-
 	matchesTarget := func(rec LeaseRecord) bool {
 		if req.ExpectedSandboxUID != "" && rec.SandboxUID != req.ExpectedSandboxUID {
 			return false
 		}
-		if filter != nil && !filter(rec) {
-			return false
-		}
-		return true
+		return filter == nil || filter(rec)
 	}
 
 	if inv.RW != nil && matchesTarget(*inv.RW) {
 		alive, checkErr := isSandboxAlive(ctx, req.Namespace, inv.RW.SandboxName, inv.RW.SandboxUID)
 		if checkErr != nil {
-			checkErrs = append(checkErrs, checkErr)
+			plan.checkErrs = append(plan.checkErrs, checkErr)
 		} else if !alive {
-			deadRW = true
-			deadUIDs[inv.RW.SandboxUID] = struct{}{}
-			if inv.RW.State == LeaseStateRunning {
-				crashedRunningRWO = true
-			}
+			plan.deadRW = true
+			plan.deadUIDs[inv.RW.SandboxUID] = struct{}{}
+			plan.crashedRunningRWO = inv.RW.State == LeaseStateRunning
 		}
 	}
 
@@ -418,65 +455,107 @@ func (s *Store) reconcileClaimUnderExclusiveLocks(
 		}
 		alive, checkErr := isSandboxAlive(ctx, req.Namespace, rec.SandboxName, rec.SandboxUID)
 		if checkErr != nil {
-			checkErrs = append(checkErrs, checkErr)
+			plan.checkErrs = append(plan.checkErrs, checkErr)
 			continue
 		}
 		if !alive {
-			deadROUIDs[uid] = struct{}{}
-			deadUIDs[rec.SandboxUID] = struct{}{}
+			plan.deadROUIDs[uid] = struct{}{}
+			plan.deadUIDs[rec.SandboxUID] = struct{}{}
 		}
 	}
+	return plan
+}
 
-	reclaimedCount := len(deadROUIDs)
-	if deadRW {
-		reclaimedCount++
+func (s *Store) reconcileClaimUnderExclusiveLocks(
+	ctx context.Context,
+	req volumecontract.VolumeClaimReconcileRequest,
+	filter func(LeaseRecord) bool,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+) (res volumecontract.VolumeClaimReconcileResult, deletingDir string, autoDeleteUID string, retErr error) {
+	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
+	if err != nil || inv.Empty() {
+		return res, "", "", err
 	}
-	if reclaimedCount == 0 {
-		return res, "", "", errors.Join(checkErrs...)
+
+	metaPath := s.layout.ClaimMetaPath(req.Namespace, req.ClaimName)
+	meta, metaErr := ReadMeta(metaPath)
+	metaExists := metaErr == nil
+	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
+		return res, "", "", metaErr
 	}
 
-	remainingRW := inv.RW != nil && !deadRW
-	remainingRO := len(inv.RO) - len(deadROUIDs)
-	leasesEmptyAfter := !remainingRW && remainingRO == 0
+	plan := s.classifyClaimLeases(ctx, req, inv, filter, isSandboxAlive)
+	if plan.reclaimedCount() == 0 {
+		return res, "", "", errors.Join(plan.checkErrs...)
+	}
 
-	if len(checkErrs) == 0 && leasesEmptyAfter && metaExists && meta.AutoDelete && meta.CreatedBySandboxUID != "" {
-		if _, creatorReclaimed := deadUIDs[meta.CreatedBySandboxUID]; creatorReclaimed {
-			claimDir := s.layout.ClaimDir(req.Namespace, req.ClaimName)
-			stagedDir := s.layout.ClaimDeletingDir(req.Namespace, req.ClaimName, meta.CreatedBySandboxUID)
-			// Stage atomic rename before unlinking leases so a failed rename or
-			// node crash preserves the lease for deterministic retry.
-			if err := os.Rename(claimDir, stagedDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return res, "", "", fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, stagedDir, err)
-			}
-			res.ReclaimedLeases = reclaimedCount
-			res.MarkedRecovery = crashedRunningRWO
-			res.DeletedClaim = true
-			return res, stagedDir, meta.CreatedBySandboxUID, nil
+	if shouldStageAutoDelete(inv, meta, metaExists, plan) {
+		stagedDir, renameErr := s.stageAutoDeleteRename(req.Namespace, req.ClaimName, meta.CreatedBySandboxUID)
+		if renameErr != nil {
+			return res, "", "", renameErr
 		}
+		res.ReclaimedLeases = plan.reclaimedCount()
+		res.MarkedRecovery = plan.crashedRunningRWO
+		res.DeletedClaim = true
+		return res, stagedDir, meta.CreatedBySandboxUID, nil
 	}
 
+	return s.applyClaimReclamation(req, metaPath, meta, metaExists, plan)
+}
+
+func shouldStageAutoDelete(inv LeaseInventory, meta ClaimMeta, metaExists bool, plan leaseReclaimPlan) bool {
+	if len(plan.checkErrs) != 0 || !metaExists || !meta.AutoDelete || meta.CreatedBySandboxUID == "" {
+		return false
+	}
+	remainingRW := inv.RW != nil && !plan.deadRW
+	remainingRO := len(inv.RO) - len(plan.deadROUIDs)
+	if remainingRW || remainingRO != 0 {
+		return false
+	}
+	_, creatorReclaimed := plan.deadUIDs[meta.CreatedBySandboxUID]
+	return creatorReclaimed
+}
+
+func (s *Store) stageAutoDeleteRename(namespace, claimName, creatorUID string) (string, error) {
+	claimDir := s.layout.ClaimDir(namespace, claimName)
+	stagedDir := s.layout.ClaimDeletingDir(namespace, claimName, creatorUID)
+	// Stage atomic rename before unlinking leases so a failed rename or node
+	// crash preserves the lease for deterministic retry.
+	if err := os.Rename(claimDir, stagedDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, stagedDir, err)
+	}
+	return stagedDir, nil
+}
+
+func (s *Store) applyClaimReclamation(
+	req volumecontract.VolumeClaimReconcileRequest,
+	metaPath string,
+	meta ClaimMeta,
+	metaExists bool,
+	plan leaseReclaimPlan,
+) (res volumecontract.VolumeClaimReconcileResult, deletingDir string, autoDeleteUID string, retErr error) {
 	// Persist needsRecovery before unlinking rw.json so a crash mid-reclaim
 	// can never drop crash-recovery fencing for subsequent ROX attachments.
-	if crashedRunningRWO && metaExists && !meta.NeedsRecovery {
+	if plan.crashedRunningRWO && metaExists && !meta.NeedsRecovery {
 		meta.NeedsRecovery = true
 		if err := WriteMeta(metaPath, meta); err != nil {
-			return res, "", "", errors.Join(append(checkErrs, err)...)
+			return res, "", "", errors.Join(append(plan.checkErrs, err)...)
 		}
 		res.MarkedRecovery = true
 	}
 
-	if deadRW {
+	if plan.deadRW {
 		if err := removeIfExists(s.layout.ClaimRWLeasePath(req.Namespace, req.ClaimName)); err != nil {
-			return res, "", "", errors.Join(append(checkErrs, err)...)
+			return res, "", "", errors.Join(append(plan.checkErrs, err)...)
 		}
 		res.ReclaimedLeases++
 	}
-	for uid := range deadROUIDs {
+	for uid := range plan.deadROUIDs {
 		if err := removeIfExists(s.layout.ClaimROLeasePath(req.Namespace, req.ClaimName, uid)); err != nil {
-			checkErrs = append(checkErrs, err)
+			plan.checkErrs = append(plan.checkErrs, err)
 			continue
 		}
 		res.ReclaimedLeases++
 	}
-	return res, "", "", errors.Join(checkErrs...)
+	return res, "", "", errors.Join(plan.checkErrs...)
 }

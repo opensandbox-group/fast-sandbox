@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -71,6 +72,15 @@ func (j *Janitor) Run(ctx context.Context) error {
 	defer ticker.Stop()
 
 	var volumeTickerC <-chan time.Time
+	var volumeSweepWG sync.WaitGroup
+	defer volumeSweepWG.Wait()
+	startVolumeSweep := func() {
+		volumeSweepWG.Add(1)
+		go func() {
+			defer volumeSweepWG.Done()
+			j.runVolumeSweep(ctx)
+		}()
+	}
 	if j.VolumeReconciler != nil {
 		interval := j.VolumeSweepInterval
 		if interval <= 0 {
@@ -79,7 +89,7 @@ func (j *Janitor) Run(ctx context.Context) error {
 		volumeTicker := time.NewTicker(interval)
 		defer volumeTicker.Stop()
 		volumeTickerC = volumeTicker.C
-		go j.runVolumeSweep(ctx)
+		startVolumeSweep()
 	}
 
 	// Scan once at startup instead of waiting a full interval.
@@ -92,7 +102,7 @@ func (j *Janitor) Run(ctx context.Context) error {
 		case <-ticker.C:
 			j.Scan(ctx)
 		case <-volumeTickerC:
-			go j.runVolumeSweep(ctx)
+			startVolumeSweep()
 		}
 	}
 }
@@ -101,6 +111,12 @@ func (j *Janitor) runVolumeSweep(ctx context.Context) {
 	if j.VolumeReconciler == nil {
 		return
 	}
+	// Single-flight guard: skip overlapping ticks if shared storage stalls past
+	// the sweep interval so goroutines cannot pile up.
+	if !j.volumeSweepMu.TryLock() {
+		return
+	}
+	defer j.volumeSweepMu.Unlock()
 	if err := j.VolumeReconciler.Sweep(ctx); err != nil {
 		klog.ErrorS(err, "NodeJanitor periodic volume orphan sweep failed", "node", j.nodeName)
 	}

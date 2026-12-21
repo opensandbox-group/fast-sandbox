@@ -1185,7 +1185,7 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		currentDone, currentErr = r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 	}
 	var volumeErr error
-	if currentDone && currentErr == nil && !cleanupPending && cleanupErr == nil && !claimPending && claimErr == nil && needsUnassignedPausedVolumeCleanup(sandbox) {
+	if currentDone && currentErr == nil && !cleanupPending && cleanupErr == nil && !claimPending && claimErr == nil && needsUnassignedVolumeCleanup(sandbox) {
 		volumeErr = orchestrator.ReconcileDeletedSandboxVolumes(ctx, sandbox)
 	}
 	combinedErr := errors.Join(cleanupErr, claimErr, currentErr, volumeErr)
@@ -1213,7 +1213,7 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 	return ctrl.Result{}, err
 }
 
-func needsUnassignedPausedVolumeCleanup(sandbox *apiv1alpha2.Sandbox) bool {
+func needsUnassignedVolumeCleanup(sandbox *apiv1alpha2.Sandbox) bool {
 	if sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
 		return false
 	}
@@ -1221,9 +1221,7 @@ func needsUnassignedPausedVolumeCleanup(sandbox *apiv1alpha2.Sandbox) bool {
 	if err != nil || envelope != nil || sandbox.Status.Placement.FastletName != "" {
 		return false
 	}
-	return sandbox.Spec.State == apiv1alpha2.SandboxStatePaused ||
-		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
-		sandbox.Status.Runtime.Checkpoint != nil
+	return true
 }
 
 func (r *SandboxReconciler) projectDeletionInProgress(ctx context.Context, sandbox *apiv1alpha2.Sandbox) {

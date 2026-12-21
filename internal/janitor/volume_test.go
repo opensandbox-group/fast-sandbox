@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,12 +17,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	"fast-sandbox/internal/nodecleanup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	volumecatalog "fast-sandbox/internal/volume/catalog"
@@ -111,7 +114,52 @@ func TestVolumeReconcilerLivenessMatrix(t *testing.T) {
 	assignedDeletingPaused.UID = types.UID("uid-assigned-del")
 	assignedDeletingPaused.Status.Placement.FastletName = "fastlet-1"
 
-	k8sClient := newJanitorFakeClient(t, liveMatching, mismatchedUID, unassignedDeletingPaused, assignedDeletingPaused)
+	unassignedDeletingResuming := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sb-resuming-del",
+			Namespace:         "tenant-a",
+			UID:               types.UID("uid-resuming-del"),
+			DeletionTimestamp: &now,
+			Finalizers:        []string{assignment.CleanupFinalizer},
+		},
+		Spec: apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStateRunning},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:      apiv1alpha2.RuntimeResuming,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{CheckpointID: "cp-1"},
+			},
+		},
+	}
+	unassignedDeletingClearedCheckpoint := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sb-expired-del",
+			Namespace:         "tenant-a",
+			UID:               types.UID("uid-expired-del"),
+			DeletionTimestamp: &now,
+			Finalizers:        []string{assignment.CleanupFinalizer},
+		},
+		Spec: apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStateRunning},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePending},
+		},
+	}
+	expirationInFlightDeleting := unassignedDeletingClearedCheckpoint.DeepCopy()
+	expirationInFlightDeleting.Name = "sb-exp-inflight"
+	expirationInFlightDeleting.UID = types.UID("uid-exp-inflight")
+	expirationInFlightDeleting.Annotations = map[string]string{
+		lifecycle.AnnotationExpirationCleanup: `[{"assignment":"old"}]`,
+	}
+
+	k8sClient := newJanitorFakeClient(
+		t,
+		liveMatching,
+		mismatchedUID,
+		unassignedDeletingPaused,
+		assignedDeletingPaused,
+		unassignedDeletingResuming,
+		unassignedDeletingClearedCheckpoint,
+		expirationInFlightDeleting,
+	)
 	rec := NewVolumeReconcilerWithDriver(k8sClient, nil, nil)
 
 	t.Run("live matching CR retains lease", func(t *testing.T) {
@@ -140,6 +188,24 @@ func TestVolumeReconcilerLivenessMatrix(t *testing.T) {
 
 	t.Run("assigned deleting CR retains lease while Fastlet tears down", func(t *testing.T) {
 		alive, err := rec.isSandboxAlive(ctx, "tenant-a", "sb-assigned-del", "uid-assigned-del")
+		require.NoError(t, err)
+		assert.True(t, alive)
+	})
+
+	t.Run("unassigned deleting Resuming CR with checkpoint reclaims lease", func(t *testing.T) {
+		alive, err := rec.isSandboxAlive(ctx, "tenant-a", "sb-resuming-del", "uid-resuming-del")
+		require.NoError(t, err)
+		assert.False(t, alive)
+	})
+
+	t.Run("unassigned deleting CR with cleared checkpoint reclaims lease", func(t *testing.T) {
+		alive, err := rec.isSandboxAlive(ctx, "tenant-a", "sb-expired-del", "uid-expired-del")
+		require.NoError(t, err)
+		assert.False(t, alive)
+	})
+
+	t.Run("deleting CR with in-flight expiration cleanup retains lease", func(t *testing.T) {
+		alive, err := rec.isSandboxAlive(ctx, "tenant-a", "sb-exp-inflight", "uid-exp-inflight")
 		require.NoError(t, err)
 		assert.True(t, alive)
 	})
@@ -285,4 +351,72 @@ func TestVolumeReconcilerLazyFactoryAssembly(t *testing.T) {
 		ClaimName: "nonexistent",
 	}))
 	require.NoError(t, rec.Sweep(ctx))
+}
+
+type blockingOrphanDriver struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+	return volumecontract.VolumeClaimReconcileResult{}, nil
+}
+
+func (b *blockingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	<-b.release
+	return nil
+}
+
+func TestJanitorRunVolumeSweepSingleFlightAndShutdownJoin(t *testing.T) {
+	driver := &blockingOrphanDriver{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var closed atomic.Bool
+	volRec := NewVolumeReconcilerWithDriver(newJanitorFakeClient(t), driver, func() error {
+		closed.Store(true)
+		return nil
+	})
+
+	j := NewJanitor(fake.NewSimpleClientset(), nil, "node-a")
+	j.ScanInterval = time.Hour
+	j.VolumeReconciler = volRec
+	j.VolumeSweepInterval = 10 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- j.Run(ctx) }()
+
+	select {
+	case <-driver.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial volume sweep to start")
+	}
+
+	// Let several ticker periods fire while the first sweep is still blocked;
+	// single-flight TryLock must prevent overlapping sweeps from piling up.
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(1), driver.calls.Load())
+
+	// Cancel Run while sweep is still in flight; Run must wait for it before returning.
+	cancel()
+	select {
+	case err := <-runDone:
+		t.Fatalf("Janitor.Run returned early while volume sweep was still in flight: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(driver.release)
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Janitor.Run to exit after sweep completed")
+	}
+	require.NoError(t, volRec.Close())
+	assert.True(t, closed.Load())
 }

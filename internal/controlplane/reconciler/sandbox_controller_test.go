@@ -2,12 +2,16 @@ package reconciler
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
@@ -24,7 +28,12 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/janitor"
+	"fast-sandbox/internal/nodecleanup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	volumecatalog "fast-sandbox/internal/volume/catalog"
+	volumecontract "fast-sandbox/internal/volume/contract"
+	"fast-sandbox/internal/volume/fsimage"
 )
 
 type controllerRegistry struct {
@@ -1613,4 +1622,180 @@ func TestUnassignedDeletingPausedSandboxReconcilesVolumesBeforeFinalizerAndTrack
 	require.Equal(t, "sb-paused-vol", releasedName)
 	require.Equal(t, types.UID("uid-paused-vol"), releasedUID)
 	require.Equal(t, []string{"finalizer-removed"}, events)
+}
+
+type realJanitorForwardingFastlet struct {
+	controllerFastlet
+	reconciler *janitor.VolumeReconciler
+}
+
+func (f *realJanitorForwardingFastlet) ReconcileVolume(ctx context.Context, _ string, req *fastletapi.ReconcileVolumeRequest) (*fastletapi.ReconcileVolumeResponse, error) {
+	err := f.reconciler.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{
+		Namespace:          req.Namespace,
+		ClaimName:          req.ClaimName,
+		ExpectedSandboxUID: req.ExpectedSandboxUID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &fastletapi.ReconcileVolumeResponse{Reconciled: true}, nil
+}
+
+func newRealVolumeStoreForControllerTest(t *testing.T, root string) *fsimage.Store {
+	t.Helper()
+	store, err := fsimage.NewStore(fsimage.StoreConfig{
+		DriverKind: volumecatalog.DriverKindPOSIX,
+		MountPath:  root,
+		NodeName:   "node-a",
+		Locker:     fsimage.NewOFDLocker(),
+		Provision: fsimage.ProvisionOptions{
+			FormatExt4: func(_ context.Context, path string, size int64) error {
+				f, openErr := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+				if openErr != nil {
+					return openErr
+				}
+				defer f.Close()
+				if truncErr := f.Truncate(size); truncErr != nil {
+					return truncErr
+				}
+				var sb [fsimage.Ext4SuperblockSize]byte
+				binary.LittleEndian.PutUint16(sb[0x38:0x3A], 0xEF53)
+				binary.LittleEndian.PutUint32(sb[0x60:0x64], 0x2000)
+				binary.LittleEndian.PutUint32(sb[0x64:0x68], 0x0400)
+				id := uuid.New()
+				copy(sb[0x68:0x78], id[:])
+				csum := ^crc32.Checksum(sb[:0x3FC], crc32.MakeTable(crc32.Castagnoli))
+				binary.LittleEndian.PutUint32(sb[0x3FC:0x400], csum)
+				_, writeErr := f.WriteAt(sb[:], fsimage.Ext4SuperblockOffset)
+				return writeErr
+			},
+			ResizeExt4: func(_ context.Context, path string, size int64) error {
+				return os.Truncate(path, size)
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func TestUnassignedDeletingResumingAndClearedCheckpointReclaimRealVolumes(t *testing.T) {
+	cases := []struct {
+		name         string
+		runtimeState apiv1alpha2.RuntimeState
+		checkpoint   *apiv1alpha2.CheckpointStatus
+	}{
+		{
+			name:         "resuming unassigned sandbox with checkpoint",
+			runtimeState: apiv1alpha2.RuntimeResuming,
+			checkpoint:   &apiv1alpha2.CheckpointStatus{CheckpointID: "cp-1", FastletName: "fl-cp"},
+		},
+		{
+			name:         "cleared checkpoint after PausedExpired or Reset",
+			runtimeState: apiv1alpha2.RuntimePending,
+			checkpoint:   nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			fastletStore := newRealVolumeStoreForControllerTest(t, root)
+			janitorStore := newRealVolumeStoreForControllerTest(t, root)
+
+			owner := fastletapi.SandboxIdentity{
+				Namespace:          "tenant-a",
+				Name:               "sb-vol",
+				SandboxUID:         "uid-vol-1",
+				InstanceGeneration: 1,
+				AssignmentAttempt:  1,
+				RuntimeInstanceID:  "rt-1",
+				FastletPodUID:      "pod-1",
+			}
+			_, err := fastletStore.Prepare(ctx, owner, volumecontract.VolumeRequest{
+				ClaimName:           "claim-auto",
+				DefaultFSUUID:       uuid.NewString(),
+				SizeBytes:           4 << 20,
+				CreateIfNotExists:   true,
+				DeleteOnTermination: true,
+			})
+			require.NoError(t, err)
+			_, err = fastletStore.SyncPause(ctx, owner, "claim-auto")
+			require.NoError(t, err)
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+			now := metav1.Now()
+			sb := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "sb-vol",
+					Namespace:         "tenant-a",
+					UID:               "uid-vol-1",
+					DeletionTimestamp: &now,
+					Finalizers:        []string{FinalizerName},
+				},
+				Spec: apiv1alpha2.SandboxSpec{
+					Image:   "alpine:latest",
+					PoolRef: "pool-a",
+					State:   apiv1alpha2.SandboxStateRunning,
+					Volumes: []apiv1alpha2.SandboxVolumeSpec{
+						{Name: "workspace", ClaimName: "claim-auto"},
+					},
+				},
+				Status: apiv1alpha2.SandboxStatus{
+					Runtime: apiv1alpha2.RuntimeStatus{
+						State:      tc.runtimeState,
+						Checkpoint: tc.checkpoint,
+					},
+				},
+			}
+
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb).Build()
+			volJanitor := janitor.NewVolumeReconcilerWithDriver(k8sClient, janitorStore, janitorStore.Close)
+
+			fl := placement.FastletInfo{
+				ID:           placement.NewFastletID("tenant-a", "fl-cp"),
+				Namespace:    "tenant-a",
+				PoolName:     "pool-a",
+				PodName:      "fl-cp",
+				PodIP:        "10.1.0.2",
+				PodReady:     true,
+				RuntimeReady: true,
+				Capabilities: []string{fastletapi.CapabilityVolumeReconcile},
+			}
+			reg := &volumeControllerRegistry{
+				controllerRegistry: controllerRegistry{
+					fastlets: map[placement.FastletID]placement.FastletInfo{fl.ID: fl},
+				},
+				all: []placement.FastletInfo{fl},
+			}
+			orch := &orchestration.Orchestrator{
+				Client:        k8sClient,
+				Registry:      reg,
+				FastletClient: &realJanitorForwardingFastlet{reconciler: volJanitor},
+			}
+			var finalizerHookFired bool
+			rec := &SandboxReconciler{
+				Client:       k8sClient,
+				Scheme:       scheme,
+				Orchestrator: orch,
+				OnSandboxFinalizerRemoved: func(string, string, types.UID) {
+					finalizerHookFired = true
+				},
+			}
+
+			res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err)
+			require.Zero(t, res.RequeueAfter)
+			require.True(t, finalizerHookFired)
+
+			var persisted apiv1alpha2.Sandbox
+			err = k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &persisted)
+			require.True(t, apierrors.IsNotFound(err))
+
+			_, statErr := os.Stat(janitorStore.Layout().ClaimDir("tenant-a", "claim-auto"))
+			require.ErrorIs(t, statErr, os.ErrNotExist, "autoDelete claimDir and lease must be fully reclaimed before finalizer removal")
+		})
+	}
 }
