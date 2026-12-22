@@ -275,6 +275,10 @@ func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentit
 	}
 	meta, err = s.admitPrepareLease(owner, req, cacheType, meta, existed, now)
 	if err != nil {
+		if !existed {
+			err = errors.Join(err, s.discardUnleasedClaim(owner.Namespace, req.ClaimName))
+			cleanupOrphanDir = true
+		}
 		leaseConflict := errors.Is(err, volumecontract.ErrVolumeInUse) && !errors.Is(err, volumecontract.ErrVolumeRecoveryRequired)
 		return volumecontract.PreparedVolume{}, leaseConflict, err
 	}
@@ -592,6 +596,26 @@ func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.San
 		return ClaimMeta{}, false, err
 	}
 	return meta, false, nil
+}
+
+// discardUnleasedClaim removes a claim that the current Prepare created but
+// could not lease. Release and ReconcileOrphans only act on leased claims, so
+// nothing else would ever delete it. A lease published before its write failed
+// is kept for Release to handle. The caller holds claimLock + ctlLock.
+func (s *Store) discardUnleasedClaim(namespace, claimName string) error {
+	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(namespace, claimName))
+	if err != nil {
+		return err
+	}
+	if !inv.Empty() {
+		return nil
+	}
+	// Without meta.json, a disk that cannot be removed is still an uncommitted
+	// creation that the next Prepare re-provisions.
+	if err := removeIfExists(s.layout.ClaimMetaPath(namespace, claimName)); err != nil {
+		return err
+	}
+	return removeIfExists(s.layout.ClaimDiskPath(namespace, claimName))
 }
 
 // recoverInterruptedCreation heals an unleased partial two-file commit under
