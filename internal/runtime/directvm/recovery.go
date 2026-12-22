@@ -695,10 +695,24 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 		}
 		return obs, inspectErr, false, ErrCaptureFenced
 	}
+	if !record.CaptureFenced || record.PausedForCheckpoint != "" {
+		// Persist the rollback fence before reattaching any Paused volume lease
+		// or calling RecoverCapture so a crash mid-reconciliation cannot adopt
+		// this attempt as an intentional checkpoint pause with mutated leases.
+		record.CaptureFenced = true
+		record.PausedForCheckpoint = ""
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return obs, inspectErr, false, err
+		}
+	}
 	if err := c.ensureVolumeLocksBeforeRecoverCapture(ctx, record); err != nil {
+		record.RecoveryRequired = true
+		_ = c.store.Commit(ctx, *record)
 		return obs, inspectErr, false, err
 	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+		record.RecoveryRequired = true
+		_ = c.store.Commit(ctx, *record)
 		return obs, inspectErr, false, recErr
 	}
 	if record.CaptureFenced || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 {
@@ -714,13 +728,23 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 }
 
 // ensureVolumeLocksBeforeRecoverCapture re-acquires data-plane volume locks
-// strictly before RecoverCapture can resume/thaw a paused VM. It reattaches any
-// persisted PausedVolumes via PrepareResume and recovers any remaining Volumes
-// via VolumeDriver.Recover (covering a crash between SyncPause and committing
-// PausedVolumes as well as in-memory flock loss across Fastlet restarts).
+// strictly before RecoverCapture can resume/thaw a paused VM. It persists the
+// rollback fence before mutating any Paused lease, reattaches persisted
+// PausedVolumes via PrepareResume, recovers any remaining Volumes via
+// VolumeDriver.Recover (covering a crash between SyncPause and committing
+// PausedVolumes as well as in-memory flock loss across Fastlet restarts), and
+// clears persisted PausedVolumes before returning to RecoverCapture.
 func (c *Coordinator) ensureVolumeLocksBeforeRecoverCapture(ctx context.Context, record *InstanceRecord) error {
+	hadPausedVolumes := len(record.PausedVolumes) > 0
+	if hadPausedVolumes && (!record.CaptureFenced || record.PausedForCheckpoint != "") {
+		record.CaptureFenced = true
+		record.PausedForCheckpoint = ""
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return err
+		}
+	}
 	reattached := make(map[string]struct{}, len(record.PausedVolumes))
-	if len(record.PausedVolumes) > 0 {
+	if hadPausedVolumes {
 		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
 		for _, h := range record.PausedVolumes {
 			reattached[h.ClaimName] = struct{}{}
@@ -733,23 +757,30 @@ func (c *Coordinator) ensureVolumeLocksBeforeRecoverCapture(ctx context.Context,
 			return reattachErr
 		}
 	}
-	if len(record.Volumes) == 0 {
-		return nil
-	}
-	if c.volumeDriver == nil {
-		return fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
-			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
-	}
-	for i, att := range record.Volumes {
-		if _, ok := reattached[att.ClaimName]; ok {
-			continue
+	if len(record.Volumes) > 0 {
+		if c.volumeDriver == nil {
+			return fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
+				runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
 		}
-		recovered, err := c.volumeDriver.Recover(ctx, record.Config.Identity, att)
-		if err != nil {
-			return fmt.Errorf("recover volume %q before capture recovery for sandbox %s: %w",
-				att.ClaimName, record.Config.Identity.SandboxUID, err)
+		for i, att := range record.Volumes {
+			if _, ok := reattached[att.ClaimName]; ok {
+				continue
+			}
+			recovered, err := c.volumeDriver.Recover(ctx, record.Config.Identity, att)
+			if err != nil {
+				return fmt.Errorf("recover volume %q before capture recovery for sandbox %s: %w",
+					att.ClaimName, record.Config.Identity.SandboxUID, err)
+			}
+			record.Volumes[i] = persistedVolumeFromPrepared(recovered)
 		}
-		record.Volumes[i] = persistedVolumeFromPrepared(recovered)
+	}
+	if hadPausedVolumes {
+		record.CaptureFenced = true
+		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return err
+		}
 	}
 	return nil
 }

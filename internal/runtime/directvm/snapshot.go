@@ -579,6 +579,17 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
+	// Persist the rollback fence BEFORE reattaching any Paused volume lease or
+	// calling RecoverCapture so a crash mid-rollback cannot adopt this attempt
+	// as an intentional checkpoint pause after a lease was rewritten to Running.
+	if !record.CaptureFenced || record.PausedForCheckpoint != "" {
+		record.CaptureFenced = true
+		record.PausedForCheckpoint = ""
+		if commitErr := c.store.Commit(cleanupCtx, record); commitErr != nil {
+			return errors.Join(captureErr, commitErr)
+		}
+	}
+
 	// Re-acquire and verify every volume lock BEFORE resuming/thawing the
 	// source VM. Using ensureVolumeLocksBeforeRecoverCapture covers both
 	// persisted PausedVolumes (via PrepareResume) and any remaining Volumes
@@ -591,17 +602,6 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 			record.PausedForCheckpoint = ""
 			_ = c.store.Commit(cleanupCtx, record)
 			return errors.Join(captureErr, reattachErr)
-		}
-		// Durably fence the rollback and clear stale PausedVolumes BEFORE
-		// RecoverCapture resumes/thaws the guest so a crash after resume cannot
-		// leave a live Running guest with stale PausedVolumes on disk.
-		if len(record.PausedVolumes) > 0 || !record.CaptureFenced || record.PausedForCheckpoint != "" {
-			record.CaptureFenced = true
-			record.PausedForCheckpoint = ""
-			record.PausedVolumes = nil
-			if commitErr := c.store.Commit(cleanupCtx, record); commitErr != nil {
-				return errors.Join(captureErr, commitErr)
-			}
 		}
 	}
 

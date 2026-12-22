@@ -28,6 +28,7 @@ type recordingVolumeDriver struct {
 	syncPauseLeak     map[string]error
 	prepareResumeErr  map[string]error
 	prepareResumeLeak map[string]error
+	onPrepareResume   func(claimName string)
 	recoverErr        map[string]error
 	releaseErr        map[string]error
 	releaseCalls      []volumeReleaseCall
@@ -105,7 +106,11 @@ func (d *recordingVolumeDriver) PrepareResume(ctx context.Context, owner fastlet
 	d.resumeHandles = append(d.resumeHandles, handle)
 	injected := d.prepareResumeErr[handle.ClaimName]
 	leakErr := d.prepareResumeLeak[handle.ClaimName]
+	onResume := d.onPrepareResume
 	d.mu.Unlock()
+	if onResume != nil {
+		onResume(handle.ClaimName)
+	}
 	if injected != nil {
 		return volumecontract.PreparedVolume{}, injected
 	}
@@ -2192,6 +2197,129 @@ func TestCoordinatorRecordTerminalFailureIdempotentlyPreservesPausedVolumes(t *t
 	sb2, err := h.coord.EnsureSandbox(context.Background(), in2)
 	require.NoError(t, err)
 	require.True(t, sb2.Observation.VerifiedRunning())
+}
+
+func TestCoordinatorRollbackAndReconcileCheckpointPausePersistFenceBeforePrepareResume(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		viaReconcileMethod bool
+	}{
+		{name: "rollback_paused_capture", viaReconcileMethod: false},
+		{name: "reconcile_checkpoint_pause", viaReconcileMethod: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			driverA := drivertest.NewFakeBlockDriver(store)
+			var volDriverA *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+
+			hA := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriverA = newRecordingVolumeDriver(driverA, cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriverA
+			})
+
+			id := makeIdentity("sb-fence-order-"+tc.name, 1, 1)
+			spec0 := sampleVolumeSpec("ws-ord-0-"+tc.name, false, false)
+			spec1 := sampleVolumeSpec("ws-ord-1-"+tc.name, false, false)
+			in := makeEnsureInput(id, "tpl:pci")
+			in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec0, spec1}
+			_, err := hA.coord.EnsureSandbox(context.Background(), in)
+			require.NoError(t, err)
+
+			// fakeArtifactStore.HasCheckpointRecoveryHandle returns true by
+			// default, so restart recovery would adopt an intentional
+			// checkpoint pause if PausedForCheckpoint had not been cleared
+			// before PrepareResume ran.
+			var seenFenceBeforeResume bool
+			var seenPausedClearedBeforeResume bool
+			volDriverA.mu.Lock()
+			volDriverA.onPrepareResume = func(claimName string) {
+				if claimName == spec0.ClaimName {
+					rec, ok := hA.store.get(id.SandboxUID)
+					if ok {
+						seenFenceBeforeResume = rec.CaptureFenced
+						seenPausedClearedBeforeResume = rec.PausedForCheckpoint == ""
+					}
+				}
+			}
+			// Simulate a crash after ws-ord-0 was rewritten to Running by
+			// PrepareResume, before ws-ord-1 or RecoverCapture can finish.
+			volDriverA.prepareResumeErr[spec1.ClaimName] = errors.New("simulated crash mid-reattach")
+			volDriverA.mu.Unlock()
+
+			if tc.viaReconcileMethod {
+				_, err = hA.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+					SandboxID:  id.SandboxUID,
+					Identity:   &id,
+					SnapshotID: "ckpt-ord-" + tc.name,
+					Mode:       fastletapi.SnapshotModeFull,
+					Kind:       fastletapi.SnapshotKindCheckpoint,
+					KeepPaused: true,
+				})
+				require.NoError(t, err)
+				err = hA.coord.ReconcileCheckpointPause(context.Background(), id, "ckpt-ord-"+tc.name)
+				require.Error(t, err)
+			} else {
+				// Simulate control-plane cancellation of a locally consumable
+				// checkpoint so publishStagedArtifact invokes rollbackPausedCapture.
+				cancelCtx, cancel := context.WithCancelCause(context.Background())
+				hA.artifacts.publishCheckpointErr = errors.New("publish canceled")
+				_, err = hA.coord.CreateSnapshot(cancelCtx, &runtimecontract.SnapshotInput{
+					SandboxID:  id.SandboxUID,
+					Identity:   &id,
+					SnapshotID: "ckpt-ord-" + tc.name,
+					Mode:       fastletapi.SnapshotModeFull,
+					Kind:       fastletapi.SnapshotKindCheckpoint,
+					KeepPaused: true,
+					OnPublishing: func(runtimecontract.SnapshotPublishingInfo) {
+						cancel(runtimecontract.ErrPublishingCanceled)
+					},
+				})
+				require.Error(t, err)
+			}
+
+			assert.True(t, seenFenceBeforeResume, "CaptureFenced=true must be persisted BEFORE PrepareResume rewrites any lease")
+			assert.True(t, seenPausedClearedBeforeResume, "PausedForCheckpoint must be cleared BEFORE PrepareResume rewrites any lease")
+
+			// Verify durable record after the interrupted rollback is fenced and
+			// will NOT be adopted as an intentional pause on restart.
+			recMid, ok := hA.store.get(id.SandboxUID)
+			require.True(t, ok)
+			assert.True(t, recMid.CaptureFenced)
+			assert.Empty(t, recMid.PausedForCheckpoint)
+
+			// Restart Coordinator with a fresh driver on the shared store:
+			// Recover must finish the rollback (reattaching both leases and
+			// resuming the paused VM) instead of adopting an intentional pause.
+			driverB := drivertest.NewFakeBlockDriver(store)
+			volDriverB := newRecordingVolumeDriver(driverB, &eventLog{})
+			hB := newTestHarness(t, func(cfg *directvm.Config) {
+				cfg.Store = hA.store
+				cfg.Artifacts = hA.artifacts
+				cfg.Storage = hA.storage
+				cfg.Network = hA.network
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriverB
+			})
+
+			recovered, err := hB.coord.Recover(context.Background())
+			require.NoError(t, err)
+			require.Len(t, recovered, 1)
+			recFinal, ok := hA.store.get(id.SandboxUID)
+			require.True(t, ok)
+			assert.False(t, recFinal.CaptureFenced)
+			assert.Empty(t, recFinal.PausedForCheckpoint)
+			assert.Empty(t, recFinal.PausedVolumes)
+			require.NoError(t, hB.coord.ReconcileSandbox(context.Background(), id))
+			inspected, err := hB.coord.InspectSandbox(context.Background(), id)
+			require.NoError(t, err)
+			assert.True(t, inspected.Observation.VerifiedRunning(), "restart recovery + reconcile must finish rollback and leave VM verified running")
+		})
+	}
 }
 
 func TestCoordinatorCheckpointResumeIdentityMismatchCleansUpAndRecovers(t *testing.T) {
