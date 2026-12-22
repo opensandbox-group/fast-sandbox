@@ -470,6 +470,27 @@ func TestVolumeClaimTrackerSplitRoleInformerDrivenLifecycle(t *testing.T) {
 	resAfterTombstone.Cancel()
 }
 
+func TestVolumeClaimTrackerInformerUIDReplacementReleasesOldClaims(t *testing.T) {
+	inf := &fakeSandboxInformer{}
+	tracker := NewVolumeClaimTracker()
+	require.NoError(t, tracker.RegisterInformer(t.Context(), &fakeInformerCache{informer: inf}))
+
+	old := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-1", Namespace: "default", UID: "uid-1", Finalizers: []string{assignment.CleanupFinalizer}},
+		Spec:       apiv1alpha2.SandboxSpec{Volumes: []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-replaced", false)}},
+	}
+	inf.emitAdd(old.DeepCopy())
+
+	// After a relist, client-go can report a delete and re-create under the
+	// same name as one update between objects with different UIDs.
+	replacement := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sb-1", Namespace: "default", UID: "uid-2"}}
+	inf.emitUpdate(old.DeepCopy(), replacement)
+
+	res, err := tracker.Reserve(t.Context(), "default", "sb-3", "uid-3", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-replaced", false)})
+	require.NoError(t, err)
+	res.Cancel()
+}
+
 func TestVolumeClaimTrackerConcurrentRaceStress(t *testing.T) {
 	tracker := NewVolumeClaimTracker()
 	tracker.ReleaseWaitTimeout = 30 * time.Millisecond
