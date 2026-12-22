@@ -303,20 +303,17 @@ func TestReleaseOwnedDevicesByConfigRejectsReboundReplacementDaemon(t *testing.T
 
 	ln1, err := net.Listen("unix", boot1)
 	require.NoError(t, err)
-	var srv1 *http.Server
-	srv1 = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv1 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/list":
 			_, _ = w.Write([]byte(`{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"` + sbAConfig + `"}]}`))
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
 			// Simulate ublkd restarting and rebinding ublkd.sock BEFORE /v1/release dials.
+			// The reply is sent only when this handler returns, so the client cannot
+			// release before the rebind. Closing srv1 here could cut that reply short.
 			tmpLink := filepath.Join(dir, "ublkd.sock.next")
 			_ = os.Symlink("ublkd.b2.sock", tmpLink)
 			_ = os.Rename(tmpLink, sockLink)
 			_ = os.Remove(boot1)
-			go func() { _ = srv1.Close() }()
 		case "/v1/release":
 			t.Errorf("old daemon received /v1/release after restart")
 		}
