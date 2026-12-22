@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
@@ -142,10 +143,16 @@ func (c *Coordinator) recoverPreparingLocked(
 	}
 	if record.SeparateDisk != nil && c.storage != nil {
 		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
-		if err != nil {
+		switch {
+		case err == nil:
+			record.SeparateDisk = &recoveredDisk
+		case errors.Is(err, os.ErrNotExist):
+			// The disk was never created or a failed rollback already deleted
+			// it. Teardown releases by the persisted ref, which tolerates a
+			// missing file, so the remaining resources can still be released.
+		default:
 			return recoveredEntry{}, err
 		}
-		record.SeparateDisk = &recoveredDisk
 	}
 	// A Preparing checkpoint resume never launched the guest. Never call
 	// VolumeDriver.Release (which would destroy Paused leases or DeleteOnTermination

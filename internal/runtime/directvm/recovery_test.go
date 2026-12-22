@@ -3,6 +3,8 @@ package directvm_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -337,6 +339,35 @@ func TestRecoverPreparingReclaimsOrphanedSeparateDisk(t *testing.T) {
 	require.Contains(t, h.storage.recovered, attemptKey(id))
 	require.Contains(t, h.storage.released, attemptKey(id))
 	require.Empty(t, h.storage.disks, "orphaned separate disk must be reclaimed during Preparing recovery")
+	_, exists := h.store.get(id.SandboxUID)
+	require.False(t, exists)
+}
+
+func TestRecoverPreparingToleratesAlreadyReleasedSeparateDisk(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-released-disk", 1, 1)
+	cfg := makeEnsureInput(id, "ubuntu:22.04").Sandbox
+
+	// Simulate a Preparing record kept because a pre-launch rollback release
+	// failed after the separate disk had already been deleted.
+	diskRef := directvm.DiskRef{Identity: id, Path: "/var/lib/directvm/disks/sb-released-disk.ext4", Provider: "native"}
+	h.storage.recoverErr = fmt.Errorf("recover writable disk %q: %w", diskRef.Path, os.ErrNotExist)
+	h.store.seed(directvm.InstanceRecord{
+		Attempt:      directvm.VMRef{Identity: id, ContainerID: id.RuntimeInstanceID},
+		Config:       cfg,
+		Phase:        directvm.InstancePhasePreparing,
+		Source:       directvm.ArtifactRef{Ref: cfg.Desired.Image, Digest: "sha256:disk-1", Provider: "native"},
+		SeparateDisk: &directvm.DiskAttachment{Ref: diskRef},
+		CreatedAt:    h.now.Unix(),
+	})
+
+	recovered, err := h.coord.Recover(ctx)
+	require.NoError(t, err, "a missing separate disk must not block inventory recovery")
+	require.Empty(t, recovered)
+	require.Contains(t, h.storage.released, attemptKey(id))
 	_, exists := h.store.get(id.SandboxUID)
 	require.False(t, exists)
 }
