@@ -14,9 +14,13 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	actionapi "fast-sandbox/internal/protocol/action"
 )
 
@@ -1417,4 +1421,147 @@ func TestExecActionSensitiveInputPersistsAcrossMultipleHooks(t *testing.T) {
 	state.mu.RUnlock()
 	statuses, _ := mgr.Statuses(att.SandboxUID)
 	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+}
+
+func TestRunExecActionEmitsSpanWithLowCardinalityAttributes(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	handler := runtimeInitHandler()
+	handler.Exec.Command = []string{"/usr/bin/curl", "-H", "@{{.Sensitive.File}}", "http://{{.Attachment.Network.IP}}:44772/internal/init"}
+	mgr, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+	require.NoError(t, err)
+	mgr.SetExecBackoff(time.Millisecond, 2*time.Millisecond)
+	mgr.SetExecRunner(&recordingExecRunner{
+		fn: func(_ context.Context, attempt int, _ ExecRequest) ExecResult {
+			if attempt == 1 {
+				return ExecResult{ExitCode: 7, Stderr: "connect refused", Err: errors.New("exit status 7")}
+			}
+			return ExecResult{ExitCode: 0}
+		},
+	})
+
+	const (
+		stdinPayload = `{"sandboxId":"sb-trace","note":"do-not-export"}`
+		secretToken  = "X-EXECD-ACCESS-TOKEN: trace-secret-value\n"
+	)
+	att := attachment("sb-trace")
+	_, _, err = mgr.Reconcile(t.Context(), att, 1, []DesiredInput{{
+		Handler:        "runtime-init",
+		Input:          stdinPayload,
+		SensitiveInput: secretToken,
+	}})
+	require.NoError(t, err)
+
+	ctx, caller := observability.Start(t.Context(), "fastlet.create Sandbox")
+	require.NoError(t, mgr.ReachHook(ctx, att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
+	caller.End()
+
+	execSpans := spans.Named("action.handler.exec")
+	require.Len(t, execSpans, 1)
+	span := execSpans[0]
+	require.Equal(t, oteltrace.SpanKindInternal, span.SpanKind())
+	require.Equal(t, caller.SpanContext().TraceID(), span.SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), span.Parent().SpanID())
+	require.Equal(t, codes.Unset, span.Status().Code)
+
+	mode, ok := observabilitytest.Attribute(span, "fast_sandbox.action_mode")
+	require.True(t, ok)
+	require.Equal(t, "exec", mode)
+	name, ok := observabilitytest.Attribute(span, "fast_sandbox.action_handler")
+	require.True(t, ok)
+	require.Equal(t, "runtime-init", name)
+	op, ok := observabilitytest.Attribute(span, "fast_sandbox.action_operation")
+	require.True(t, ok)
+	require.Equal(t, execOpApply, op)
+	hook, ok := observabilitytest.Attribute(span, "fast_sandbox.action_hook")
+	require.True(t, ok)
+	require.Equal(t, string(actionapi.LifecycleHookDataPlaneReady), hook)
+	outcome, ok := observabilitytest.Attribute(span, "fast_sandbox.action_outcome")
+	require.True(t, ok)
+	require.Equal(t, execResultSuccess, outcome)
+	attempts, ok := observabilitytest.IntAttribute(span, "fast_sandbox.action_attempts")
+	require.True(t, ok)
+	require.Equal(t, int64(2), attempts)
+	for _, key := range []string{
+		"fast_sandbox.action_preparation_ms",
+		"fast_sandbox.action_exec_ms",
+		"fast_sandbox.action_backoff_ms",
+	} {
+		value, found := observabilitytest.IntAttribute(span, key)
+		require.True(t, found, "missing attribute %s", key)
+		require.GreaterOrEqual(t, value, int64(0))
+	}
+	for _, attr := range span.Attributes() {
+		raw := attr.Value.AsString()
+		require.NotContains(t, raw, "do-not-export")
+		require.NotContains(t, raw, "trace-secret-value")
+		require.NotContains(t, raw, "/usr/bin/curl")
+	}
+}
+
+func TestRunExecActionSpanRecordsErrorsAndEarlyReturn(t *testing.T) {
+	spans := observabilitytest.Install(t)
+
+	// Terminal failure with sensitive input records error status without leaking output.
+	failHandler := apiv1alpha2.ActionHandler{
+		Name:  "hookless-fail",
+		Hooks: nil,
+		Exec: &apiv1alpha2.ExecActionHandler{
+			TimeoutSeconds: 5,
+			MaxRetries:     0,
+			Command:        []string{"/usr/bin/curl", "-H", "@{{.Sensitive.File}}"},
+		},
+	}
+	mgr, err := NewManager([]apiv1alpha2.ActionHandler{failHandler}, nil)
+	require.NoError(t, err)
+	mgr.SetExecRunner(&recordingExecRunner{
+		fn: func(_ context.Context, _ int, _ ExecRequest) ExecResult {
+			return ExecResult{ExitCode: 22, Stderr: "leaked-output-secret", Err: errors.New("exit status 22")}
+		},
+	})
+
+	att := attachment("sb-trace-fail")
+	ctx, caller := observability.Start(t.Context(), "fastlet.create Sandbox")
+	_, _, err = mgr.Reconcile(ctx, att, 1, []DesiredInput{{
+		Handler:        "hookless-fail",
+		Input:          `{"sandboxId":"sb-trace-fail"}`,
+		SensitiveInput: "X-Token: leaked-token-value\n",
+	}})
+	caller.End()
+	require.ErrorContains(t, err, "exit=22")
+
+	// Template render error returns before finalizeExecAction and still closes its span.
+	ctx2, caller2 := observability.Start(t.Context(), "fastlet.create Sandbox")
+	err = mgr.runExecAction(ctx2, nil, failHandler, execOpApply, "", 1, attachment("sb-trace-bad"), `{}`, "", []string{"/bin/echo", "{{.MissingField}}"})
+	caller2.End()
+	require.Error(t, err)
+
+	execSpans := spans.Named("action.handler.exec")
+	require.Len(t, execSpans, 2)
+
+	failSpan := execSpans[0]
+	require.Equal(t, caller.SpanContext().SpanID(), failSpan.Parent().SpanID())
+	require.Equal(t, codes.Error, failSpan.Status().Code)
+	require.NotContains(t, failSpan.Status().Description, "leaked-output-secret")
+	require.NotContains(t, failSpan.Status().Description, "leaked-token-value")
+	_, hasHook := observabilitytest.Attribute(failSpan, "fast_sandbox.action_hook")
+	require.False(t, hasHook)
+	failOutcome, ok := observabilitytest.Attribute(failSpan, "fast_sandbox.action_outcome")
+	require.True(t, ok)
+	require.Equal(t, execResultError, failOutcome)
+	failAttempts, ok := observabilitytest.IntAttribute(failSpan, "fast_sandbox.action_attempts")
+	require.True(t, ok)
+	require.Equal(t, int64(1), failAttempts)
+
+	badSpan := execSpans[1]
+	require.Equal(t, caller2.SpanContext().SpanID(), badSpan.Parent().SpanID())
+	require.Equal(t, codes.Error, badSpan.Status().Code)
+	badOutcome, ok := observabilitytest.Attribute(badSpan, "fast_sandbox.action_outcome")
+	require.True(t, ok)
+	require.Equal(t, execResultError, badOutcome)
+	badAttempts, ok := observabilitytest.IntAttribute(badSpan, "fast_sandbox.action_attempts")
+	require.True(t, ok)
+	require.Equal(t, int64(0), badAttempts)
+	prepMs, ok := observabilitytest.IntAttribute(badSpan, "fast_sandbox.action_preparation_ms")
+	require.True(t, ok)
+	require.GreaterOrEqual(t, prepMs, int64(0))
 }

@@ -205,7 +205,7 @@ The synchronous Create trace is decomposed without changing the public RPC bound
 | Process | Bounded stages |
 |---|---|
 | Fast-Path | CRD create (`fastpath.create.crd_create`), idempotent intent adoption (with its idempotency read), assignment CAS (with the projection wait), rollback (`candidate_selection` and `fastlet_create` remain in Prometheus stage histograms only) |
-| Fastlet | READY wait (`fastlet.create.ready_wait`) and Action Handler calls (`action.handler.{invoke,relay}`); `validation`, `admission`, `binding_registration`, and `runtime_ensure` remain in Prometheus stage histograms only |
+| Fastlet | READY wait (`fastlet.create.ready_wait`) and Action Handler calls (`action.handler.{invoke,relay,exec}`); `validation`, `admission`, `binding_registration`, and `runtime_ensure` remain in Prometheus stage histograms only |
 | Firecracker | Flat stages directly under the Fastlet HTTP server span: `oci.prepare`, `runtime.prepare` (combining network slot acquire/guest apply, rootfs/instance prep, Infra prep, state save, and cgroup; records `fast_sandbox.network_acquire_ms`, `fast_sandbox.network_apply_ms`, and `fast_sandbox.infra_prepare_ms` attributes while keeping per-stage network/Infra Prometheus histograms unchanged), `vm.launch`, `vm.snapshot_load` (or `vm.configure` for RootfsOnly), `vm.guest_clock_sync`, and `firecracker.api GET /version` on Inspect |
 | containerd | existing-runtime inspect, image, spec, container, log, task create, task start |
 
