@@ -1,0 +1,213 @@
+package fsimage
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	volumecontract "fast-sandbox/internal/volume/contract"
+)
+
+func TestRevalidateAncestorsOrderAndBoundaries(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "volstore")
+	target := filepath.Join(root, "claims", "ns-a", "claim-1", "disk.ext4")
+
+	t.Run("walks top-down from root to parent dir", func(t *testing.T) {
+		var visited []string
+		revalidateAncestors(root, target, func(p string) error {
+			visited = append(visited, p)
+			return nil
+		})
+		assert.Equal(t, []string{
+			root,
+			filepath.Join(root, "claims"),
+			filepath.Join(root, "claims", "ns-a"),
+			filepath.Join(root, "claims", "ns-a", "claim-1"),
+		}, visited)
+	})
+
+	t.Run("stops early when an ancestor truly does not exist after parent sync", func(t *testing.T) {
+		var visited []string
+		revalidateAncestors(root, target, func(p string) error {
+			visited = append(visited, p)
+			if p == filepath.Join(root, "claims") {
+				return os.ErrNotExist
+			}
+			return nil
+		})
+		assert.Equal(t, []string{
+			root,
+			filepath.Join(root, "claims"),
+		}, visited)
+	})
+
+	t.Run("ignores paths outside root", func(t *testing.T) {
+		var called int
+		revalidateAncestors(root, filepath.Join(filepath.Dir(root), "other", "disk.ext4"), func(string) error {
+			called++
+			return nil
+		})
+		assert.Equal(t, 0, called)
+	})
+}
+
+func stageSyntheticClaim(t *testing.T, creatorUID string) (stagedDir, diskUUID string) {
+	t.Helper()
+	stagedDir = filepath.Join(t.TempDir(), "staged-claim")
+	require.NoError(t, os.MkdirAll(filepath.Join(stagedDir, "leases"), dirPerm))
+	diskUUID = uuid.NewString()
+	writeSyntheticExt4(
+		t,
+		filepath.Join(stagedDir, "disk.ext4"),
+		4<<20,
+		ext4FeatureIncompatCsumSeed,
+		ext4FeatureRoCompatMetaCsum,
+		ext4Magic,
+	)
+	require.NoError(t, StampUUIDFile(filepath.Join(stagedDir, "disk.ext4"), diskUUID))
+	require.NoError(t, WriteMeta(filepath.Join(stagedDir, "meta.json"), ClaimMeta{
+		SchemaVersion:       MetaSchemaVersion,
+		FSUUID:              diskUUID,
+		SizeBytes:           4 << 20,
+		VolumeEpoch:         1,
+		CreatedAt:           time.Now().UTC(),
+		CreatedBySandboxUID: creatorUID,
+	}))
+	return stagedDir, diskUUID
+}
+
+func TestStoreRevalidatesNegativeDentryOnCrossNodePrepareAndRelease(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	layout := Layout{Root: root}
+
+	// Pre-stage a valid claim outside root so we can move it into place on the
+	// first ancestor sync (simulating a cross-node NFSv4 claim hidden by a
+	// stale negative dentry until statx(AT_STATX_FORCE_SYNC) refreshes the
+	// parent directory's change attribute).
+	stagedDir, diskUUID := stageSyntheticClaim(t, "creator-uid")
+	claimDir := layout.ClaimDir("default", "cross-node-claim")
+	leasesDir := layout.ClaimLeasesDir("default", "cross-node-claim")
+
+	var mu sync.Mutex
+	var synced []string
+	var materialized atomic.Bool
+
+	store, err := NewStore(StoreConfig{
+		DriverKind: volumecontract.DriverKind("nfs4"),
+		MountPath:  root,
+		NodeName:   "worker-b",
+		Locker:     NewOFDLocker(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	store.syncPath = func(p string) error {
+		mu.Lock()
+		synced = append(synced, p)
+		mu.Unlock()
+		if p == root && materialized.CompareAndSwap(false, true) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(claimDir), dirPerm))
+			require.NoError(t, os.Rename(stagedDir, claimDir))
+		}
+		_, err := os.Stat(p)
+		return err
+	}
+
+	owner := fastletapi.SandboxIdentity{
+		Namespace:          "default",
+		Name:               "reader-1",
+		SandboxUID:         "reader-uid-1",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-1",
+		FastletPodUID:      "pod-b",
+	}
+
+	// Prepare with CreateIfNotExists=false initially sees ENOENT, triggers
+	// top-down ancestor revalidation, discovers the claim, and succeeds.
+	prepared, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "cross-node-claim",
+		ReadOnly:          true,
+		CreateIfNotExists: false,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, diskUUID, prepared.FSUUID)
+
+	mu.Lock()
+	assert.Contains(t, synced, root, "ENOENT must revalidate ancestors starting at root")
+	assert.Contains(t, synced, leasesDir, "ReadLeaseInventory must refresh leasesDir")
+	synced = nil
+	mu.Unlock()
+
+	// Subsequent cache-hit MarkMounted/Release must not trigger ancestor
+	// negative-dentry walks; only leasesDir is refreshed before reading leases.
+	require.NoError(t, store.MarkMounted(ctx, owner, "cross-node-claim"))
+	require.NoError(t, store.Release(ctx, owner, "cross-node-claim", volumecontract.ReleaseOptions{}))
+
+	mu.Lock()
+	assert.NotContains(t, synced, root, "cache-hit MarkMounted/Release must not walk ancestors")
+	assert.Contains(t, synced, leasesDir, "Release must refresh leasesDir before reading leases")
+	mu.Unlock()
+}
+
+func TestStoreReconcileClaimRevalidatesNegativeDentry(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	layout := Layout{Root: root}
+
+	stagedDir, _ := stageSyntheticClaim(t, "dead-uid")
+	// Stage lock files and a dead Paused lease so ReconcileClaim has work to do.
+	require.NoError(t, os.WriteFile(filepath.Join(stagedDir, "lock"), nil, filePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(stagedDir, "leases", ".ctl.lock"), nil, filePerm))
+	require.NoError(t, WriteLease(filepath.Join(stagedDir, "leases", "rw.json"), LeaseRecord{
+		SandboxUID:  "dead-uid",
+		SandboxName: "dead-sb",
+		Node:        "worker-a",
+		State:       LeaseStatePaused,
+		Epoch:       1,
+		UpdatedAt:   time.Now().UTC().Add(-time.Hour),
+	}))
+
+	claimDir := layout.ClaimDir("default", "reconcile-cross-node")
+	var materialized atomic.Bool
+
+	store, err := NewStore(StoreConfig{
+		DriverKind: volumecontract.DriverKind("nfs4"),
+		MountPath:  root,
+		NodeName:   "worker-b",
+		Locker:     NewOFDLocker(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	store.syncPath = func(p string) error {
+		if p == root && materialized.CompareAndSwap(false, true) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(claimDir), dirPerm))
+			require.NoError(t, os.Rename(stagedDir, claimDir))
+		}
+		_, err := os.Stat(p)
+		return err
+	}
+
+	res, err := store.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace:          "default",
+		ClaimName:          "reconcile-cross-node",
+		ExpectedSandboxUID: "dead-uid",
+	}, func(_ context.Context, _, _, _ string) (bool, error) {
+		return false, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ReclaimedLeases)
+	_, statErr := os.Stat(layout.ClaimRWLeasePath("default", "reconcile-cross-node"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+}

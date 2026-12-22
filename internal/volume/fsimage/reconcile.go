@@ -71,6 +71,7 @@ func (s *Store) ReconcileOrphans(ctx context.Context, isSandboxAlive volumecontr
 	}
 
 	claimsRoot := s.layout.ClaimsDir()
+	s.refreshDir(claimsRoot)
 	nsEntries, err := os.ReadDir(claimsRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -120,6 +121,7 @@ func (s *Store) reconcileNamespaceOrphans(
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
 ) error {
 	nsDir := s.layout.NamespaceDir(namespace)
+	s.refreshDir(nsDir)
 	claimEntries, err := os.ReadDir(nsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -158,7 +160,7 @@ func (s *Store) reconcileOrphanDirEntry(
 	if strings.HasPrefix(name, ".") {
 		return nil
 	}
-	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(namespace, name))
+	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(namespace, name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -222,7 +224,7 @@ func (s *Store) reconcileClaim(
 	skipContended bool,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	claimDir := s.layout.ClaimDir(req.Namespace, req.ClaimName)
-	if _, err := os.Lstat(claimDir); err != nil {
+	if _, err := s.lstatPath(claimDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if req.ExpectedSandboxUID != "" {
 				return volumecontract.VolumeClaimReconcileResult{}, s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
@@ -233,7 +235,7 @@ func (s *Store) reconcileClaim(
 	}
 
 	lockPath := s.layout.ClaimLockPath(req.Namespace, req.ClaimName)
-	claimLock, err := tryLockExisting(s.locker, lockPath, LockExclusive)
+	claimLock, err := s.tryLockExisting(lockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, ErrLockContended) {
 			return s.reconcileContendedClaim(ctx, req, filter, isSandboxAlive, skipContended)
@@ -244,7 +246,7 @@ func (s *Store) reconcileClaim(
 	defer func() { _ = unlockClaim() }()
 
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(req.Namespace, req.ClaimName)
-	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
+	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if req.ExpectedSandboxUID != "" {
@@ -257,10 +259,10 @@ func (s *Store) reconcileClaim(
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if current, err := checkLockMatchesOrAbsent(claimLock, lockPath); err != nil || !current {
+	if current, err := s.checkLockMatchesOrAbsent(claimLock, lockPath); err != nil || !current {
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
-	if current, err := checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
+	if current, err := s.checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
 
@@ -302,7 +304,7 @@ func (s *Store) reconcileContendedClaim(
 	skipContended bool,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	lockPath := s.layout.ClaimLockPath(req.Namespace, req.ClaimName)
-	sharedLock, sharedErr := tryLockExisting(s.locker, lockPath, LockShared)
+	sharedLock, sharedErr := s.tryLockExisting(lockPath, LockShared)
 	hasSharedLock := sharedErr == nil
 	if hasSharedLock && sharedLock != nil {
 		defer func() { _ = sharedLock.Unlock() }()
@@ -311,7 +313,7 @@ func (s *Store) reconcileContendedClaim(
 	}
 
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(req.Namespace, req.ClaimName)
-	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
+	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return volumecontract.VolumeClaimReconcileResult{}, s.cleanupExpectedStagedDirs(req)
@@ -321,16 +323,16 @@ func (s *Store) reconcileContendedClaim(
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if current, err := checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
+	if current, err := s.checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
 	if hasSharedLock {
-		if current, err := checkLockMatchesOrAbsent(sharedLock, lockPath); err != nil || !current {
+		if current, err := s.checkLockMatchesOrAbsent(sharedLock, lockPath); err != nil || !current {
 			return volumecontract.VolumeClaimReconcileResult{}, err
 		}
 	}
 
-	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
+	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
 	if err != nil {
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
@@ -480,13 +482,13 @@ func (s *Store) reconcileClaimUnderExclusiveLocks(
 	filter func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
 ) (res volumecontract.VolumeClaimReconcileResult, deletingDir string, autoDeleteUID string, retErr error) {
-	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
+	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))
 	if err != nil || inv.Empty() {
 		return res, "", "", err
 	}
 
 	metaPath := s.layout.ClaimMetaPath(req.Namespace, req.ClaimName)
-	meta, metaErr := ReadMeta(metaPath)
+	meta, metaErr := s.readMeta(metaPath)
 	metaExists := metaErr == nil
 	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
 		return res, "", "", metaErr
