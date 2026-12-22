@@ -1211,8 +1211,18 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 
 	// Refuse immediately without disturbing the live handle if a newer/different
 	// incarnation of the same SandboxUID holds this claim in-process.
-	if active, ok := s.getHandle(key); ok && active.fence != ownerFence {
+	active, held := s.getHandle(key)
+	if held && active.fence != ownerFence {
 		return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
+	}
+	// With the store unmounted every claim looks missing, so a claim this
+	// process holds would pass for released while its lease stays on the
+	// share. A claim it does not hold has nothing local to give up, which is
+	// also how a Prepare that failed this same check is rolled back.
+	if held {
+		if err := s.verifyMountReady(); err != nil {
+			return err
+		}
 	}
 
 	releaseLocalHandle := func() error {
