@@ -72,12 +72,12 @@ func TestLocalBlobPinsSurviveEvictionUntilDeviceCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, os.SameFile(source, pin))
 	require.Equal(t, desc.Digest.String(), lowers[0].Digest)
-	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.ErrorContains(t, trimBlobCache(0, 0, 0, trimForRecovery), "live device files retained")
 	require.FileExists(t, blobCachePath(desc.Digest))
 	require.Equal(t, lowers, cachedLowers(t.Context(), home, image), "pin creation is idempotent")
 	// Existing teardown removes the owning directory after device release.
 	require.NoError(t, os.RemoveAll(home))
-	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoError(t, trimBlobCache(0, 0, 0, trimForRecovery))
 	require.Empty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File, "evicted blobs use remote digest/size")
 }
 
@@ -87,7 +87,7 @@ func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
 	second, _ := retainTestBlob(t, "new")
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(blobCachePath(first.Digest), old, old))
-	require.NoError(t, trimBlobCache(3, 1, 0))
+	require.NoError(t, trimBlobCache(3, 1, 0, trimForRecovery))
 	require.NoFileExists(t, blobCachePath(first.Digest))
 	require.FileExists(t, blobCachePath(second.Digest))
 	image := blobTestImage(t, second)
@@ -98,7 +98,49 @@ func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
 	require.Error(t, retainBlob(path, digest.FromString("add"), 3))
 	require.FileExists(t, path, "rejected admission leaves staging for normal cleanup")
 	require.FileExists(t, blobCachePath(second.Digest))
-	require.Error(t, trimBlobCache(100, 100, ^uint64(0)), "free-space protection preserves live files")
+	require.Error(t, trimBlobCache(100, 100, ^uint64(0), trimForRecovery), "free-space protection preserves live files")
+}
+
+func TestBlobAdmissionKeepsEvictableFilesWhenPinsPreventFit(t *testing.T) {
+	for _, link := range []bool{false, true} {
+		t.Run(fmt.Sprintf("link=%t", link), func(t *testing.T) {
+			setupBlobCache(t)
+			cold, _ := retainTestBlob(t, "ab")
+			live, _ := retainTestBlob(t, "12345678")
+			pin := filepath.Join(t.TempDir(), "pin")
+			require.NoError(t, os.Link(blobCachePath(live.Digest), pin))
+			global.blobCacheMaxBytes = 10
+			source := filepath.Join(t.TempDir(), "incoming")
+			require.NoError(t, os.WriteFile(source, []byte("xyz"), 0600))
+			sum := digest.FromString("xyz")
+
+			require.ErrorContains(t, retainBlobWithMode(source, sum, 3, link), "live device files retained")
+			require.FileExists(t, source)
+			require.NoFileExists(t, blobCachePath(sum))
+			require.FileExists(t, blobCachePath(cold.Digest))
+			require.FileExists(t, blobCachePath(live.Digest))
+
+			// At the exact boundary, evicting the cold file is sufficient.
+			global.blobCacheMaxBytes = 11
+			require.NoError(t, retainBlobWithMode(source, sum, 3, link))
+			require.NoFileExists(t, blobCachePath(cold.Digest))
+			require.FileExists(t, blobCachePath(live.Digest))
+			require.FileExists(t, blobCachePath(sum))
+		})
+	}
+}
+
+func TestBlobCachePinnedFileLimitStillAllowsStagingRecovery(t *testing.T) {
+	setupBlobCache(t)
+	cold, _ := retainTestBlob(t, "cold")
+	live, _ := retainTestBlob(t, "live")
+	require.NoError(t, os.Link(blobCachePath(live.Digest), filepath.Join(t.TempDir(), "pin")))
+
+	require.ErrorContains(t, trimBlobCache(100, 0, 0, trimForAdmission), "live device files retained")
+	require.FileExists(t, blobCachePath(cold.Digest))
+	require.ErrorContains(t, trimBlobCache(100, 0, 0, trimForRecovery), "live device files retained")
+	require.NoFileExists(t, blobCachePath(cold.Digest))
+	require.FileExists(t, blobCachePath(live.Digest))
 }
 
 func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
@@ -449,7 +491,7 @@ func TestCacheCheckpointWithPinProtectsBlobsAndManifestsDuringUpload(t *testing.
 	}
 
 	// Aggressive eviction must preserve 100% of pinned blobs and manifests.
-	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.ErrorContains(t, trimBlobCache(0, 0, 0, trimForRecovery), "live device files retained")
 	require.FileExists(t, blobCachePath(layerSum))
 	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
 	for _, path := range []string{rootCachePath, snapCachePath, templateCachePath} {
@@ -458,7 +500,7 @@ func TestCacheCheckpointWithPinProtectsBlobsAndManifestsDuringUpload(t *testing.
 
 	// Removing staging drops Nlink back to 1 and allows normal LRU reclamation.
 	require.NoError(t, os.RemoveAll(staging))
-	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoError(t, trimBlobCache(0, 0, 0, trimForRecovery))
 	require.NoFileExists(t, blobCachePath(layerSum))
 	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
 	for _, path := range []string{rootCachePath, snapCachePath, templateCachePath} {
@@ -533,7 +575,7 @@ func TestCacheCheckpointWithPinRootfsOnlyAndPreexistingBlob(t *testing.T) {
 		require.EqualValues(t, 2, info.Sys().(*syscall.Stat_t).Nlink)
 	}
 
-	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.ErrorContains(t, trimBlobCache(0, 0, 0, trimForRecovery), "live device files retained")
 	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
 	require.FileExists(t, blobCachePath(layerDesc.Digest))
 	require.FileExists(t, rootCachePath)
@@ -546,7 +588,7 @@ func TestCacheCheckpointWithPinRootfsOnlyAndPreexistingBlob(t *testing.T) {
 	// After removing pinDir, pre-existing blob and RootfsOnly manifests reclaim normally.
 	global.blobCacheMaxBytes = 1 << 20
 	require.NoError(t, os.RemoveAll(pinDir))
-	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoError(t, trimBlobCache(0, 0, 0, trimForRecovery))
 	require.NoFileExists(t, blobCachePath(layerDesc.Digest))
 	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
 	require.NoFileExists(t, rootCachePath)
@@ -604,13 +646,13 @@ func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *
 	inheritedInfo, err := os.Stat(blobCachePath(inheritedDesc.Digest))
 	require.NoError(t, err)
 	require.EqualValues(t, 2, inheritedInfo.Sys().(*syscall.Stat_t).Nlink)
-	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.ErrorContains(t, trimBlobCache(0, 0, 0, trimForRecovery), "live device files retained")
 	require.FileExists(t, blobCachePath(inheritedDesc.Digest))
 	require.FileExists(t, blobCachePath(newDesc.Digest))
 
 	// Removing staging drops Nlink back to 1 and allows normal LRU reclamation.
 	require.NoError(t, os.RemoveAll(staging))
-	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoError(t, trimBlobCache(0, 0, 0, trimForRecovery))
 	require.NoFileExists(t, blobCachePath(inheritedDesc.Digest))
 	require.NoFileExists(t, blobCachePath(newDesc.Digest))
 
