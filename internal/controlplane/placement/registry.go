@@ -813,19 +813,19 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	r.mu.RUnlock()
 
 	heartbeats := heartbeatAgeSummary{}
+	var rejected rejectionSummary
 	var blockedNodes map[string]struct{}
 	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
 		blockedNodes = resourceBlockedNodes(slots, request.Now, staleAfter)
 	}
 	runtimeBlocked := r.runtimeBlockedNodes(slots, request.Now, staleAfter)
 	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
-	var rejected rejectionSummary
 	ranked := make([]rankedFastlet, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
 		info := slot.info
 		heartbeats.observe(info.LastHeartbeat, request.Now, staleAfter)
-		if reason := hardFilter(info, request, staleAfter, blockedNodes, runtimeBlocked); reason != filterPass {
+		if reason := hardFilter(&info, &request, staleAfter, blockedNodes, runtimeBlocked); reason != filterPass {
 			slot.mu.RUnlock()
 			rejected[reason] = true
 			continue
@@ -850,9 +850,6 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		slot.mu.RUnlock()
 	}
 	recordHeartbeatAgeSummary(heartbeats)
-	if len(ranked) == 0 {
-		rejected.recordNoCandidate()
-	}
 	sort.Slice(ranked, func(i, j int) bool {
 		left, right := ranked[i], ranked[j]
 		if left.affinityHit != right.affinityHit {
@@ -894,10 +891,13 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		ranked[index].slot.mu.RUnlock()
 	}
 	recordTopK(len(slots), eligibleCount, request.Image, selectedImageHit)
+	if eligibleCount == 0 {
+		rejected.recordNoCandidate()
+	}
 	return selected
 }
 
-func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) filterResult {
+func hardFilter(info *FastletInfo, request *CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) filterResult {
 	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
 		return outsidePool
 	}
@@ -933,7 +933,7 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 	if info.Capacity() <= 0 || info.SchedulingUsed() >= info.Capacity() {
 		return noFreeSlots
 	}
-	if !matchesProfile(&info, &request) {
+	if !matchesProfile(info, request) {
 		return incompatibleProfile
 	}
 	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
@@ -1097,12 +1097,12 @@ func ResourceAdmissionHealthy(info FastletInfo, now time.Time, staleAfter time.D
 // Pool scaling, and the operator summary. Profile and node-pressure filters are
 // deliberately applied by their callers.
 func ResourceSchedulability(info FastletInfo, now time.Time, staleAfter time.Duration) SchedulabilityView {
-	view, _ := resourceSchedulability(info, now, staleAfter)
+	view, _ := resourceSchedulability(&info, now, staleAfter)
 	return view
 }
 
-func resourceSchedulability(info FastletInfo, now time.Time, staleAfter time.Duration) (SchedulabilityView, filterResult) {
-	if !ResourceAdmissionHealthy(info, now, staleAfter) {
+func resourceSchedulability(info *FastletInfo, now time.Time, staleAfter time.Duration) (SchedulabilityView, filterResult) {
+	if !ResourceAdmissionHealthy(*info, now, staleAfter) {
 		return SchedulabilityView{}, resourceAdmissionClosed
 	}
 	free := ResourceDemand{CPU: info.ResourceCapacity.CPU.DeepCopy(), Memory: info.ResourceCapacity.Memory.DeepCopy()}
