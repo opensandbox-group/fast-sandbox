@@ -110,6 +110,12 @@ func EnsureSeeds(ctx context.Context, layout Layout, locker Locker, sizes []int6
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("stat seed %q: %w", seedPath, err)
 		}
+		revalidateAncestors(layout.Root, seedPath, forceSyncPath)
+		if _, err := os.Stat(seedPath); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat seed %q: %w", seedPath, err)
+		}
 		if err := createSeedFile(ctx, seedPath, sizeBytes, opts); err != nil {
 			return err
 		}
@@ -244,6 +250,11 @@ func findBestSeed(layout Layout, targetSize int64) (bestPath string, bestSize in
 	exact := layout.SeedPath(targetSize)
 	if info, err := os.Stat(exact); err == nil && info.Mode().IsRegular() {
 		return exact, targetSize, true
+	} else if errors.Is(err, os.ErrNotExist) {
+		revalidateAncestors(layout.Root, exact, forceSyncPath)
+		if info, err := os.Stat(exact); err == nil && info.Mode().IsRegular() {
+			return exact, targetSize, true
+		}
 	}
 	entries, err := os.ReadDir(layout.SeedsDir())
 	if err != nil {
