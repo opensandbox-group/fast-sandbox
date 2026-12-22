@@ -33,8 +33,6 @@ type VolumeReconcilerConfig struct {
 	MountPath              string
 	NodeName               string
 	DeliveryMode           string
-	AllowRootDevice        bool
-	IOEngine               string
 	ForeignLeaseStaleAfter time.Duration
 }
 
@@ -215,8 +213,6 @@ func (v *VolumeReconciler) openAndCacheDriverLocked(ctx context.Context) (volume
 		MountPath:              v.cfg.MountPath,
 		NodeName:               v.cfg.NodeName,
 		DeliveryMode:           v.cfg.DeliveryMode,
-		AllowRootDevice:        v.cfg.AllowRootDevice,
-		IOEngine:               v.cfg.IOEngine,
 		ForeignLeaseStaleAfter: v.cfg.ForeignLeaseStaleAfter,
 	})
 	if err != nil {

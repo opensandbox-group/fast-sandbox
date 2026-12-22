@@ -14,6 +14,7 @@ import (
 
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
+	"fast-sandbox/internal/volume/drivers/posix"
 	"fast-sandbox/internal/volume/drivertest"
 )
 
@@ -22,11 +23,21 @@ func TestOpenVolumeBackendAutoDetectsPOSIX(t *testing.T) {
 	mountPath := t.TempDir()
 
 	f := New(volumecatalog.Builtin())
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindPOSIX, func(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		return posix.Open(ctx, posix.Config{
+			MountPath:              cfg.MountPath,
+			NodeName:               cfg.NodeName,
+			DeliveryMode:           cfg.DeliveryMode,
+			Provision:              cfg.Provision,
+			OnLeaseConflict:        cfg.OnLeaseConflict,
+			ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
+			CheckMountIsolated:     func(string) (bool, error) { return true, nil },
+		})
+	}))
 	assembled, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
-		Driver:          volumecontract.DriverKindAuto,
-		MountPath:       mountPath,
-		NodeName:        "node-a",
-		AllowRootDevice: true,
+		Driver:    volumecontract.DriverKindAuto,
+		MountPath: mountPath,
+		NodeName:  "node-a",
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, assembled.Close()) }()

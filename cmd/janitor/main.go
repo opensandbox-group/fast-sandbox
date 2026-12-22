@@ -47,7 +47,6 @@ type janitorFlags struct {
 	volumeMountPath         string
 	volumeDriver            string
 	volumeDeliveryMode      string
-	volumeAllowRootDevice   bool
 	volumeSweepInterval     time.Duration
 }
 
@@ -66,7 +65,6 @@ func parseJanitorFlags() janitorFlags {
 	flag.StringVar(&cfg.volumeMountPath, "volume-mount-path", os.Getenv("FAST_SANDBOX_VOLUME_MOUNT_PATH"), "Shared volumeStore mount path for orphan lease reclamation; empty disables it")
 	flag.StringVar(&cfg.volumeDriver, "volume-driver", os.Getenv("FAST_SANDBOX_VOLUME_DRIVER"), "Shared volumeStore driver kind (auto, nfs4, juicefs, cephfs, posix)")
 	flag.StringVar(&cfg.volumeDeliveryMode, "volume-delivery-mode", os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE"), "Shared volumeStore delivery mode (hostpath, csi-pvc)")
-	flag.BoolVar(&cfg.volumeAllowRootDevice, "volume-allow-root-device", os.Getenv("FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE") == "true", "Allow local posix volumeStore sharing host root st_dev (dev/CI only)")
 	flag.DurationVar(&cfg.volumeSweepInterval, "volume-sweep-interval", janitor.DefaultVolumeSweepInterval, "Interval for node-sharded volume orphan lease sweep")
 	componentlog.InitFlags(nil)
 	flag.Parse()
@@ -219,11 +217,10 @@ func buildVolumeReconciler(k8sClient client.Client, cfg janitorFlags) (*janitor.
 		k8sClient,
 		volumefactory.New(volumecatalog.Builtin()),
 		janitor.VolumeReconcilerConfig{
-			Driver:          volumecontract.DriverKind(cfg.volumeDriver),
-			MountPath:       cfg.volumeMountPath,
-			NodeName:        cfg.nodeName,
-			DeliveryMode:    cfg.volumeDeliveryMode,
-			AllowRootDevice: cfg.volumeAllowRootDevice,
+			Driver:       volumecontract.DriverKind(cfg.volumeDriver),
+			MountPath:    cfg.volumeMountPath,
+			NodeName:     cfg.nodeName,
+			DeliveryMode: cfg.volumeDeliveryMode,
 		},
 	)
 	return reconciler, []nodecleanup.ServerOption{nodecleanup.WithVolumeReconciler(reconciler)}

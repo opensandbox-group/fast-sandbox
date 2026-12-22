@@ -1,7 +1,7 @@
 // Package posix implements the local host XFS/ext4 VolumeDriver backed by
 // internal/volume/fsimage. It uses F_OFD_SETLK locking, FICLONE ->
-// copy_file_range -> SEEK_DATA seed cloning, st_dev mountpoint isolation (with
-// an explicit dev/CI allowRootDevice opt-in), and write+fdatasync health probes.
+// copy_file_range -> SEEK_DATA seed cloning, st_dev mountpoint isolation,
+// IOEngine "Sync", and write+fdatasync health probes.
 package posix
 
 import (
@@ -17,15 +17,9 @@ import (
 
 // Config configures the built-in local POSIX VolumeDriver.
 type Config struct {
-	MountPath    string
-	NodeName     string
-	DeliveryMode string
-	// AllowRootDevice explicitly opts into using a directory on the host root
-	// filesystem (st_dev == parent st_dev) for single-node development and CI.
-	AllowRootDevice bool
-	// IOEngine selects Firecracker's drive io_engine ("Sync" default, or "Async"
-	// for io_uring-capable local XFS).
-	IOEngine               string
+	MountPath              string
+	NodeName               string
+	DeliveryMode           string
 	Provision              fsimage.ProvisionOptions
 	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
 	ForeignLeaseStaleAfter time.Duration
@@ -42,9 +36,6 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 	if cfg.MountPath == "" {
 		return volumecontract.AssembledVolumeBackend{}, fmt.Errorf("%w: posix mount path is required", volumecontract.ErrInvalidVolumeRequest)
 	}
-	if cfg.IOEngine != "" && cfg.IOEngine != volumecontract.IOEngineSync && cfg.IOEngine != volumecontract.IOEngineAsync {
-		return volumecontract.AssembledVolumeBackend{}, fmt.Errorf("%w: unsupported posix ioEngine %q", volumecontract.ErrInvalidVolumeRequest, cfg.IOEngine)
-	}
 
 	provision := cfg.Provision
 	if !provision.Clone.DisableFICLONE {
@@ -60,7 +51,7 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 		DriverKind:             volumecatalog.DriverKindPOSIX,
 		MountPath:              cfg.MountPath,
 		NodeName:               cfg.NodeName,
-		IOEngine:               cfg.IOEngine,
+		IOEngine:               volumecontract.IOEngineSync,
 		Locker:                 fsimage.NewOFDLocker(),
 		Provision:              provision,
 		CheckMountReady:        checkMountReady,
@@ -80,9 +71,6 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 }
 
 func buildMountReadyGuard(cfg Config) func() error {
-	if cfg.AllowRootDevice && cfg.DeliveryMode != volumecatalog.DeliveryModeCSIPVC {
-		return nil
-	}
 	return func() error {
 		if _, reason, err := validateMount(cfg); err != nil {
 			if reason == "FUSEOverCSIPVCRejected" {
@@ -149,18 +137,16 @@ func validateMount(cfg Config) (volumecontract.CapabilityState, string, error) {
 			return volumecontract.CapabilityDegraded, "StatFSFailed", statErr
 		}
 	}
-	if !cfg.AllowRootDevice {
-		checkIsolated := cfg.CheckMountIsolated
-		if checkIsolated == nil {
-			checkIsolated = fsimage.CheckMountIsolated
-		}
-		isolated, isoErr := checkIsolated(cfg.MountPath)
-		if isoErr != nil {
-			return volumecontract.CapabilityDegraded, "MountIsolationCheckFailed", fmt.Errorf("check mount isolation for %q: %w", cfg.MountPath, isoErr)
-		}
-		if !isolated {
-			return volumecontract.CapabilityDegraded, "MountPointNotIsolated", fmt.Errorf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only for dev/CI)", cfg.MountPath)
-		}
+	checkIsolated := cfg.CheckMountIsolated
+	if checkIsolated == nil {
+		checkIsolated = fsimage.CheckMountIsolated
+	}
+	isolated, isoErr := checkIsolated(cfg.MountPath)
+	if isoErr != nil {
+		return volumecontract.CapabilityDegraded, "MountIsolationCheckFailed", fmt.Errorf("check mount isolation for %q: %w", cfg.MountPath, isoErr)
+	}
+	if !isolated {
+		return volumecontract.CapabilityDegraded, "MountPointNotIsolated", fmt.Errorf("volume mount path %q shares st_dev with its parent directory", cfg.MountPath)
 	}
 	return volumecontract.CapabilityReady, "", nil
 }

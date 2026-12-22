@@ -66,12 +66,4 @@ func TestCephFSProbeValidation(t *testing.T) {
 		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
 		assert.Equal(t, "MountPointNotIsolated", report.Reason)
 	})
-
-	t.Run("Open rejects Async ioEngine", func(t *testing.T) {
-		_, err := Open(ctx, Config{
-			MountPath: t.TempDir(),
-			IOEngine:  volumecontract.IOEngineAsync,
-		})
-		require.ErrorIs(t, err, volumecontract.ErrInvalidVolumeRequest)
-	})
 }

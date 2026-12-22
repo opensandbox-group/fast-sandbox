@@ -98,7 +98,7 @@ type volumeStoreFlight struct {
 }
 
 func volumeStoreConfigKey(cfg VolumeStoreConfig) string {
-	return fmt.Sprintf("%s|%s|%s|%t|%s|%v", cfg.MountPath, cfg.Driver, cfg.DeliveryMode, cfg.AllowRootDevice, cfg.StateRoot, cfg.SeedSizes)
+	return fmt.Sprintf("%s|%s|%s|%s|%v", cfg.MountPath, cfg.Driver, cfg.DeliveryMode, cfg.StateRoot, cfg.SeedSizes)
 }
 
 // NewManager assembles the readiness manager.

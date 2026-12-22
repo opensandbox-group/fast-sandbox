@@ -1207,22 +1207,12 @@ func volumeBackendConfigFromEnvironment(nodeName string) (volumefactory.BackendC
 	if mountPath == "" && driver == "" {
 		return volumefactory.BackendConfig{}, false, nil
 	}
-	allowRootDevice := false
-	if raw := strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE")); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return volumefactory.BackendConfig{}, true, fmt.Errorf("invalid FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE=%q: %w", raw, err)
-		}
-		allowRootDevice = parsed
-	}
 	return volumefactory.BackendConfig{
-		Driver:          volumecontract.DriverKind(driver),
-		MountPath:       mountPath,
-		NodeName:        nodeName,
-		DeliveryMode:    strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE")),
-		AllowRootDevice: allowRootDevice,
-		IOEngine:        strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_IO_ENGINE")),
-		ProbeTimeout:    volumeStartupProbeTimeout,
+		Driver:       volumecontract.DriverKind(driver),
+		MountPath:    mountPath,
+		NodeName:     nodeName,
+		DeliveryMode: strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE")),
+		ProbeTimeout: volumeStartupProbeTimeout,
 	}, true, nil
 }
 

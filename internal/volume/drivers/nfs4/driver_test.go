@@ -175,12 +175,4 @@ func TestNFS4ProbeAndMountInfoValidation(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Empty(t, reason)
 	})
-
-	t.Run("Open rejects Async ioEngine", func(t *testing.T) {
-		_, err := Open(ctx, Config{
-			MountPath: t.TempDir(),
-			IOEngine:  volumecontract.IOEngineAsync,
-		})
-		require.ErrorIs(t, err, volumecontract.ErrInvalidVolumeRequest)
-	})
 }
