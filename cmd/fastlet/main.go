@@ -287,31 +287,15 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		return err
 	}
 
-	var stateMover runtimecontract.StateMover
-	if actionManager != nil {
-		stateMover = actionManager
+	backendCfg, err := buildRuntimeBackendConfig(
+		runtimeProfile, runtimeSocket, podName, podUID, namespace,
+		runtimeCgroups, networkManager, infraManager, registryProvider,
+		nodeCleanupClient, actionManager, boundedRootfsBoot, resourceProfile, volumeDriver,
+	)
+	if err != nil {
+		return err
 	}
-	ownerAnchorRoot := ""
-	if networkStateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT"); networkStateRoot != "" {
-		ownerAnchorRoot = filepath.Join(networkStateRoot, "owner-anchors")
-	}
-	assembled, err := openFastletRuntimeBackend(runCtx, deps, runtimefactory.BackendConfig{
-		Profile:           runtimeProfile,
-		SocketPath:        runtimeSocket,
-		FastletPodName:    podName,
-		FastletPodUID:     podUID,
-		FastletNamespace:  namespace,
-		RuntimeCgroups:    runtimeCgroups,
-		NetworkManager:    networkManager,
-		InfraManager:      infraManager,
-		RegistryProvider:  registryProvider,
-		NodeCleanup:       nodeCleanupClient,
-		StateMover:        stateMover,
-		AgentSocket:       getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
-		BoundedRootfsBoot: boundedRootfsBoot,
-		OwnerAnchorRoot:   ownerAnchorRoot,
-		VolumeDriver:      volumeDriver,
-	}, &cleanups)
+	assembled, err := openFastletRuntimeBackend(runCtx, deps, backendCfg, &cleanups)
 	if err != nil {
 		return err
 	}
@@ -772,6 +756,65 @@ func newNetworkManager(capacity int, podUID string, networkMode runtimecatalog.N
 	return fastletnetwork.NewManager(config, driver, store)
 }
 
+func buildRuntimeBackendConfig(
+	runtimeProfile runtimecatalog.RuntimeProfile,
+	runtimeSocket, podName, podUID, namespace string,
+	runtimeCgroups *podcgroup.RuntimeManager,
+	networkManager *fastletnetwork.Manager,
+	infraManager *fastletinfra.Manager,
+	registryProvider registryconfig.Provider,
+	nodeCleanupClient nodecleanup.RuntimeProcessCleaner,
+	actionManager *fastletaction.Manager,
+	boundedRootfsBoot bool,
+	resourceProfile apiv1alpha2.SandboxResourceProfile,
+	volumeDriver volumecontract.VolumeDriver,
+) (runtimefactory.BackendConfig, error) {
+	gpuConfig, err := gpuConfigFromEnvironment(resourceProfile)
+	if err != nil {
+		return runtimefactory.BackendConfig{}, fmt.Errorf("configure GPU allocation: %w", err)
+	}
+	var stateMover runtimecontract.StateMover
+	if actionManager != nil {
+		stateMover = actionManager
+	}
+	ownerAnchorRoot := ""
+	if networkStateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT"); networkStateRoot != "" {
+		ownerAnchorRoot = filepath.Join(networkStateRoot, "owner-anchors")
+	}
+	return runtimefactory.BackendConfig{
+		Profile:           runtimeProfile,
+		SocketPath:        runtimeSocket,
+		FastletPodName:    podName,
+		FastletPodUID:     podUID,
+		FastletNamespace:  namespace,
+		RuntimeCgroups:    runtimeCgroups,
+		NetworkManager:    networkManager,
+		InfraManager:      infraManager,
+		RegistryProvider:  registryProvider,
+		NodeCleanup:       nodeCleanupClient,
+		StateMover:        stateMover,
+		AgentSocket:       getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
+		BoundedRootfsBoot: boundedRootfsBoot,
+		OwnerAnchorRoot:   ownerAnchorRoot,
+		GPU:               gpuConfig,
+		VolumeDriver:      volumeDriver,
+	}, nil
+}
+
+func gpuConfigFromEnvironment(profile apiv1alpha2.SandboxResourceProfile) (*runtimefactory.GPUConfig, error) {
+	if profile.GPUs == 0 {
+		return nil, nil //nolint:nilnil // CPU-only pools do not configure GPU allocation
+	}
+	expectedDevices, err := strconv.Atoi(os.Getenv("FAST_SANDBOX_GPU_EXPECTED_DEVICES"))
+	if err != nil || expectedDevices != capacityFromEnvironment()*int(profile.GPUs) {
+		return nil, fmt.Errorf("%w: GPU capacity does not match the Kubernetes allocation", runtimecontract.ErrInvalidConfig)
+	}
+	return &runtimefactory.GPUConfig{
+		Profile:         profile,
+		ContainerName:   os.Getenv("FAST_SANDBOX_GPU_CONTAINER_NAME"),
+		ExpectedDevices: expectedDevices,
+	}, nil
+}
 func configureRuntimeCgroups(
 	settings *fastletsettings.ResourceAdmissionSettings,
 	podUID string,
