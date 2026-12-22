@@ -53,7 +53,7 @@ func Discover(root, podUID string) (Layout, error) {
 	}
 
 	if _, err := os.Stat(filepath.Join(root, "cgroup.controllers")); err == nil {
-		path, err := discoverInHierarchy(root, podUID)
+		path, err := discoverInHierarchy(root, podUID, false)
 		if err != nil {
 			return Layout{}, err
 		}
@@ -66,7 +66,7 @@ func Discover(root, podUID string) (Layout, error) {
 	}
 	var found []string
 	for _, controllerRoot := range controllerRoots {
-		path, err := discoverInHierarchy(controllerRoot, podUID)
+		path, err := discoverInHierarchy(controllerRoot, podUID, false)
 		if err == nil {
 			found = append(found, path)
 			continue
@@ -203,20 +203,26 @@ func validatePodUID(uid string) error {
 	return nil
 }
 
-func discoverInHierarchy(root, podUID string) (string, error) {
+func discoverInHierarchy(root, podUID string, strict bool) (string, error) {
 	for _, candidate := range standardPodPaths(podUID) {
 		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(candidate, "/"))))
 		if err == nil && info.IsDir() {
 			return candidate, nil
 		}
+		if strict && err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
 	}
 
 	var matches []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, fs.ErrPermission) {
-				return fs.SkipDir
-			}
+		switch {
+		case walkErr == nil:
+		case path != root && errors.Is(walkErr, fs.ErrNotExist):
+			return nil
+		case !strict && errors.Is(walkErr, fs.ErrPermission):
+			return fs.SkipDir
+		default:
 			return walkErr
 		}
 		if !entry.IsDir() {
@@ -229,7 +235,7 @@ func discoverInHierarchy(root, podUID string) (string, error) {
 		if relative == "." {
 			return nil
 		}
-		if pathDepth(relative) > 8 {
+		if !strict && pathDepth(relative) > 8 {
 			return fs.SkipDir
 		}
 		if matchesPodDirectory(entry.Name(), podUID) {
