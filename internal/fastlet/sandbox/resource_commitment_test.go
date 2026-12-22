@@ -292,6 +292,91 @@ func TestResourceCommitmentCreateFailedThenDelete(t *testing.T) {
 	checkResourceCommitments(t, m, "0", "0", true)
 }
 
+func TestResourceCommitmentAsyncBootFailureCleanup(t *testing.T) {
+	newFailingBoot := func(t *testing.T) (*SandboxManager, *admissionRuntime, *fastletapi.CreateSandboxRequest, func()) {
+		t.Helper()
+		runtime := newAdmissionRuntime()
+		runtime.ensureError = errors.New("injected async boot failure")
+		deliveryRelease, releaseDelivery := commitmentBarrier(t)
+		driver := &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease}
+		m, profile := newResourceAwareAdmissionManager(t, driver, 5, "4", "12Gi")
+		return m, runtime, resourceAwareRequest("cold-failure", profile), releaseDelivery
+	}
+
+	t.Run("capacity is held until cleanup succeeds", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		deleteBlock, finishDelete := commitmentBarrier(t)
+		runtime.deleteEntered, runtime.deleteBlock = make(chan struct{}, 1), deleteBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.deleteEntered)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		finishDelete()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateFailed)
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("failed cleanup holds capacity until Delete", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		runtime.deleteError = errors.New("injected cleanup failure")
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateCleanupFailed)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		statuses := m.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		require.Equal(t, fastletapi.RuntimeStateFailed, statuses[0].Runtime.State)
+		require.Contains(t, statuses[0].Runtime.Message, "injected async boot failure")
+		require.Contains(t, statuses[0].Runtime.Message, "injected cleanup failure")
+
+		runtime.mu.Lock()
+		runtime.deleteError = nil
+		runtime.mu.Unlock()
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("Delete during cleanup removes the Sandbox", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		deleteBlock, finishDelete := commitmentBarrier(t)
+		runtime.deleteEntered, runtime.deleteBlock = make(chan struct{}, 1), deleteBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.deleteEntered)
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		finishDelete()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("Delete during boot owns the cleanup", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		ensureBlock, finishEnsure := commitmentBarrier(t)
+		runtime.ensureEntered, runtime.ensureBlock = make(chan struct{}, 1), ensureBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.ensureEntered)
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		finishEnsure()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		_, deletes := runtime.counts()
+		require.Equal(t, 1, deletes)
+	})
+}
+
 func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.allocation = fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{
