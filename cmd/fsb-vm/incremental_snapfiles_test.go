@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -44,7 +45,31 @@ func TestPatchSnapfilesMemfilePreservesParentHolesAndAppliesZeroDirtyPages(t *te
 	require.NoError(t, diffFile.Close())
 
 	extents := [][2]int64{{page, 2 * page}, {3 * page, 4 * page}}
-	fakeSeek := func(_ int, offset int64, whence int) (int64, error) {
+	fakeSeek := fakeExtentSeek(extents)
+
+	require.NoError(t, patchSnapfilesMemfileWithSeek(diffPath, parentPath, fakeSeek))
+
+	patched, err := os.ReadFile(parentPath)
+	require.NoError(t, err)
+	require.Len(t, patched, int(total))
+	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), patched[0:page], "hole [0, page) must keep parent bytes")
+	require.Equal(t, make([]byte, page), patched[page:2*page], "zeroed dirty page must overwrite parent with zeros")
+	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), patched[2*page:3*page], "hole [2*page, 3*page) must keep parent bytes")
+	require.Equal(t, bytes.Repeat([]byte{0x77}, int(page)), patched[3*page:4*page], "dirty page must overwrite parent with new bytes")
+
+	// Mismatched logical size must be rejected before writing.
+	shortParent := filepath.Join(dir, "short-memfile")
+	require.NoError(t, os.WriteFile(shortParent, make([]byte, total-page), 0o600))
+	require.ErrorContains(t, patchSnapfilesMemfileWithSeek(diffPath, shortParent, fakeSeek), "does not match diff snapshot size")
+
+	// Filesystem seek errors must fail rather than leaving a silently unpatched memfile.
+	require.ErrorIs(t, patchSnapfilesMemfileWithSeek(diffPath, parentPath, func(int, int64, int) (int64, error) {
+		return 0, unix.EINVAL
+	}), unix.EINVAL)
+}
+
+func fakeExtentSeek(extents [][2]int64) func(int, int64, int) (int64, error) {
+	return func(_ int, offset int64, whence int) (int64, error) {
 		switch whence {
 		case unix.SEEK_DATA:
 			for _, ext := range extents {
@@ -67,26 +92,263 @@ func TestPatchSnapfilesMemfilePreservesParentHolesAndAppliesZeroDirtyPages(t *te
 			return 0, unix.EINVAL
 		}
 	}
+}
 
-	require.NoError(t, patchSnapfilesMemfileWithSeek(diffPath, parentPath, fakeSeek))
+func TestPatchSnapfilesMemfilePunchesHolesForZeroRuns(t *testing.T) {
+	dir := t.TempDir()
+	const page = int64(memfilePageBytes)
+	const total = 64 * page
+
+	parentPath := filepath.Join(dir, "memfile")
+	parentFile, err := os.OpenFile(parentPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	_, err = parentFile.Write(bytes.Repeat([]byte{0xfe}, int(total)))
+	require.NoError(t, err)
+	require.NoError(t, parentFile.Sync())
+	var beforeStat unix.Stat_t
+	require.NoError(t, unix.Fstat(int(parentFile.Fd()), &beforeStat))
+	require.NoError(t, parentFile.Close())
+
+	// Build a Diff snapshot with:
+	//   [0, 8):   SEEK_HOLE -> preserve 0xfe
+	//   [8, 40):  SEEK_DATA all-zero (32 pages) -> punch hole
+	//   [40, 48): SEEK_DATA 0x55 -> overwrite
+	//   [48, 56): SEEK_HOLE -> preserve 0xfe
+	//   [56, 64): SEEK_DATA mixed: [56, 58) 0x66, [58, 62) zero (punch), [62, 64) 0x77
+	diffPath := filepath.Join(dir, "memory.snap")
+	diffFile, err := os.Create(diffPath)
+	require.NoError(t, err)
+	require.NoError(t, diffFile.Truncate(total))
+	_, err = diffFile.WriteAt(make([]byte, 32*page), 8*page)
+	require.NoError(t, err)
+	_, err = diffFile.WriteAt(bytes.Repeat([]byte{0x55}, int(8*page)), 40*page)
+	require.NoError(t, err)
+	_, err = diffFile.WriteAt(bytes.Repeat([]byte{0x66}, int(2*page)), 56*page)
+	require.NoError(t, err)
+	_, err = diffFile.WriteAt(make([]byte, 4*page), 58*page)
+	require.NoError(t, err)
+	_, err = diffFile.WriteAt(bytes.Repeat([]byte{0x77}, int(2*page)), 62*page)
+	require.NoError(t, err)
+	require.NoError(t, diffFile.Close())
+
+	extents := [][2]int64{{8 * page, 48 * page}, {56 * page, 64 * page}}
+	require.NoError(t, patchSnapfilesMemfileWithSeek(diffPath, parentPath, fakeExtentSeek(extents)))
 
 	patched, err := os.ReadFile(parentPath)
 	require.NoError(t, err)
 	require.Len(t, patched, int(total))
-	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), patched[0:page], "hole [0, page) must keep parent bytes")
-	require.Equal(t, make([]byte, page), patched[page:2*page], "zeroed dirty page must overwrite parent with zeros")
-	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), patched[2*page:3*page], "hole [2*page, 3*page) must keep parent bytes")
-	require.Equal(t, bytes.Repeat([]byte{0x77}, int(page)), patched[3*page:4*page], "dirty page must overwrite parent with new bytes")
+	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(8*page)), patched[0:8*page])
+	require.Equal(t, make([]byte, 32*page), patched[8*page:40*page])
+	require.Equal(t, bytes.Repeat([]byte{0x55}, int(8*page)), patched[40*page:48*page])
+	require.Equal(t, bytes.Repeat([]byte{0xfe}, int(8*page)), patched[48*page:56*page])
+	require.Equal(t, bytes.Repeat([]byte{0x66}, int(2*page)), patched[56*page:58*page])
+	require.Equal(t, make([]byte, 4*page), patched[58*page:62*page])
+	require.Equal(t, bytes.Repeat([]byte{0x77}, int(2*page)), patched[62*page:64*page])
 
-	// Mismatched logical size must be rejected before writing.
-	shortParent := filepath.Join(dir, "short-memfile")
-	require.NoError(t, os.WriteFile(shortParent, make([]byte, total-page), 0o600))
-	require.ErrorContains(t, patchSnapfilesMemfileWithSeek(diffPath, shortParent, fakeSeek), "does not match diff snapshot size")
+	// Verify hole punching took effect when the test filesystem supports 4 KiB FALLOC_FL_PUNCH_HOLE.
+	probePath := filepath.Join(dir, "punch-probe")
+	require.NoError(t, os.WriteFile(probePath, bytes.Repeat([]byte{0xaa}, int(page)), 0o600))
+	probeFile, err := os.OpenFile(probePath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	probeErr := punchHoleFD(int(probeFile.Fd()), 0, page)
+	var probeHole int64 = -1
+	if probeErr == nil {
+		probeHole, _ = unix.Seek(int(probeFile.Fd()), 0, unix.SEEK_HOLE)
+	}
+	require.NoError(t, probeFile.Close())
+	if probeErr != nil || probeHole != 0 {
+		t.Logf("test filesystem does not expose 4 KiB FALLOC_FL_PUNCH_HOLE (err=%v hole=%d); skipping extent/block assertions", probeErr, probeHole)
+		return
+	}
 
-	// Filesystem seek errors must fail rather than leaving a silently unpatched memfile.
-	require.ErrorIs(t, patchSnapfilesMemfileWithSeek(diffPath, parentPath, func(int, int64, int) (int64, error) {
-		return 0, unix.EINVAL
-	}), unix.EINVAL)
+	checkFile, err := os.OpenFile(parentPath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer checkFile.Close()
+	require.NoError(t, checkFile.Sync())
+	var afterStat unix.Stat_t
+	require.NoError(t, unix.Fstat(int(checkFile.Fd()), &afterStat))
+	require.Equal(t, total, afterStat.Size, "FALLOC_FL_KEEP_SIZE must preserve logical size")
+	require.Less(t, afterStat.Blocks, beforeStat.Blocks, "punched zero runs must release allocated blocks")
+
+	holeOff, err := unix.Seek(int(checkFile.Fd()), 8*page, unix.SEEK_HOLE)
+	require.NoError(t, err)
+	require.Equal(t, 8*page, holeOff, "punched [8, 40) run must be visible to SEEK_HOLE")
+	nextData, err := unix.Seek(int(checkFile.Fd()), 8*page, unix.SEEK_DATA)
+	require.NoError(t, err)
+	require.Equal(t, 40*page, nextData, "next data after punched [8, 40) run must start at page 40")
+
+	holeOff, err = unix.Seek(int(checkFile.Fd()), 58*page, unix.SEEK_HOLE)
+	require.NoError(t, err)
+	require.Equal(t, 58*page, holeOff, "punched [58, 62) run must be visible to SEEK_HOLE")
+	nextData, err = unix.Seek(int(checkFile.Fd()), 58*page, unix.SEEK_DATA)
+	require.NoError(t, err)
+	require.Equal(t, 62*page, nextData, "next data after punched [58, 62) run must start at page 62")
+}
+
+func TestPatchSnapfilesMemfileCoalescesZeroRunsAndHandlesUnalignedEdges(t *testing.T) {
+	type punchCall struct {
+		offset int64
+		length int64
+	}
+	const page = int64(memfilePageBytes)
+
+	t.Run("coalesces_across_chunk_boundaries", func(t *testing.T) {
+		dir := t.TempDir()
+		// 8 MiB + 16 KiB crosses two 4 MiB patch buffer chunks inside one SEEK_DATA extent.
+		total := int64(2*memfilePatchBufferSize) + 4*page
+		parentPath := filepath.Join(dir, "memfile")
+		require.NoError(t, os.WriteFile(parentPath, bytes.Repeat([]byte{0xfe}, int(total)), 0o600))
+
+		diffPath := filepath.Join(dir, "memory.snap")
+		diffData := make([]byte, total)
+		copy(diffData[0:page], bytes.Repeat([]byte{0x11}, int(page)))
+		// [page, total-2*page) stays all-zero across two 4 MiB chunk boundaries (8 MiB + 4 KiB).
+		copy(diffData[total-2*page:total-page], bytes.Repeat([]byte{0x22}, int(page)))
+		// [total-page, total) stays all-zero (trailing single page).
+		require.NoError(t, os.WriteFile(diffPath, diffData, 0o600))
+
+		var punches []punchCall
+		recordPunch := func(fd int, offset, length int64) error {
+			punches = append(punches, punchCall{offset: offset, length: length})
+			err := punchHoleFD(fd, offset, length)
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+				_, werr := unix.Pwrite(fd, make([]byte, length), offset)
+				return werr
+			}
+			return err
+		}
+
+		require.NoError(t, patchSnapfilesMemfileWithHooks(diffPath, parentPath, fakeExtentSeek([][2]int64{{0, total}}), recordPunch))
+		require.Equal(t, []punchCall{
+			{offset: page, length: total - 3*page},
+			{offset: total - page, length: page},
+		}, punches)
+
+		got, err := os.ReadFile(parentPath)
+		require.NoError(t, err)
+		require.Equal(t, diffData, got)
+	})
+
+	t.Run("unaligned_head_and_tail_write_instead_of_punch", func(t *testing.T) {
+		dir := t.TempDir()
+		total := 4 * page
+		parentPath := filepath.Join(dir, "memfile")
+		require.NoError(t, os.WriteFile(parentPath, bytes.Repeat([]byte{0xfe}, int(total)), 0o600))
+
+		diffPath := filepath.Join(dir, "memory.snap")
+		require.NoError(t, os.WriteFile(diffPath, make([]byte, total), 0o600))
+
+		var punches []punchCall
+		recordPunch := func(fd int, offset, length int64) error {
+			punches = append(punches, punchCall{offset: offset, length: length})
+			err := punchHoleFD(fd, offset, length)
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+				_, werr := unix.Pwrite(fd, make([]byte, length), offset)
+				return werr
+			}
+			return err
+		}
+
+		// [100, 2*page+808): unaligned head [100, page), aligned full page [page, 2*page), unaligned tail [2*page, 2*page+808).
+		const extStart = int64(100)
+		const extEnd = 2*page + 808
+		require.NoError(t, patchSnapfilesMemfileWithHooks(diffPath, parentPath, fakeExtentSeek([][2]int64{{extStart, extEnd}}), recordPunch))
+		require.Equal(t, []punchCall{{offset: page, length: page}}, punches)
+
+		got, err := os.ReadFile(parentPath)
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte{0xfe}, int(extStart)), got[:extStart])
+		require.Equal(t, make([]byte, int(extEnd-extStart)), got[extStart:extEnd])
+		require.Equal(t, bytes.Repeat([]byte{0xfe}, int(total-extEnd)), got[extEnd:])
+	})
+
+	t.Run("sub_page_extent_never_punches", func(t *testing.T) {
+		dir := t.TempDir()
+		total := page
+		parentPath := filepath.Join(dir, "memfile")
+		require.NoError(t, os.WriteFile(parentPath, bytes.Repeat([]byte{0xfe}, int(total)), 0o600))
+
+		diffPath := filepath.Join(dir, "memory.snap")
+		require.NoError(t, os.WriteFile(diffPath, make([]byte, total), 0o600))
+
+		var punches []punchCall
+		recordPunch := func(_ int, offset, length int64) error {
+			punches = append(punches, punchCall{offset: offset, length: length})
+			return nil
+		}
+
+		require.NoError(t, patchSnapfilesMemfileWithHooks(diffPath, parentPath, fakeExtentSeek([][2]int64{{100, 200}}), recordPunch))
+		require.Empty(t, punches)
+
+		got, err := os.ReadFile(parentPath)
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte{0xfe}, 100), got[:100])
+		require.Equal(t, make([]byte, 100), got[100:200])
+		require.Equal(t, bytes.Repeat([]byte{0xfe}, int(total-200)), got[200:])
+	})
+}
+
+func TestPatchSnapfilesMemfilePunchHoleFallbackAndErrors(t *testing.T) {
+	const page = int64(memfilePageBytes)
+
+	for _, tc := range []struct {
+		name           string
+		punchErr       error
+		wantErr        error
+		wantPunchCalls int
+	}{
+		{name: "fallback_EOPNOTSUPP", punchErr: unix.EOPNOTSUPP, wantPunchCalls: 1},
+		{name: "fallback_ENOSYS", punchErr: unix.ENOSYS, wantPunchCalls: 1},
+		{name: "fail_closed_EIO", punchErr: unix.EIO, wantErr: unix.EIO, wantPunchCalls: 1},
+		{name: "fail_closed_ENOSPC", punchErr: unix.ENOSPC, wantErr: unix.ENOSPC, wantPunchCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Exceed memfileZeroWriteChunk (1 MiB) on the first zero run to also exercise
+			// multi-chunk fallback zero writing, followed by a second zero run to verify
+			// punchUnsupported disables redundant fallocate calls.
+			const firstZeroLen = memfileZeroWriteChunk + 2*page
+			total := page + firstZeroLen + page + 2*page + page
+
+			parentPath := filepath.Join(dir, "memfile")
+			require.NoError(t, os.WriteFile(parentPath, bytes.Repeat([]byte{0xfe}, int(total)), 0o600))
+
+			diffPath := filepath.Join(dir, "memory.snap")
+			diffFile, err := os.Create(diffPath)
+			require.NoError(t, err)
+			require.NoError(t, diffFile.Truncate(total))
+			nonZeroOff := page + firstZeroLen
+			_, err = diffFile.WriteAt(bytes.Repeat([]byte{0x88}, int(page)), nonZeroOff)
+			require.NoError(t, err)
+			require.NoError(t, diffFile.Close())
+
+			// [0, page): SEEK_HOLE -> keep 0xfe
+			// [page, total-page): SEEK_DATA -> zero run 1, 0x88 page, zero run 2
+			// [total-page, total): SEEK_HOLE -> keep 0xfe
+			extents := [][2]int64{{page, total - page}}
+			punchCalls := 0
+			fakePunch := func(int, int64, int64) error {
+				punchCalls++
+				return tc.punchErr
+			}
+
+			err = patchSnapfilesMemfileWithHooks(diffPath, parentPath, fakeExtentSeek(extents), fakePunch)
+			require.Equal(t, tc.wantPunchCalls, punchCalls)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			got, err := os.ReadFile(parentPath)
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), got[:page])
+			require.Equal(t, make([]byte, firstZeroLen), got[page:nonZeroOff])
+			require.Equal(t, bytes.Repeat([]byte{0x88}, int(page)), got[nonZeroOff:nonZeroOff+page])
+			require.Equal(t, make([]byte, int(2*page)), got[nonZeroOff+page:total-page])
+			require.Equal(t, bytes.Repeat([]byte{0xfe}, int(page)), got[total-page:])
+		})
+	}
 }
 
 func TestCopySparseMemfileAndSubsequentDiffTransitions(t *testing.T) {
@@ -137,30 +399,7 @@ func TestCopySparseMemfileAndSubsequentDiffTransitions(t *testing.T) {
 	require.NoError(t, diffFile.Close())
 
 	diffExtents := [][2]int64{{page, 3 * page}}
-	fakeDiffSeek := func(_ int, offset int64, whence int) (int64, error) {
-		switch whence {
-		case unix.SEEK_DATA:
-			for _, ext := range diffExtents {
-				if offset < ext[1] {
-					if offset < ext[0] {
-						return ext[0], nil
-					}
-					return offset, nil
-				}
-			}
-			return 0, unix.ENXIO
-		case unix.SEEK_HOLE:
-			for _, ext := range diffExtents {
-				if offset >= ext[0] && offset < ext[1] {
-					return ext[1], nil
-				}
-			}
-			return offset, nil
-		default:
-			return 0, unix.EINVAL
-		}
-	}
-	require.NoError(t, patchSnapfilesMemfileWithSeek(diffSrc, memfilePath, fakeDiffSeek))
+	require.NoError(t, patchSnapfilesMemfileWithSeek(diffSrc, memfilePath, fakeExtentSeek(diffExtents)))
 
 	finalBytes, err := os.ReadFile(memfilePath)
 	require.NoError(t, err)
