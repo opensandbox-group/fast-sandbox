@@ -1926,6 +1926,162 @@ func TestCoordinatorCheckpointPreResumeCleanupRetryPreservesPausedVolumes(t *tes
 	}
 }
 
+func TestReconcileSandboxRetriesInterruptedVolumeStartTeardown(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	var volDriver *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriver = newRecordingVolumeDriver(drivertest.NewFakeBlockDriver(store), cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriver
+	})
+
+	id := makeIdentity("sb-interrupted-retry", 1, 1)
+	in := makeEnsureInput(id, "tpl:pci")
+	in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-interrupted-retry", false, false)}
+	_, err := h.coord.EnsureSandbox(context.Background(), in)
+	require.NoError(t, err)
+
+	// Rewind to Starting, as if Fastlet crashed before MountVolumes was confirmed.
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.Phase = directvm.InstancePhaseStarting
+	require.NoError(t, h.store.Commit(context.Background(), rec))
+
+	h.vmm.stopErr = errors.New("transient stop failure")
+	recovered, err := h.coord.Recover(context.Background())
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.True(t, recovered[0].RecoveryRequired)
+
+	// While Stop keeps failing the attempt stays fenced and keeps its volumes.
+	require.ErrorIs(t, h.coord.ReconcileSandbox(context.Background(), id), directvm.ErrExitUnconfirmed)
+	rec, ok = h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	assert.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+	assert.True(t, rec.RecoveryRequired)
+	assert.Empty(t, volDriver.releaseCalls)
+
+	h.vmm.stopErr = nil
+	require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+	assert.Contains(t, h.vmm.stopped, attemptKey(id))
+	rec, ok = h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	assert.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
+	assert.False(t, rec.RecoveryRequired)
+
+	// The stopped guest can no longer unmount, so its RWO volume needs recovery.
+	volVMM.quiesceErr = errors.New("guest control unavailable: VMM exited")
+	require.NoError(t, h.coord.CleanupTerminalFailure(context.Background(), id))
+	require.Len(t, volDriver.releaseCalls, 1)
+	assert.True(t, volDriver.releaseCalls[0].opts.NeedsRecovery)
+}
+
+func TestReconcileSandboxInterruptedCheckpointRestoreKeepsPausedVolumes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		readOnly        bool
+		rollbackRecord  bool
+		cleanupTerminal func(*directvm.Coordinator, fastletapi.SandboxIdentity) error
+	}{
+		{
+			name:           "rwo rolled back before resume, live cleanup",
+			rollbackRecord: true,
+			cleanupTerminal: func(c *directvm.Coordinator, id fastletapi.SandboxIdentity) error {
+				return c.CleanupTerminalFailure(context.Background(), id)
+			},
+		},
+		{
+			name:           "rwo rolled back before resume, startup cleanup",
+			rollbackRecord: true,
+			cleanupTerminal: func(c *directvm.Coordinator, _ fastletapi.SandboxIdentity) error {
+				_, err := c.Recover(context.Background())
+				return err
+			},
+		},
+		{
+			name:     "rox only, no rollback recorded",
+			readOnly: true,
+			cleanupTerminal: func(c *directvm.Coordinator, id fastletapi.SandboxIdentity) error {
+				return c.CleanupTerminalFailure(context.Background(), id)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			var volDriver *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+			h := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriver = newRecordingVolumeDriver(drivertest.NewFakeBlockDriver(store), cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriver
+			})
+			ctx := context.Background()
+
+			seedID := makeIdentity("sb-seed", 1, 1)
+			seed := makeEnsureInput(seedID, "tpl:pci")
+			seed.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-restore", false, false)}
+			_, err := h.coord.EnsureSandbox(ctx, seed)
+			require.NoError(t, err)
+			require.NoError(t, h.coord.DeleteSandbox(ctx, seedID))
+
+			spec := sampleVolumeSpec("ws-restore", tc.readOnly, false)
+			sourceID := makeIdentity("sb-restore", 1, 1)
+			source := makeEnsureInput(sourceID, "tpl:pci")
+			source.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			_, err = h.coord.EnsureSandbox(ctx, source)
+			require.NoError(t, err)
+			_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+				SandboxID: sourceID.SandboxUID, Identity: &sourceID, SnapshotID: "ckpt-restore",
+				Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+			})
+			require.NoError(t, err)
+			handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+			require.NotEmpty(t, handles)
+			require.NoError(t, h.coord.StopAndMarkReaping(ctx, sourceID))
+			require.NoError(t, h.coord.ReapSandbox(ctx, sourceID))
+			volDriver.releaseCalls = nil
+			volVMM.quiesceInvocations = 0
+
+			// The restore fails before the guest resumes and its VMM cannot be stopped.
+			h.artifacts.bootKind = directvm.BootKindCheckpoint
+			h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+			h.artifacts.pausedVolumes = handles
+			h.vmm.restoreErr = fmt.Errorf("%w: snapshot load failed", directvm.ErrRestoreBeforeVMResume)
+			h.vmm.stopErr = errors.New("transient stop failure")
+			id := makeIdentity("sb-restore", 2, 1)
+			in := makeEnsureInput(id, "ckpt:ckpt-restore")
+			in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			_, err = h.coord.EnsureSandbox(ctx, in)
+			require.Error(t, err)
+			rec, ok := h.store.get(id.SandboxUID)
+			require.True(t, ok)
+			require.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+			rec.RollbackCheckpointVolumes = tc.rollbackRecord
+			require.NoError(t, h.store.Commit(ctx, rec))
+
+			h.vmm.restoreErr = nil
+			h.vmm.stopErr = nil
+			require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+			require.NoError(t, tc.cleanupTerminal(h.coord, id))
+			assert.Empty(t, volDriver.releaseCalls, "checkpoint leases must return to Paused, not be released")
+			assert.Zero(t, volVMM.quiesceInvocations, "volumes going back to Paused must not be unmounted in the guest")
+
+			// The checkpoint can still be resumed by the next attempt.
+			require.NoError(t, h.coord.DeleteSandbox(ctx, id))
+			next := makeEnsureInput(makeIdentity("sb-restore", 2, 2), "ckpt:ckpt-restore")
+			next.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			sb, err := h.coord.EnsureSandbox(ctx, next)
+			require.NoError(t, err)
+			assert.True(t, sb.Observation.VerifiedRunning())
+		})
+	}
+}
+
 func TestCoordinatorVolumePostResumeRWOCheckpointFailureFencesStaleReplay(t *testing.T) {
 	t.Run("rwo_post_resume_restore_failure_releases_with_needs_recovery_and_blocks_stale_replay", func(t *testing.T) {
 		store := drivertest.NewFakeBlockStore()
