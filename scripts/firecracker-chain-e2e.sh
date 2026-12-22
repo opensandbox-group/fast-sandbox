@@ -63,7 +63,7 @@ MINIO_BUCKET="sandbox-images"
 MINIO_CONTAINER="chain-e2e-minio"
 BUILDER_IMAGE="${SANDBOX_TEMPLATE_BUILDER_IMAGE:-sandboxtemplate-builder:chain-e2e}"
 
-FC_VERSION="${FC_VERSION:-v1.16.1}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
 FC_BINARY="${FC_BINARY:-$BIN_DIR/firecracker}"
 FC_JAILER="${FC_JAILER:-$BIN_DIR/jailer}"
 FC_KERNEL="${FC_KERNEL:-$ART_DIR/vmlinux.bin}"

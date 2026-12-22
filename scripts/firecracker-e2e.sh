@@ -23,7 +23,7 @@
 # for interrupted runs.
 #
 # Overrides (environment):
-#   FC_VERSION    firecracker release tag, default v1.16.1 (latest upstream stable)
+#   FC_VERSION    firecracker release tag, default v1.17.0 (includes CVE-2026-122192 fix)
 #   FC_BINARY     firecracker binary path (skips download when set)
 #   FC_JAILER     jailer binary path (skips download when set); empty disables
 #                 the jailer (direct launch, no per-clone netns/chroot)
@@ -45,7 +45,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${WORK:-$PWD/.firecracker-e2e}"
 BIN_DIR="$WORK/bin"
 ART_DIR="$WORK/artifacts"
-FC_VERSION="${FC_VERSION:-v1.16.1}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
 FC_BINARY="${FC_BINARY:-$BIN_DIR/firecracker}"
 FC_JAILER="${FC_JAILER:-$BIN_DIR/jailer}"
 FC_KERNEL="${FC_KERNEL:-$ART_DIR/vmlinux.bin}"

@@ -23,6 +23,7 @@ type fakeProbes struct {
 	cpuFlags      func() ([]string, error)
 	arch          string
 	memAvailable  func() (int64, error)
+	maxMapCount   func() (int64, error)
 	reflinkProbe  func(dir string) (bool, error)
 	verifyBinary  func(path string) error
 }
@@ -45,6 +46,7 @@ func (f fakeProbes) probes(assetsDir string) Probes {
 		CPUFlags:      f.cpuFlags,
 		Arch:          func() string { return f.arch },
 		MemAvailable:  f.memAvailable,
+		MaxMapCount:   f.maxMapCount,
 		ReflinkProbe:  f.reflinkProbe,
 		VerifyBinary:  verify,
 	}
@@ -65,6 +67,7 @@ func healthyProbes(t *testing.T) (fakeProbes, string) {
 		cpuFlags:      func() ([]string, error) { return []string{"fpu", "vmx", "sse"}, nil },
 		arch:          "amd64",
 		memAvailable:  func() (int64, error) { return 8 << 30, nil },
+		maxMapCount:   func() (int64, error) { return DefaultMinMaxMapCount, nil },
 		reflinkProbe:  func(string) (bool, error) { return true, nil },
 	}, assets
 }
@@ -85,7 +88,7 @@ func TestRunChecksHealthyHost(t *testing.T) {
 	if !report.Ready {
 		t.Fatalf("expected a ready report, got: %s", report.String())
 	}
-	for _, name := range []string{"cpu-arch", "kernel-version", "kvm-device", "nested-virtualization", "net-tun", "stateroot-dirs", "stateroot-filesystem", "fc-assets"} {
+	for _, name := range []string{"cpu-arch", "kernel-version", "kvm-device", "nested-virtualization", "net-tun", "memory-available", "vm-max-map-count", "stateroot-dirs", "stateroot-filesystem", "fc-assets"} {
 		if checkByName(report, name).Status != StatusPass {
 			t.Fatalf("expected %s to pass: %s", name, report.String())
 		}
@@ -144,11 +147,12 @@ func TestRunChecksWarningsKeepReady(t *testing.T) {
 	probes, assets := healthyProbes(t)
 	probes.cpuFlags = func() ([]string, error) { return []string{"fpu"}, nil }
 	probes.memAvailable = func() (int64, error) { return 512 << 20, nil }
+	probes.maxMapCount = func() (int64, error) { return 65530, nil }
 	report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets}, probes.probes(assets))
 	if !report.Ready {
 		t.Fatalf("warnings must not block readiness: %s", report.String())
 	}
-	for _, name := range []string{"nested-virtualization", "memory-available"} {
+	for _, name := range []string{"nested-virtualization", "memory-available", "vm-max-map-count"} {
 		if got := checkByName(report, name); got.Status != StatusWarn {
 			t.Fatalf("expected %s to warn, got %s: %s", name, got.Status, got.Detail)
 		}

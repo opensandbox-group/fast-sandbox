@@ -115,6 +115,19 @@ func memAvailable() (int64, error) {
 	return 0, fmt.Errorf("memAvailable/MemTotal missing in /proc/meminfo")
 }
 
+// maxMapCount reads /proc/sys/vm/max_map_count.
+func maxMapCount() (int64, error) {
+	payload, err := os.ReadFile("/proc/sys/vm/max_map_count")
+	if err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(payload)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse /proc/sys/vm/max_map_count: %w", err)
+	}
+	return value, nil
+}
+
 // reflinkProbe clones src onto dst with FICLONE and reports whether the
 // filesystem supports the ioctl.
 func reflinkProbe(dir string) (bool, error) {

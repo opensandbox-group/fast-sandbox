@@ -45,6 +45,11 @@ func memAvailable() (int64, error) {
 	return 0, errors.New("meminfo probes require linux")
 }
 
+// maxMapCount is unsupported off linux.
+func maxMapCount() (int64, error) {
+	return 0, errors.New("vm.max_map_count probes require linux")
+}
+
 // reflinkProbe is unsupported off linux (FICLONE is a linux ioctl).
 func reflinkProbe(string) (bool, error) {
 	return false, errors.New("reflink probes require linux")
