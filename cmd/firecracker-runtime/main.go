@@ -482,11 +482,10 @@ func volumeStoreConfigFromAgent(cfg agentVolumeStoreConfig) (*agenthostready.Vol
 		seedSizes = append(seedSizes, size)
 	}
 	return &agenthostready.VolumeStoreConfig{
-		MountPath:       cfg.MountPath,
-		Driver:          cfg.Driver,
-		DeliveryMode:    getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
-		AllowRootDevice: cfg.AllowRootDevice,
-		SeedSizes:       seedSizes,
+		MountPath:    cfg.MountPath,
+		Driver:       cfg.Driver,
+		DeliveryMode: getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
+		SeedSizes:    seedSizes,
 	}, nil
 }
 

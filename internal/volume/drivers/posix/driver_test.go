@@ -23,10 +23,10 @@ func TestPOSIXDriverConformance(t *testing.T) {
 		NewDriver: func(t *testing.T, mountPath string, opts drivertest.DriverTestOptions) volumecontract.AssembledVolumeBackend {
 			t.Helper()
 			backend, err := Open(context.Background(), Config{
-				MountPath:       mountPath,
-				NodeName:        opts.NodeName,
-				AllowRootDevice: true,
-				Provision:       opts.Provision,
+				MountPath:          mountPath,
+				NodeName:           opts.NodeName,
+				Provision:          opts.Provision,
+				CheckMountIsolated: func(string) (bool, error) { return true, nil },
 			})
 			require.NoError(t, err)
 			assert.Equal(t, volumecatalog.DriverKindPOSIX, backend.Driver.Name())
@@ -38,11 +38,11 @@ func TestPOSIXDriverConformance(t *testing.T) {
 func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("ready when allowRootDevice opted in", func(t *testing.T) {
+	t.Run("ready when mount is isolated and probe passes", func(t *testing.T) {
 		mountPath := t.TempDir()
 		probe := NewProbe(Config{
-			MountPath:       mountPath,
-			AllowRootDevice: true,
+			MountPath:          mountPath,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
 		})
 		report := probe(ctx)
 		assert.True(t, report.Ready())
@@ -54,11 +54,10 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 		assert.Empty(t, entries, "probe must clean up its temporary file")
 	})
 
-	t.Run("degraded when mount shares st_dev with parent without allowRootDevice", func(t *testing.T) {
+	t.Run("degraded when mount shares st_dev with parent", func(t *testing.T) {
 		mountPath := t.TempDir()
 		probe := NewProbe(Config{
-			MountPath:       mountPath,
-			AllowRootDevice: false,
+			MountPath: mountPath,
 			CheckMountIsolated: func(string) (bool, error) {
 				return false, nil
 			},
@@ -72,8 +71,7 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 	t.Run("ready when mount is isolated on separate device", func(t *testing.T) {
 		mountPath := t.TempDir()
 		probe := NewProbe(Config{
-			MountPath:       mountPath,
-			AllowRootDevice: false,
+			MountPath: mountPath,
 			CheckMountIsolated: func(string) (bool, error) {
 				return true, nil
 			},
@@ -97,8 +95,8 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 
 	t.Run("degraded when mount path is missing", func(t *testing.T) {
 		probe := NewProbe(Config{
-			MountPath:       filepath.Join(t.TempDir(), "does-not-exist"),
-			AllowRootDevice: true,
+			MountPath:          filepath.Join(t.TempDir(), "does-not-exist"),
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
 		})
 		report := probe(ctx)
 		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
@@ -111,8 +109,8 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 		// even when tests run as root in CI containers.
 		require.NoError(t, os.WriteFile(filepath.Join(mountPath, ".probe"), []byte("blocker"), 0o600))
 		probe := NewProbe(Config{
-			MountPath:       mountPath,
-			AllowRootDevice: true,
+			MountPath:          mountPath,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
 		})
 		report := probe(ctx)
 		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
@@ -122,10 +120,10 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 	t.Run("rejects csi-pvc with FUSE_SUPER_MAGIC in Probe and Prepare", func(t *testing.T) {
 		mountPath := t.TempDir()
 		cfg := Config{
-			MountPath:       mountPath,
-			DeliveryMode:    volumecatalog.DeliveryModeCSIPVC,
-			AllowRootDevice: true,
-			StatFS:          func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil },
+			MountPath:          mountPath,
+			DeliveryMode:       volumecatalog.DeliveryModeCSIPVC,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+			StatFS:             func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil },
 		}
 		probe := NewProbe(cfg)
 		report := probe(ctx)
@@ -154,8 +152,8 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
 		probe := NewProbe(Config{
-			MountPath:       t.TempDir(),
-			AllowRootDevice: true,
+			MountPath:          t.TempDir(),
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
 		})
 		report := probe(canceledCtx)
 		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
@@ -163,14 +161,13 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 	})
 }
 
-func TestPOSIXRejectsWriteThroughWhenAllowRootDeviceFalse(t *testing.T) {
+func TestPOSIXRejectsWriteThroughWhenNotIsolated(t *testing.T) {
 	ctx := context.Background()
 	mountPath := t.TempDir()
 
 	backend, err := Open(ctx, Config{
-		MountPath:       mountPath,
-		NodeName:        "node-a",
-		AllowRootDevice: false,
+		MountPath: mountPath,
+		NodeName:  "node-a",
 		CheckMountIsolated: func(string) (bool, error) {
 			return false, nil
 		},
@@ -202,8 +199,7 @@ func TestPOSIXRejectsWriteThroughWhenAllowRootDeviceFalse(t *testing.T) {
 	// EnsureSeeds must likewise fail closed when CheckMountReady fails.
 	err = fsimage.EnsureSeeds(ctx, fsimage.Layout{Root: mountPath}, fsimage.NewOFDLocker(), []int64{4 << 20}, fsimage.ProvisionOptions{
 		CheckMountReady: buildMountReadyGuard(Config{
-			MountPath:       mountPath,
-			AllowRootDevice: false,
+			MountPath: mountPath,
 			CheckMountIsolated: func(string) (bool, error) {
 				return false, nil
 			},

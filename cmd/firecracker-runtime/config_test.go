@@ -165,7 +165,6 @@ func TestReadinessSettingsVolumeStore(t *testing.T) {
 volumeStore:
   mountPath: /var/lib/fast-sandbox/volumes
   driver: auto
-  allowRootDevice: true
   seedSizes: ["1Gi", "10Gi"]
 `
 	require.NoError(t, os.WriteFile(path, []byte(payload), 0o644))
@@ -177,7 +176,6 @@ volumeStore:
 	require.Equal(t, "/var/lib/fast-sandbox/volumes", settings.VolumeStore.MountPath)
 	require.Equal(t, "auto", settings.VolumeStore.Driver)
 	require.Equal(t, "csi-pvc", settings.VolumeStore.DeliveryMode)
-	require.True(t, settings.VolumeStore.AllowRootDevice)
 	require.Equal(t, []int64{1 << 30, 10 << 30}, settings.VolumeStore.SeedSizes)
 
 	// Invalid seed tier fails reload cleanly.

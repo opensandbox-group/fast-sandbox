@@ -29,6 +29,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
+	"fast-sandbox/internal/volume/drivers/posix"
 	volumefactory "fast-sandbox/internal/volume/factory"
 	"fast-sandbox/internal/volume/fsimage"
 )
@@ -336,11 +337,20 @@ func TestVolumeReconcilerLazyFactoryAssembly(t *testing.T) {
 	root := t.TempDir()
 	k8sClient := newJanitorFakeClient(t)
 
-	rec := NewVolumeReconciler(k8sClient, volumefactory.New(volumecatalog.Builtin()), VolumeReconcilerConfig{
-		Driver:          volumecatalog.DriverKindPOSIX,
-		MountPath:       root,
-		NodeName:        "node-a",
-		AllowRootDevice: true,
+	f := volumefactory.New(volumecatalog.Builtin())
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindPOSIX, func(ctx context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		return posix.Open(ctx, posix.Config{
+			MountPath:              cfg.MountPath,
+			NodeName:               cfg.NodeName,
+			DeliveryMode:           cfg.DeliveryMode,
+			ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
+			CheckMountIsolated:     func(string) (bool, error) { return true, nil },
+		})
+	}))
+	rec := NewVolumeReconciler(k8sClient, f, VolumeReconcilerConfig{
+		Driver:    volumecatalog.DriverKindPOSIX,
+		MountPath: root,
+		NodeName:  "node-a",
 	})
 	t.Cleanup(func() { require.NoError(t, rec.Close()) })
 

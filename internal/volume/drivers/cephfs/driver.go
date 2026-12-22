@@ -16,10 +16,8 @@ import (
 
 // Config configures the built-in kernel CephFS VolumeDriver.
 type Config struct {
-	MountPath string
-	NodeName  string
-	// IOEngine must be empty or "Sync".
-	IOEngine               string
+	MountPath              string
+	NodeName               string
 	Provision              fsimage.ProvisionOptions
 	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
 	ForeignLeaseStaleAfter time.Duration
@@ -34,9 +32,6 @@ type Config struct {
 func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend, error) {
 	if cfg.MountPath == "" {
 		return volumecontract.AssembledVolumeBackend{}, fmt.Errorf("%w: cephfs mount path is required", volumecontract.ErrInvalidVolumeRequest)
-	}
-	if cfg.IOEngine != "" && cfg.IOEngine != volumecontract.IOEngineSync {
-		return volumecontract.AssembledVolumeBackend{}, fmt.Errorf("%w: cephfs driver requires ioEngine=%q, got %q", volumecontract.ErrInvalidVolumeRequest, volumecontract.IOEngineSync, cfg.IOEngine)
 	}
 
 	provision := cfg.Provision

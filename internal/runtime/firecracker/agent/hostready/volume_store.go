@@ -15,13 +15,12 @@ import (
 // VolumeStoreConfig configures automated node readiness admission for the
 // shared-filesystem volumeStore mount.
 type VolumeStoreConfig struct {
-	MountPath       string
-	Driver          string
-	DeliveryMode    string
-	AllowRootDevice bool
-	SeedSizes       []int64
+	MountPath    string
+	Driver       string
+	DeliveryMode string
+	SeedSizes    []int64
 	// StateRoot is optionally compared against MountPath's st_dev when falling
-	// back to posix inside a container without allowRootDevice.
+	// back to posix inside a container.
 	StateRoot string
 }
 
@@ -85,11 +84,10 @@ func CheckVolumeStoreMount(ctx context.Context, cfg VolumeStoreConfig, deps Volu
 		openBackend = factory.OpenVolumeBackend
 	}
 	assembled, capReport, openErr := openBackend(ctx, volumefactory.BackendConfig{
-		Driver:          driver,
-		MountPath:       cfg.MountPath,
-		NodeName:        deps.NodeName,
-		DeliveryMode:    cfg.DeliveryMode,
-		AllowRootDevice: cfg.AllowRootDevice,
+		Driver:       driver,
+		MountPath:    cfg.MountPath,
+		NodeName:     deps.NodeName,
+		DeliveryMode: cfg.DeliveryMode,
 	})
 	if capReport.Driver != "" {
 		report.Driver = capReport.Driver
@@ -127,19 +125,17 @@ func CheckVolumeStoreMount(ctx context.Context, cfg VolumeStoreConfig, deps Volu
 const reasonMountPointNotIsolated = "MountPointNotIsolated"
 
 func checkMountBoundaryAndFS(driver volumecontract.DriverKind, cfg VolumeStoreConfig, deps VolumeStoreDeps) (string, string) {
-	// 1. Mountpoint boundary check (exempt only when driver == "posix" && allowRootDevice).
-	if !(driver == volumecatalog.DriverKindPOSIX && cfg.AllowRootDevice) {
-		checkIsolated := deps.CheckMountIsolated
-		if checkIsolated == nil {
-			checkIsolated = fsimage.CheckMountIsolated
-		}
-		isolated, err := checkIsolated(cfg.MountPath)
-		if err != nil {
-			return "MountIsolationCheckFailed", err.Error()
-		}
-		if !isolated {
-			return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only with driver=posix for dev/CI)", cfg.MountPath)
-		}
+	// 1. Mountpoint boundary check (requires dedicated mountpoint).
+	checkIsolated := deps.CheckMountIsolated
+	if checkIsolated == nil {
+		checkIsolated = fsimage.CheckMountIsolated
+	}
+	isolated, err := checkIsolated(cfg.MountPath)
+	if err != nil {
+		return "MountIsolationCheckFailed", err.Error()
+	}
+	if !isolated {
+		return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q shares st_dev with its parent directory", cfg.MountPath)
 	}
 
 	// 2. Fail-closed CSI-FUSE guard.
@@ -166,9 +162,6 @@ func checkMountBoundaryAndFS(driver volumecontract.DriverKind, cfg VolumeStoreCo
 }
 
 func checkPOSIXHostPathGuard(driver volumecontract.DriverKind, fsType int64, cfg VolumeStoreConfig, deps VolumeStoreDeps) (string, string) {
-	if driver == volumecatalog.DriverKindPOSIX && cfg.AllowRootDevice {
-		return "", ""
-	}
 	if driver != volumecatalog.DriverKindPOSIX && !(driver == volumecontract.DriverKindAuto && !isSpecializedFS(cfg.MountPath, fsType)) {
 		return "", ""
 	}
@@ -179,7 +172,7 @@ func checkPOSIXHostPathGuard(driver volumecontract.DriverKind, fsType int64, cfg
 			return "MountInfoReadFailed", err.Error()
 		}
 		if found && entry.Root != "/" {
-			return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q is bind-mounted from host subdirectory %q (not a filesystem root); refusing posix fallback without allowRootDevice=true", cfg.MountPath, entry.Root)
+			return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q is bind-mounted from host subdirectory %q (not a filesystem root); refusing posix fallback", cfg.MountPath, entry.Root)
 		}
 	}
 
@@ -187,7 +180,7 @@ func checkPOSIXHostPathGuard(driver volumecontract.DriverKind, fsType int64, cfg
 		var mpStat, srStat unix.Stat_t
 		if err := unix.Stat(cfg.MountPath, &mpStat); err == nil {
 			if err := unix.Stat(cfg.StateRoot, &srStat); err == nil && mpStat.Dev == srStat.Dev {
-				return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q shares st_dev with stateRoot %q; refusing posix fallback without allowRootDevice=true", cfg.MountPath, cfg.StateRoot)
+				return reasonMountPointNotIsolated, fmt.Sprintf("volume mount path %q shares st_dev with stateRoot %q; refusing posix fallback", cfg.MountPath, cfg.StateRoot)
 			}
 		}
 	}

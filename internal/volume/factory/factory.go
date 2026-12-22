@@ -410,7 +410,6 @@ func openNFS4Driver(ctx context.Context, cfg BackendConfig) (volumecontract.Asse
 	return nfs4driver.Open(ctx, nfs4driver.Config{
 		MountPath:              cfg.MountPath,
 		NodeName:               cfg.NodeName,
-		IOEngine:               cfg.IOEngine,
 		Provision:              cfg.Provision,
 		OnLeaseConflict:        cfg.OnLeaseConflict,
 		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
@@ -422,7 +421,6 @@ func openJuiceFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.A
 		MountPath:              cfg.MountPath,
 		NodeName:               cfg.NodeName,
 		DeliveryMode:           cfg.DeliveryMode,
-		IOEngine:               cfg.IOEngine,
 		Provision:              cfg.Provision,
 		OnLeaseConflict:        cfg.OnLeaseConflict,
 		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
@@ -433,7 +431,6 @@ func openCephFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.As
 	return cephfsdriver.Open(ctx, cephfsdriver.Config{
 		MountPath:              cfg.MountPath,
 		NodeName:               cfg.NodeName,
-		IOEngine:               cfg.IOEngine,
 		Provision:              cfg.Provision,
 		OnLeaseConflict:        cfg.OnLeaseConflict,
 		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
@@ -445,8 +442,6 @@ func openPOSIXDriver(ctx context.Context, cfg BackendConfig) (volumecontract.Ass
 		MountPath:              cfg.MountPath,
 		NodeName:               cfg.NodeName,
 		DeliveryMode:           cfg.DeliveryMode,
-		AllowRootDevice:        cfg.AllowRootDevice,
-		IOEngine:               cfg.IOEngine,
 		Provision:              cfg.Provision,
 		OnLeaseConflict:        cfg.OnLeaseConflict,
 		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,

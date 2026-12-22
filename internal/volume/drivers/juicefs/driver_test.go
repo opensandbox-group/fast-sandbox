@@ -180,17 +180,11 @@ func TestJuiceFSProbeAndConfigValidation(t *testing.T) {
 		})
 	}
 
-	t.Run("Open fails closed on csi-pvc and Async ioEngine", func(t *testing.T) {
+	t.Run("Open fails closed on csi-pvc", func(t *testing.T) {
 		_, err := Open(ctx, Config{
 			MountPath:    t.TempDir(),
 			DeliveryMode: volumecatalog.DeliveryModeCSIPVC,
 		})
 		require.ErrorIs(t, err, volumecontract.ErrUnsupportedDriver)
-
-		_, err = Open(ctx, Config{
-			MountPath: t.TempDir(),
-			IOEngine:  volumecontract.IOEngineAsync,
-		})
-		require.ErrorIs(t, err, volumecontract.ErrInvalidVolumeRequest)
 	})
 }

@@ -20,11 +20,7 @@ type BackendConfig struct {
 	MountPath    string
 	NodeName     string
 	DeliveryMode string
-	// AllowRootDevice enables local directory mounts sharing the host root st_dev
-	// for single-node posix development and CI environments.
-	AllowRootDevice bool
-	IOEngine        string
-	Provision       fsimage.ProvisionOptions
+	Provision    fsimage.ProvisionOptions
 	// ProbeTimeout, when positive, wraps statfs(MountPath), MatchAuto, and
 	// assembled.Probe (initial and subsequent calls) in a detached bounded
 	// runner so uninterruptible NFS/FUSE stalls cannot block long-lived

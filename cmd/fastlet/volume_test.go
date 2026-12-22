@@ -32,8 +32,6 @@ func TestRunVolumeBackendAssemblyAndLIFOShutdown(t *testing.T) {
 	t.Setenv("FAST_SANDBOX_VOLUME_MOUNT_PATH", "/var/lib/fast-sandbox/volumes")
 	t.Setenv("FAST_SANDBOX_VOLUME_DRIVER", "posix")
 	t.Setenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", "hostpath")
-	t.Setenv("FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE", "true")
-	t.Setenv("FAST_SANDBOX_VOLUME_IO_ENGINE", "Sync")
 	t.Setenv("NODE_NAME", "node-vol-1")
 
 	h := newFastletTestHarness(t)
@@ -68,8 +66,6 @@ func TestRunVolumeBackendAssemblyAndLIFOShutdown(t *testing.T) {
 	assert.Equal(t, "/var/lib/fast-sandbox/volumes", capturedVolCfg.MountPath)
 	assert.Equal(t, "node-vol-1", capturedVolCfg.NodeName)
 	assert.Equal(t, "hostpath", capturedVolCfg.DeliveryMode)
-	assert.True(t, capturedVolCfg.AllowRootDevice)
-	assert.Equal(t, "Sync", capturedVolCfg.IOEngine)
 
 	require.NotNil(t, h.capturedBackendCfg)
 	assert.Same(t, fakeVol, h.capturedBackendCfg.VolumeDriver)

@@ -61,10 +61,9 @@ type agentConfig struct {
 }
 
 type agentVolumeStoreConfig struct {
-	MountPath       string   `yaml:"mountPath"`
-	Driver          string   `yaml:"driver"`
-	AllowRootDevice bool     `yaml:"allowRootDevice"`
-	SeedSizes       []string `yaml:"seedSizes"`
+	MountPath string   `yaml:"mountPath"`
+	Driver    string   `yaml:"driver"`
+	SeedSizes []string `yaml:"seedSizes"`
 }
 
 // agentP2PConfig selects the peer-distribution provider; dart and gateway
