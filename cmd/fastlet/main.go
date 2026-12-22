@@ -1141,6 +1141,8 @@ func assembleFastletVolumeBackend(
 	if !volumeEnabled {
 		return nil, nil, nil
 	}
+	volumeCfg.OnLeaseConflict = reconcileVolumeLeaseConflict(
+		nodecleanup.NewClient(getEnv("FAST_SANDBOX_NODE_CLEANUP_SOCKET", nodecleanup.DefaultSocketPath)))
 	openVolume := deps.openVolumeBackend
 	if openVolume == nil {
 		openVolume = func(ctx context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
@@ -1185,6 +1187,18 @@ func assembleFastletVolumeBackend(
 		"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
 		"state", volReport.State, "reason", volReport.Reason)
 	return assembledVol.Driver, assembledVol.Probe, nil
+}
+
+// reconcileVolumeLeaseConflict lets a Prepare blocked by residual leases ask
+// NodeJanitor to verify and reclaim dead ones before it retries once.
+func reconcileVolumeLeaseConflict(reconciler nodecleanup.VolumeReconciler) func(context.Context, volumecontract.VolumeClaimReconcileRequest) error {
+	return func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error {
+		return reconciler.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{
+			Namespace:          req.Namespace,
+			ClaimName:          req.ClaimName,
+			ExpectedSandboxUID: req.ExpectedSandboxUID,
+		})
+	}
 }
 
 func volumeBackendConfigFromEnvironment(nodeName string) (volumefactory.BackendConfig, bool, error) {
