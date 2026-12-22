@@ -14,6 +14,7 @@ import (
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // sandboxTeardown is the ownership scope of one UID-level teardown. The
@@ -104,8 +105,23 @@ func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandb
 		return err
 	}
 	var cleanupErrs []error
+	if lease, hasGPULease, err := r.lookupGPULease(scope.sandboxID); err != nil {
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("lookup GPU lease: %w", err))
+	} else if hasGPULease {
+		if lease.Owner.FastletPodUID != r.fastletPodUID {
+			cleanupErrs = append(cleanupErrs, errors.New("cannot release a GPU lease owned by another Fastlet"))
+		} else if scope.anchor != nil && !lease.MatchesOwner(scope.anchor.Identity) {
+			cleanupErrs = append(cleanupErrs, errors.New("GPU lease belongs to a different runtime instance"))
+		} else if err := r.releaseGPULease(ctx, lease); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("release GPU lease: %w", err))
+		}
+	}
 	if r.infraMgr != nil {
-		if err := r.infraMgr.RemoveSandboxInstances(scope.sandboxID); err != nil {
+		if scope.anchor != nil {
+			if err := r.infraMgr.RemoveInstance(&fastletapi.RuntimeSandboxConfig{Identity: scope.anchor.Identity}); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("remove Infra instance state: %w", err))
+			}
+		} else if err := r.infraMgr.RemoveSandboxInstances(scope.sandboxID); err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove Infra instance state: %w", err))
 		}
 	}
@@ -132,9 +148,22 @@ func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandb
 
 func (r *BackendRuntime) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
 	ctx = r.withNamespace(ctx)
+	var validate func(context.Context, containerd.Container) error
+	if r.gpuManager != nil {
+		validate = func(vctx context.Context, c containerd.Container) error {
+			info, err := c.Info(vctx, containerd.WithoutRefreshedMetadata)
+			if err != nil {
+				return err
+			}
+			if info.Labels["fast-sandbox.io/gpu-devices"] != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID {
+				return errors.New("cannot delete a GPU runtime owned by another Fastlet")
+			}
+			return nil
+		}
+	}
 	if err := ensureContainerdSandboxAbsent(
 		ctx,
-		containerdDeleteClient{client: r.client, snapshotter: r.snapshotter()},
+		containerdDeleteClient{client: r.client, snapshotter: r.snapshotter(), validate: validate},
 		sandboxID,
 		snapShotName(sandboxID),
 		waitStopTimeout,
@@ -175,12 +204,18 @@ type containerdDeleteTask interface {
 type containerdDeleteClient struct {
 	client      *containerd.Client
 	snapshotter string
+	validate    func(context.Context, containerd.Container) error
 }
 
 func (b containerdDeleteClient) LoadContainer(ctx context.Context, id string) (containerdDeleteContainer, error) {
 	c, err := b.client.LoadContainer(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if b.validate != nil {
+		if err := b.validate(ctx, c); err != nil {
+			return nil, err
+		}
 	}
 	return containerdDeleteContainerAdapter{container: c}, nil
 }

@@ -692,9 +692,9 @@ func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected 
 		return
 	}
 	m.terminalFailureWorkers[sandboxID] = expected
-	supportsDurableFailure := m.caps.TerminalFailure != nil
+	reclaimActionDirectly := m.caps.TerminalFailure == nil || (expected.ActionTerminalFailed && !m.supportsLiveTerminalFailure())
 	m.mu.Unlock()
-	if !supportsDurableFailure {
+	if reclaimActionDirectly {
 		go m.reclaimFailedActionSandbox(sandboxID, expected)
 		return
 	}

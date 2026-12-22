@@ -3,14 +3,24 @@ package containerd
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
 
+	tasktypes "github.com/containerd/containerd/api/types/task"
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	infracatalog "fast-sandbox/internal/catalog/infra"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	"fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -720,4 +730,320 @@ func TestEnsureSandboxCreateHooksOnNetworkAllocatedAndBeforeNetworkRelease(t *te
 			}
 		})
 	}
+}
+
+type noopInfraResolver struct{}
+
+func (noopInfraResolver) Prepare(context.Context, infracatalog.ArtifactSource, *infra.ArtifactStore) (infra.PreparedSource, error) {
+	return infra.PreparedSource{}, nil
+}
+
+func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *testing.T) {
+	const sandboxID = "sandbox-non-gpu"
+	ctx := t.Context()
+
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: sandboxID, Namespace: "tenant-a", Name: "sb-1",
+		FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-1",
+		InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1,
+	}
+	replacement := identity
+	replacement.AssignmentAttempt = 2
+	replacement.RuntimeInstanceID = "runtime-2"
+
+	infraRoot := t.TempDir()
+	infraStore, err := infra.NewArtifactStore(filepath.Join(infraRoot, "pod"), filepath.Join(infraRoot, "host"))
+	require.NoError(t, err)
+	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeContainer)
+	require.NoError(t, err)
+	plan, err := infracatalog.Compile(nil, profile)
+	require.NoError(t, err)
+	infraMgr, err := infra.NewManagerWithConfig(infra.ManagerConfig{
+		Plan: plan, RuntimeProfile: profile, Store: infraStore, Resolver: noopInfraResolver{},
+	})
+	require.NoError(t, err)
+	require.NoError(t, infraMgr.Prepare(ctx))
+
+	oldInfraDir := filepath.Join(infraRoot, "pod", "instances", sandboxID, "1-1")
+	newInfraDir := filepath.Join(infraRoot, "pod", "instances", sandboxID, "1-2")
+	require.NoError(t, os.MkdirAll(oldInfraDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(oldInfraDir, "infra.json"), []byte("{}"), 0o600))
+	require.NoError(t, os.MkdirAll(newInfraDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(newInfraDir, "infra.json"), []byte("{}"), 0o600))
+
+	netMgr := newRecoverNetworkManager(t)
+	driver := newTestContainerdRuntime()
+	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
+	driver.config.Namespace, driver.config.Snapshotter = "k8s.io", "overlayfs"
+	driver.networkManager = netMgr
+	driver.infraMgr = infraMgr
+
+	config := fastletapi.RuntimeSandboxConfig{
+		Identity: identity,
+		Desired:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	}
+	slot, err := netMgr.Acquire(ctx, driver.networkOwner(&config))
+	require.NoError(t, err)
+
+	alloc := fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: slot.ID}}
+	store := &gpuFailureStore{
+		present: true,
+		task:    false,
+		state:   tasktypes.Status_STOPPED,
+		container: containers.Container{
+			ID: sandboxID, Image: "alpine:latest", Labels: driver.prepareLabels(&config, alloc),
+		},
+	}
+	driver.client, err = containerd.New("", containerd.WithServices(
+		containerd.WithContainerStore(store),
+		containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
+
+	// 1. Mismatched runtime identities must not delete a non-GPU container or its auxiliary resources.
+	for name, wrong := range map[string]fastletapi.SandboxIdentity{
+		"runtimeInstanceID": func() fastletapi.SandboxIdentity { c := identity; c.RuntimeInstanceID = "wrong"; return c }(),
+		"attempt":           replacement,
+		"generation":        func() fastletapi.SandboxIdentity { c := identity; c.InstanceGeneration = 2; return c }(),
+		"fastletPodUID":     func() fastletapi.SandboxIdentity { c := identity; c.FastletPodUID = "pod-b"; return c }(),
+		"routeGeneration":   func() fastletapi.SandboxIdentity { c := identity; c.RouteGeneration = 2; return c }(),
+	} {
+		t.Run("mismatch_"+name, func(t *testing.T) {
+			err := driver.DeleteSandbox(ctx, wrong)
+			require.Error(t, err)
+			require.True(t, store.present)
+			_, bound := netMgr.Lookup(sandboxID)
+			require.True(t, bound)
+			require.DirExists(t, oldInfraDir)
+			require.DirExists(t, newInfraDir)
+		})
+	}
+
+	// A direct caller can omit the initial route generation on retries.
+	config.Identity.RouteGeneration = 0
+	existing, err := driver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{Sandbox: config})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, existing.Config.Identity.RouteGeneration)
+	require.Zero(t, config.Identity.RouteGeneration)
+
+	// Matching identity deletes the container, network slot, and only its own infra instance.
+	require.NoError(t, driver.DeleteSandbox(ctx, existing.Config.Identity))
+	netMgr.Quiesce()
+	require.False(t, store.present)
+	snap := netMgr.Snapshot()
+	require.Zero(t, snap.Bound)
+	require.Zero(t, snap.Destroying)
+	require.NoDirExists(t, oldInfraDir)
+	require.DirExists(t, newInfraDir)
+
+	// 3. When the container is already absent, a stale DeleteSandbox must not release a newer network slot.
+	newCfg := fastletapi.RuntimeSandboxConfig{Identity: replacement}
+	_, err = netMgr.Acquire(ctx, driver.networkOwner(&newCfg))
+	require.NoError(t, err)
+	err = driver.DeleteSandbox(ctx, identity)
+	require.ErrorIs(t, err, ErrIdentityMismatch)
+	_, bound := netMgr.Lookup(sandboxID)
+	require.True(t, bound)
+	require.DirExists(t, newInfraDir)
+
+	// 4. Matching identity for the replacement cleans up its slot and infra instance.
+	require.NoError(t, driver.DeleteSandbox(ctx, replacement))
+	netMgr.Quiesce()
+	snap = netMgr.Snapshot()
+	require.Zero(t, snap.Bound)
+	require.Zero(t, snap.Destroying)
+	require.NoDirExists(t, newInfraDir)
+}
+
+func TestEnsureExistingSandboxReplacesEarlierCPUAssignment(t *testing.T) {
+	driver := newTestContainerdRuntime()
+	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
+	driver.config.Snapshotter = "overlayfs"
+	config := fastletapi.RuntimeSandboxConfig{
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: "sandbox-a", Namespace: "tenant-a", Name: "sandbox",
+			FastletPodUID: "pod-a", RuntimeInstanceID: "old-runtime", InstanceGeneration: 1, AssignmentAttempt: 2,
+		},
+	}
+	store := &gpuFailureStore{
+		present: true,
+		container: containers.Container{
+			ID: config.Identity.SandboxUID, Labels: driver.prepareLabels(&config, fastletapi.RuntimeAllocation{}),
+		},
+	}
+	var err error
+	driver.client, err = containerd.New("", containerd.WithServices(
+		containerd.WithContainerStore(store),
+		containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+		containerd.WithImageStore(missingCreateImageStore{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
+
+	driver.fastletPodUID = "pod-b"
+	config.Identity.FastletPodUID = "pod-b"
+	config.Identity.RuntimeInstanceID = "new-runtime"
+	for _, attempt := range []int64{1, 2} {
+		config.Identity.AssignmentAttempt = attempt
+		_, err = driver.EnsureSandbox(t.Context(), &fastletapi.EnsureSandboxInput{Sandbox: config})
+		require.ErrorContains(t, err, "without a newer Sandbox assignment")
+		require.True(t, store.present)
+	}
+	driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+		return registryconfig.Credential{}, false, errors.New("stop before pull")
+	})
+	config.Identity.AssignmentAttempt = 3
+	_, err = driver.EnsureSandbox(t.Context(), &fastletapi.EnsureSandboxInput{Sandbox: config})
+	require.ErrorContains(t, err, "stop before pull")
+	require.False(t, store.present)
+}
+
+func TestCanceledEnsureSandboxReleasesNetworkSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := fastletnetwork.DefaultConfig(1, "pod-a")
+	cfg.PrivateCIDR = "172.30.0.0/24"
+	cfg.StateRoot = t.TempDir()
+	cfg.NetNSRoot = filepath.Join(cfg.StateRoot, "netns")
+	cfg.HostNetNSRoot = filepath.Join(cfg.StateRoot, "host-netns")
+	netMgr, err := fastletnetwork.NewManager(cfg, noopNetDriver{}, fastletnetwork.NewFileStateStore(cfg.StateRoot))
+	require.NoError(t, err)
+	require.NoError(t, netMgr.Initialize(ctx))
+	t.Cleanup(netMgr.Quiesce)
+
+	driver := newTestContainerdRuntime()
+	driver.ownerAnchorRoot = t.TempDir()
+	driver.networkManager = netMgr
+	driver.client, err = containerd.New("", containerd.WithServices(
+		containerd.WithContainerStore(&missingGPUContainerStore{}),
+		containerd.WithImageStore(missingCreateImageStore{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
+
+	input := &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: "sandbox-a", Namespace: "tenant-a", Name: "sandbox",
+			FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-a", InstanceGeneration: 1, AssignmentAttempt: 1,
+		},
+		Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	}}
+	driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+		_, bound := netMgr.Lookup(input.Sandbox.Identity.SandboxUID)
+		require.True(t, bound)
+		cancel()
+		return registryconfig.Credential{}, false, context.Canceled
+	})
+	_, err = driver.EnsureSandbox(ctx, input)
+	require.ErrorIs(t, err, context.Canceled)
+	snap := netMgr.Snapshot()
+	require.Zero(t, snap.Bound)
+	require.Zero(t, snap.Destroying)
+}
+
+func TestDeleteSandboxForIdentityAllowsRecoveredLegacyCPUContainer(t *testing.T) {
+	ctx := t.Context()
+	newLegacyDriver := func(t *testing.T) (*BackendRuntime, *gpuFailureStore, *fastletnetwork.Manager) {
+		t.Helper()
+		cfg := fastletnetwork.DefaultConfig(1, "pod-a")
+		cfg.PrivateCIDR = "172.30.1.0/24"
+		cfg.StateRoot = t.TempDir()
+		cfg.NetNSRoot = filepath.Join(cfg.StateRoot, "netns")
+		cfg.HostNetNSRoot = filepath.Join(cfg.StateRoot, "host-netns")
+		netMgr, err := fastletnetwork.NewManager(cfg, noopNetDriver{}, fastletnetwork.NewFileStateStore(cfg.StateRoot))
+		require.NoError(t, err)
+		require.NoError(t, netMgr.Initialize(ctx))
+		t.Cleanup(netMgr.Quiesce)
+
+		// Legacy slots persisted before runtimeInstanceId existed have an empty RuntimeInstanceID.
+		_, err = netMgr.Acquire(ctx, fastletnetwork.Owner{
+			SandboxUID: "legacy-sandbox", SandboxNamespace: "tenant-a", SandboxName: "legacy",
+			InstanceGeneration: 1, AssignmentAttempt: 1,
+		})
+		require.NoError(t, err)
+
+		store := &gpuFailureStore{
+			present: true,
+			container: containers.Container{
+				ID: "legacy-sandbox",
+				Labels: map[string]string{
+					"fast-sandbox.io/managed":           "true",
+					"fast-sandbox.io/sandbox-namespace": "tenant-a",
+					"fast-sandbox.io/sandbox-name":      "legacy",
+				},
+			},
+		}
+		driver := newTestContainerdRuntime()
+		driver.fastletPodUID = "pod-a"
+		driver.ownerAnchorRoot = t.TempDir()
+		driver.networkManager = netMgr
+		driver.client, err = containerd.New("", containerd.WithServices(
+			containerd.WithContainerStore(store),
+			containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+			containerd.WithImageStore(missingCreateImageStore{}),
+			containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+		))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
+		return driver, store, netMgr
+	}
+
+	t.Run("recovered delete releases legacy slot and rejects mismatched owner", func(t *testing.T) {
+		driver, store, netMgr := newLegacyDriver(t)
+		recovered := containerdRuntimeIdentity(store.container.ID, store.container.Labels)
+		runtimecontract.NormalizeLegacyIdentity(&recovered)
+		mismatched := recovered
+		mismatched.RuntimeInstanceID = "other-runtime"
+		require.ErrorIs(t, driver.DeleteSandbox(ctx, mismatched), ErrIdentityMismatch)
+		require.True(t, store.present)
+		_, exists := netMgr.Lookup(store.container.ID)
+		require.True(t, exists)
+
+		require.NoError(t, driver.DeleteSandbox(ctx, recovered))
+		require.False(t, store.present)
+		snap := netMgr.Snapshot()
+		require.Zero(t, snap.Bound)
+		require.Zero(t, snap.Destroying)
+	})
+
+	t.Run("EnsureSandbox replaces stale legacy container and releases legacy slot", func(t *testing.T) {
+		driver, store, netMgr := newLegacyDriver(t)
+		driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+			return registryconfig.Credential{}, false, errors.New("stop before pull")
+		})
+		_, err := driver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+			Sandbox: fastletapi.RuntimeSandboxConfig{
+				Identity: fastletapi.SandboxIdentity{
+					SandboxUID: "legacy-sandbox", Namespace: "tenant-a", Name: "legacy",
+					FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-new",
+					InstanceGeneration: 2, AssignmentAttempt: 1, RouteGeneration: 1,
+				},
+				Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			},
+		})
+		require.Error(t, err)
+		netMgr.Quiesce()
+		require.False(t, store.present)
+		snap := netMgr.Snapshot()
+		require.Zero(t, snap.Bound)
+		require.Zero(t, snap.Destroying)
+	})
+}
+
+type missingCreateImageStore struct{ images.Store }
+
+func (missingCreateImageStore) Get(context.Context, string) (images.Image, error) {
+	return images.Image{}, errdefs.ErrNotFound
+}
+
+type createRegistryProvider func(string) (registryconfig.Credential, bool, error)
+
+func (f createRegistryProvider) Credentials(reference string) (registryconfig.Credential, bool, error) {
+	return f(reference)
 }
