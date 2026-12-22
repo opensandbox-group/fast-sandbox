@@ -115,7 +115,6 @@ func memAvailable() (int64, error) {
 	return 0, fmt.Errorf("memAvailable/MemTotal missing in /proc/meminfo")
 }
 
-// maxMapCount reads /proc/sys/vm/max_map_count.
 func maxMapCount() (int64, error) {
 	payload, err := os.ReadFile("/proc/sys/vm/max_map_count")
 	if err != nil {

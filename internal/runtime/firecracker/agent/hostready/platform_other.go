@@ -45,7 +45,6 @@ func memAvailable() (int64, error) {
 	return 0, errors.New("meminfo probes require linux")
 }
 
-// maxMapCount is unsupported off linux.
 func maxMapCount() (int64, error) {
 	return 0, errors.New("vm.max_map_count probes require linux")
 }
