@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -499,4 +500,101 @@ func TestReconcileClaimFailsClosedOnLivenessError(t *testing.T) {
 	inv, readErr := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-err"))
 	require.NoError(t, readErr)
 	assert.NotNil(t, inv.RW, "lease must remain intact on API error")
+}
+
+// sameFileErrLocker hands out lock handles whose SameFile check fails, as it
+// can on a shared filesystem returning EIO or ESTALE.
+type sameFileErrLocker struct {
+	Locker
+	err error
+}
+
+type sameFileErrHandle struct {
+	LockHandle
+	err error
+}
+
+func (h sameFileErrHandle) SameFile(string) (bool, error) { return false, h.err }
+
+func (l sameFileErrLocker) wrap(handle LockHandle, err error) (LockHandle, error) {
+	if err != nil {
+		return nil, err
+	}
+	return sameFileErrHandle{LockHandle: handle, err: l.err}, nil
+}
+
+func (l sameFileErrLocker) TryLock(path string, mode LockMode) (LockHandle, error) {
+	return l.wrap(l.Locker.TryLock(path, mode))
+}
+
+func (l sameFileErrLocker) Lock(ctx context.Context, path string, mode LockMode) (LockHandle, error) {
+	return l.wrap(l.Locker.Lock(ctx, path, mode))
+}
+
+func (l sameFileErrLocker) TryLockExisting(path string, mode LockMode) (LockHandle, error) {
+	return l.wrap(l.Locker.(existingLocker).TryLockExisting(path, mode))
+}
+
+func TestReconcileClaimFailsClosedOnLockVerificationError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	notAlive := func(context.Context, string, string, string) (bool, error) { return false, nil }
+	newJanitor := func(t *testing.T, root string) *Store {
+		t.Helper()
+		janitor, err := NewStore(StoreConfig{
+			DriverKind: "posix",
+			MountPath:  root,
+			NodeName:   "node-a",
+			Locker:     sameFileErrLocker{Locker: NewOFDLocker(), err: syscall.EIO},
+			Now:        func() time.Time { return now.Add(time.Minute) },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = janitor.Close() })
+		return janitor
+	}
+
+	t.Run("exclusive", func(t *testing.T) {
+		root := t.TempDir()
+		crashed := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		_, err := crashed.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-dead", "uid-dead", 1, 1), volumecontract.VolumeRequest{
+			ClaimName:         "claim-eio",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, crashed.Close())
+
+		janitor := newJanitor(t, root)
+		_, err = janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "claim-eio",
+			ExpectedSandboxUID: "uid-dead",
+		}, notAlive)
+		require.ErrorIs(t, err, syscall.EIO, "an unverified lock must keep cleanup retryable")
+
+		inv, readErr := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-eio"))
+		require.NoError(t, readErr)
+		assert.NotNil(t, inv.RW, "the dead lease is still there to reclaim on retry")
+	})
+
+	t.Run("contended", func(t *testing.T) {
+		root := t.TempDir()
+		reader := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		t.Cleanup(func() { _ = reader.Close() })
+		_, err := reader.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-reader", "uid-reader", 1, 1), volumecontract.VolumeRequest{
+			ClaimName:         "claim-eio",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+			ReadOnly:          true,
+		})
+		require.NoError(t, err)
+
+		_, err = newJanitor(t, root).ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace: "tenant-a",
+			ClaimName: "claim-eio",
+		}, notAlive)
+		require.ErrorIs(t, err, syscall.EIO, "an unverified lock must keep cleanup retryable")
+	})
 }
