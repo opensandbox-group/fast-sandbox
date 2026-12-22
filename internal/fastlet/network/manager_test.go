@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -255,6 +256,62 @@ func TestManagerAcquireIsIdentityIdempotentAndFenced(t *testing.T) {
 	require.Equal(t, first.ID, second.ID)
 	_, err = manager.Acquire(context.Background(), owner("sandbox-a", 2))
 	require.ErrorIs(t, err, ErrOwnerConflict)
+}
+
+func TestManagerAcquirePrefersExistingOwnerThenLowestCleanID(t *testing.T) {
+	manager := newTestManager(t, 3, t.TempDir(), &fakeDriver{}, "slot-z", "slot-b", "slot-a", "slot-0")
+	ctx := t.Context()
+	require.NoError(t, manager.Initialize(ctx))
+	first, err := manager.Acquire(ctx, owner("first", 1))
+	require.NoError(t, err)
+	require.Equal(t, "slot-a", first.ID)
+	second, err := manager.Acquire(ctx, owner("second", 1))
+	require.NoError(t, err)
+	require.Equal(t, "slot-b", second.ID)
+
+	require.NoError(t, manager.Release(ctx, first.Owner))
+	require.NoError(t, manager.Replenish(ctx))
+	retry, err := manager.Acquire(ctx, second.Owner)
+	require.NoError(t, err)
+	require.Equal(t, second.ID, retry.ID)
+	_, err = manager.Acquire(ctx, owner("second", 2))
+	require.ErrorIs(t, err, ErrOwnerConflict)
+	next, err := manager.Acquire(ctx, owner("third", 1))
+	require.NoError(t, err)
+	require.Equal(t, "slot-0", next.ID)
+}
+
+func BenchmarkManagerAcquire(b *testing.B) {
+	for _, capacity := range []int{100, 500, 1000} {
+		b.Run(fmt.Sprintf("slots=%d", capacity), func(b *testing.B) {
+			if runtime.GOMAXPROCS(0) > capacity {
+				b.Skip("need at least one slot per worker")
+			}
+			m, err := NewManager(DefaultConfig(capacity, "pod"), &fakeDriver{}, &memoryStateStore{})
+			require.NoError(b, err)
+			for i := range capacity {
+				id := fmt.Sprintf("slot-%04d", i)
+				m.slots[id] = &Slot{ID: id, Phase: SlotPhaseClean}
+			}
+			var workers atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				who := owner(fmt.Sprintf("sandbox-%d", workers.Add(1)), 1)
+				for pb.Next() {
+					slot, err := m.Acquire(b.Context(), who)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					// Keep occupancy stable without measuring namespace teardown or refill.
+					m.mu.Lock()
+					*m.slots[slot.ID] = Slot{ID: slot.ID, Phase: SlotPhaseClean}
+					m.mu.Unlock()
+				}
+			})
+		})
+	}
 }
 
 func TestManagerConcurrentAcquireNeverOvercommits(t *testing.T) {
