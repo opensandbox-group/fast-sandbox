@@ -586,6 +586,8 @@ func recordToSandboxState(record directvm.InstanceRecord, existing *SandboxState
 			BootRecoveryPending:        record.BootRecoveryPending,
 			CaptureFenced:              record.CaptureFenced,
 			PausedForCheckpoint:        record.PausedForCheckpoint,
+			PausedVolumes:              clonePausedVolumeHandles(record.PausedVolumes),
+			RollbackCheckpointVolumes:  record.RollbackCheckpointVolumes,
 			ResourcesReleased:          record.ResourcesReleased,
 		},
 	}
@@ -675,6 +677,8 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 		BootRecoveryPending:        env.BootRecoveryPending,
 		CaptureFenced:              env.CaptureFenced,
 		PausedForCheckpoint:        env.PausedForCheckpoint,
+		PausedVolumes:              clonePausedVolumeHandles(env.PausedVolumes),
+		RollbackCheckpointVolumes:  env.RollbackCheckpointVolumes,
 		FailureMessage:             state.FailureMessage,
 		ResourcesReleased:          env.ResourcesReleased,
 	}, nil

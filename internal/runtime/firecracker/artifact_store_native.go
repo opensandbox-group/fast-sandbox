@@ -256,6 +256,7 @@ func (p *nativeArtifactProvider) prepare(
 		RootfsSource:  rootfsSource,
 		StateFiles:    assets.stateFiles,
 		PlatformState: assets.platformState,
+		PausedVolumes: pausedVolumeHandlesFromManifest(manifest),
 	}, nil
 }
 
@@ -751,6 +752,9 @@ func (p *nativeArtifactProvider) publishCheckpoint(
 	if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
 		return directvm.ArtifactRef{}, err
 	}
+	if _, _, _, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
 	_, doc, _, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
 		return directvm.ArtifactRef{}, err
@@ -799,6 +803,9 @@ func (p *nativeArtifactProvider) recordPublishing(ctx context.Context, artifact 
 			Namespace:  artifact.SnapshotIdentity.Namespace,
 		}
 		if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
+			return directvm.BootArtifact{}, err
+		}
+		if _, _, _, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes); err != nil {
 			return directvm.BootArtifact{}, err
 		}
 	}

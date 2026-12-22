@@ -334,6 +334,32 @@ func TestVMManifestContract(t *testing.T) {
 			m.Kernel.Cmdline = "console=ttyS0 root=/dev/vda rw init=/init"
 			m.MemorySnapshot = &VMMemorySnapshot{Type: MemorySnapshotTypeFull, LogicalBytes: 4096, AllocatedBytes: 0}
 		}},
+		{"pausedVolumes-without-checkpoint", func(m *VMManifest) {
+			m.Platform = &VMPlatform{
+				PausedVolumes: []PausedVolumeHandle{{ClaimName: "ws", FSUUID: "1111-2222", VolumeEpoch: 1}},
+			}
+		}},
+		{"pausedVolumes-empty-claim", func(m *VMManifest) {
+			m.Platform = &VMPlatform{
+				Checkpoint:    &CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+				PausedVolumes: []PausedVolumeHandle{{ClaimName: "", FSUUID: "1111-2222", VolumeEpoch: 1}},
+			}
+		}},
+		{"pausedVolumes-zero-epoch", func(m *VMManifest) {
+			m.Platform = &VMPlatform{
+				Checkpoint:    &CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+				PausedVolumes: []PausedVolumeHandle{{ClaimName: "ws", FSUUID: "1111-2222", VolumeEpoch: 0}},
+			}
+		}},
+		{"pausedVolumes-duplicate-claim", func(m *VMManifest) {
+			m.Platform = &VMPlatform{
+				Checkpoint: &CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+				PausedVolumes: []PausedVolumeHandle{
+					{ClaimName: "ws", FSUUID: "1111-2222", VolumeEpoch: 1},
+					{ClaimName: "ws", FSUUID: "3333-4444", VolumeEpoch: 1},
+				},
+			}
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			doc := valid
@@ -344,6 +370,37 @@ func TestVMManifestContract(t *testing.T) {
 			}
 			if _, err = DecodeVMManifest(raw); err == nil {
 				t.Fatal("invalid contract accepted")
+			}
+		})
+	}
+
+	for _, test := range []struct {
+		name   string
+		change func(*VMManifest)
+	}{
+		{"valid-checkpoint-pausedVolumes", func(m *VMManifest) {
+			m.Platform = &VMPlatform{
+				Checkpoint: &CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+				PausedVolumes: []PausedVolumeHandle{
+					{ClaimName: "ws-rw", FSUUID: "11111111-2222-3333-4444-555555555555", ReadOnly: false, CacheType: "Unsafe", VolumeEpoch: 2},
+					{ClaimName: "ws-ro", FSUUID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", ReadOnly: true, CacheType: "Writeback", VolumeEpoch: 1},
+				},
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			doc := valid
+			test.change(&doc)
+			raw, err := MarshalVMManifest(doc)
+			if err != nil {
+				t.Fatalf("MarshalVMManifest failed: %v", err)
+			}
+			decoded, err := DecodeVMManifest(raw)
+			if err != nil {
+				t.Fatalf("DecodeVMManifest failed: %v", err)
+			}
+			if decoded.Platform == nil || len(decoded.Platform.PausedVolumes) != 2 || decoded.Platform.PausedVolumes[0].VolumeEpoch != 2 {
+				t.Fatalf("unexpected decoded pausedVolumes: %+v", decoded.Platform)
 			}
 		})
 	}

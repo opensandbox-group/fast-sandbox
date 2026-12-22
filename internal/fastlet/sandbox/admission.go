@@ -610,9 +610,20 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 		}
 		if metadata.Phase == sandboxStateTerminating {
+			if !req.ReleasePaused {
+				// Real deletion overrides an in-flight paused-release intent so
+				// any retry before reaping runs full DeleteSandbox; once
+				// already reaped, orphan leases are reclaimed by the volume reconciler.
+				delete(m.releasePausedDeletes, req.Identity.SandboxUID)
+			}
 			admission := m.admissionStatusLocked()
 			m.mu.Unlock()
 			return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+		}
+		if req.ReleasePaused {
+			m.releasePausedDeletes[req.Identity.SandboxUID] = metadata
+		} else {
+			delete(m.releasePausedDeletes, req.Identity.SandboxUID)
 		}
 		wasCreating = metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateImagePending
 		m.cancelImageBootWorkerLocked(metadata)
@@ -1076,13 +1087,8 @@ func (m *SandboxManager) validateCreateRequest(req *fastletapi.CreateSandboxRequ
 	if m.fastletPodUID != "" && req.Identity.FastletPodUID != m.fastletPodUID {
 		return fastletError(fastletapi.ErrorStaleAssignment, "request targets a different Fastlet Pod UID", false)
 	}
-	if len(req.Sandbox.Volumes) > 0 {
-		if !m.caps.Node.Volumes {
-			return fastletError(fastletapi.ErrorProfileMismatch, "sandbox volumes are not yet supported by this Fastlet", false)
-		}
-		if req.Sandbox.Restore != nil {
-			return fastletError(fastletapi.ErrorProfileMismatch, "volume attachments on checkpoint restore are not yet supported", false)
-		}
+	if len(req.Sandbox.Volumes) > 0 && !m.caps.Node.Volumes {
+		return fastletError(fastletapi.ErrorProfileMismatch, "sandbox volumes are not yet supported by this Fastlet", false)
 	}
 	return nil
 }

@@ -35,6 +35,7 @@ const (
 var mountInfoUnescaper = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
 type mountInfoEntry struct {
+	mountID, parentID                                                  string
 	majorMinor, root, mountPoint, mountOpts, fsType, source, superOpts string
 }
 
@@ -234,6 +235,14 @@ func blockDevMajorMinor(devPath string) (string, bool) {
 	return fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev)), true
 }
 
+func fdDevMajorMinor(fd int) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev)), nil
+}
+
 func readExt4SuperblockUUID(devPath string) (string, error) {
 	fd, err := unix.Open(devPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -278,6 +287,8 @@ func parseMountInfo(raw []byte) []mountInfoEntry {
 			continue
 		}
 		out = append(out, mountInfoEntry{
+			mountID:    fields[0],
+			parentID:   fields[1],
 			majorMinor: fields[2],
 			root:       mountInfoUnescaper.Replace(fields[3]),
 			mountPoint: mountInfoUnescaper.Replace(fields[4]),

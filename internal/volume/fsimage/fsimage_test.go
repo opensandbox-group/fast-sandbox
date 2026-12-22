@@ -1225,3 +1225,79 @@ func TestReleaseRetriesStagedDeletingDirRemovalAfterRemoveAllFailure(t *testing.
 	require.NoError(t, err)
 	assert.Empty(t, entries, "retry Release must sweep leftover staged .deleting-* directory")
 }
+
+func TestStoreRecoverAlreadyHeldRewritesPausedLeaseToRunning(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	t.Run("rwo", func(t *testing.T) {
+		owner := testIdentity("reattach-held-rw")
+		prepared, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "held-rw-vol",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+
+		// Simulate SyncPause writing a Paused lease and failing its trailing
+		// syncDir before dropping the in-memory active handle.
+		pausedRec := leaseRecordFor(owner, store.nodeName, prepared.CacheType, LeaseStatePaused, prepared.VolumeEpoch, time.Now().UTC())
+		require.NoError(t, WriteLease(store.Layout().ClaimRWLeasePath("default", "held-rw-vol"), pausedRec))
+
+		_, err = store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+			ClaimName:   prepared.ClaimName,
+			HostSource:  prepared.HostSource,
+			Kind:        prepared.Kind,
+			FSUUID:      prepared.FSUUID,
+			ReadOnly:    false,
+			CacheType:   prepared.CacheType,
+			VolumeEpoch: prepared.VolumeEpoch,
+		})
+		require.NoError(t, err)
+
+		inv, err := ReadLeaseInventory(store.Layout().ClaimLeasesDir("default", "held-rw-vol"))
+		require.NoError(t, err)
+		require.NotNil(t, inv.RW)
+		assert.Equal(t, LeaseStateRunning, inv.RW.State, "Recover on already-held handle must restore durable Running lease")
+	})
+
+	t.Run("rox", func(t *testing.T) {
+		seeder := testIdentity("reattach-held-ro-seed")
+		_, err := store.Prepare(ctx, seeder, volumecontract.VolumeRequest{
+			ClaimName:         "held-ro-vol",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, store.Release(ctx, seeder, "held-ro-vol", volumecontract.ReleaseOptions{}))
+
+		owner := testIdentity("reattach-held-ro")
+		prepared, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName: "held-ro-vol",
+			ReadOnly:  true,
+		})
+		require.NoError(t, err)
+
+		pausedRec := leaseRecordFor(owner, store.nodeName, prepared.CacheType, LeaseStatePaused, prepared.VolumeEpoch, time.Now().UTC())
+		require.NoError(t, WriteLease(store.Layout().ClaimROLeasePath("default", "held-ro-vol", owner.SandboxUID), pausedRec))
+
+		_, err = store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+			ClaimName:   prepared.ClaimName,
+			HostSource:  prepared.HostSource,
+			Kind:        prepared.Kind,
+			FSUUID:      prepared.FSUUID,
+			ReadOnly:    true,
+			CacheType:   prepared.CacheType,
+			VolumeEpoch: prepared.VolumeEpoch,
+		})
+		require.NoError(t, err)
+
+		inv, err := ReadLeaseInventory(store.Layout().ClaimLeasesDir("default", "held-ro-vol"))
+		require.NoError(t, err)
+		roRec, ok := inv.RO[owner.SandboxUID]
+		require.True(t, ok)
+		assert.Equal(t, LeaseStateRunning, roRec.State, "Recover on already-held ROX handle must restore durable Running lease")
+	})
+}

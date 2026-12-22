@@ -111,6 +111,10 @@ type SandboxManager struct {
 	// one Sandbox concurrently.
 	deleteWorkers        map[string]*SandboxMetadata
 	deleteRetryRequested map[string]*SandboxMetadata
+	// releasePausedDeletes remembers SandboxMetadata entries whose deletion was
+	// requested with ReleasePaused=true so transient route/stop retries stay on
+	// StopAndMarkReaping/ReapSandbox instead of falling back to DeleteSandbox.
+	releasePausedDeletes map[string]*SandboxMetadata
 	// reaping tracks paused Sandboxes whose VMMs have already been stopped and
 	// detached from m.sandboxes while background resource reclamation finishes.
 	reaping        map[string]*reapingEntry
@@ -237,6 +241,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
 		deleteWorkers:          make(map[string]*SandboxMetadata),
 		deleteRetryRequested:   make(map[string]*SandboxMetadata),
+		releasePausedDeletes:   make(map[string]*SandboxMetadata),
 		reaping:                make(map[string]*reapingEntry),
 		reapingChanged:         make(chan struct{}),
 		terminalFailureWorkers: make(map[string]*SandboxMetadata),
@@ -454,7 +459,14 @@ func (m *SandboxManager) retryFailedDeletion(meta SandboxMetadata) {
 	m.mu.RLock()
 	current := m.sandboxes[id]
 	retry := current != nil && current.Config.Identity == meta.Config.Identity && current.Phase == sandboxStateDeleteFailed
+	releasePaused := retry && m.releasePausedDeletes[id] == current && m.caps.AsyncReaper != nil
 	m.mu.RUnlock()
+	if releasePaused {
+		go func() {
+			_, _, _ = m.tryReleasePausedSync(context.Background(), id, current, false)
+		}()
+		return
+	}
 	if retry {
 		go m.asyncDelete(context.Background(), id, current)
 	}
@@ -471,6 +483,22 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		m.deleteRetryRequested[sandboxID] = expected
 		m.mu.Unlock()
 		return
+	}
+	if m.releasePausedDeletes[sandboxID] == expected && m.caps.AsyncReaper != nil {
+		m.mu.Unlock()
+		if _, handled, _ := m.tryReleasePausedSync(ctx, sandboxID, expected, false); handled {
+			return
+		}
+		m.mu.Lock()
+		if m.sandboxes[sandboxID] != expected {
+			m.mu.Unlock()
+			return
+		}
+		if m.deleteWorkers[sandboxID] == expected {
+			m.deleteRetryRequested[sandboxID] = expected
+			m.mu.Unlock()
+			return
+		}
 	}
 	m.deleteWorkers[sandboxID] = expected
 	delete(m.deleteRetryRequested, sandboxID)

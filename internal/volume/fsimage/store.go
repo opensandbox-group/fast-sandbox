@@ -966,8 +966,11 @@ func (s *Store) Recover(ctx context.Context, owner fastletapi.SandboxIdentity, p
 
 func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
 	key := handleKey{namespace: owner.Namespace, claimName: claimName, sandboxUID: owner.SandboxUID}
-	if existing, ok := s.getHandle(key); ok {
-		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
+	if _, ok := s.getHandle(key); ok {
+		vol, handled, err := s.reattachAlreadyHeld(ctx, key, owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID)
+		if handled || err != nil {
+			return vol, err
+		}
 	}
 
 	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false)
@@ -990,7 +993,7 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 	// so a racing ROX PrepareResume with a newer fence cannot overwrite the
 	// already-installed attachment's lease and then fail in installHandle.
 	if existing, ok := s.getHandle(key); ok {
-		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
+		return s.reattachAlreadyHeldUnderCtlLock(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
 	}
 
 	meta, err := s.admitReattachLease(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, allowFenceAdvance)
@@ -1022,8 +1025,38 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
 }
 
-func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, existing *activeHandle) (volumecontract.PreparedVolume, error) {
-	if existing.fence != fenceFromIdentity(owner) {
+func (s *Store) reattachAlreadyHeld(ctx context.Context, key handleKey, owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string) (volumecontract.PreparedVolume, bool, error) {
+	// Acquire ctlLock (preserving claimLock -> ctlLock order because the active
+	// handle already holds claimLock) so we can safely inspect and reconcile
+	// the durable lease back to Running if a prior SyncPause wrote Paused and
+	// failed its trailing syncDir before removing the handle.
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
+	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return volumecontract.PreparedVolume{}, true, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, claimName)
+		}
+		return volumecontract.PreparedVolume{}, true, err
+	}
+	defer func() { _ = ctlLock.Unlock() }()
+
+	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+		return volumecontract.PreparedVolume{}, true, err
+	} else if !same {
+		return volumecontract.PreparedVolume{}, true, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, claimName)
+	}
+
+	existing, ok := s.getHandle(key)
+	if !ok {
+		return volumecontract.PreparedVolume{}, false, nil
+	}
+	vol, err := s.reattachAlreadyHeldUnderCtlLock(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
+	return vol, true, err
+}
+
+func (s *Store) reattachAlreadyHeldUnderCtlLock(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, existing *activeHandle) (volumecontract.PreparedVolume, error) {
+	ownerFence := fenceFromIdentity(owner)
+	if existing.fence != ownerFence {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
 	if existing.readOnly != readOnly {
@@ -1033,11 +1066,46 @@ func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName 
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
+	if readOnly && meta.NeedsRecovery {
+		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
+	}
 	if expectedFSUUID == "" || meta.FSUUID != expectedFSUUID {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has fsUuid %q, want %q", volumecontract.ErrVolumeFSUUIDMismatch, owner.Namespace, claimName, meta.FSUUID, expectedFSUUID)
 	}
 	if expectedEpoch == 0 || meta.VolumeEpoch != expectedEpoch {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
+	}
+
+	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+	if err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
+	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, s.now().UTC())
+	if readOnly {
+		existingRO, ok := inv.RO[owner.SandboxUID]
+		if !ok {
+			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: missing ROX lease for sandbox %q on claim %s/%s", volumecontract.ErrVolumeNotPrepared, owner.SandboxUID, owner.Namespace, claimName)
+		}
+		if fenceFromLease(existingRO) != ownerFence {
+			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s ROX lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+		}
+		if existingRO.State != LeaseStateRunning {
+			if err := WriteLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID), rec); err != nil {
+				return volumecontract.PreparedVolume{}, err
+			}
+		}
+	} else {
+		if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
+			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: RWO lease on claim %s/%s is not owned by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, owner.SandboxUID)
+		}
+		if fenceFromLease(*inv.RW) != ownerFence {
+			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s RWO lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+		}
+		if inv.RW.State != LeaseStateRunning {
+			if err := WriteLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName), rec); err != nil {
+				return volumecontract.PreparedVolume{}, err
+			}
+		}
 	}
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
 }

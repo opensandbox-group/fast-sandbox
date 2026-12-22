@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -22,6 +24,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 func TestNativeRootfsQualificationSelfDerives(t *testing.T) {
@@ -676,4 +679,215 @@ func TestNativeQualificationUsesSelectedVMMWithoutOverlayBDBundle(t *testing.T) 
 	require.Equal(t, captureBackendNative, q.Backend)
 	require.Empty(t, q.OverlayBDSHA256)
 	require.True(t, q.ExclusiveExt4)
+}
+
+func TestProductionCaptureLeaseVerifyIdentityWithAttachedVolumes(t *testing.T) {
+	stateRoot := t.TempDir()
+	uid := "sb-rootfs-vol-id"
+	sandboxDir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o750))
+
+	rootfsPath := filepath.Join(sandboxDir, "rootfs.img")
+	require.NoError(t, os.WriteFile(rootfsPath, []byte("rootfs"), 0o600))
+	otherDiskPath := filepath.Join(sandboxDir, "other.img")
+	require.NoError(t, os.WriteFile(otherDiskPath, []byte("other"), 0o600))
+
+	volHostPath := filepath.Join(t.TempDir(), "disk.ext4")
+	require.NoError(t, os.WriteFile(volHostPath, []byte("volume"), 0o600))
+
+	var drives []vmConfigDrive
+	sock := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/vm/config" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"drives": drives})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	id := fastletapi.SandboxIdentity{
+		SandboxUID:         uid,
+		Namespace:          "default",
+		Name:               uid,
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-1",
+		FastletPodUID:      "pod-1",
+	}
+	state := &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "tpl:pci"},
+		},
+		Phase:      PhaseRunning,
+		PID:        4242,
+		APIAddress: sock,
+		Volumes: []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-0", HostSource: volHostPath, Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", VolumeEpoch: 1},
+		},
+	}
+	require.NoError(t, saveState(sandboxDir, state))
+
+	devFile, err := os.Open(rootfsPath)
+	require.NoError(t, err)
+	defer devFile.Close()
+
+	origProcID := verifyCaptureProcessIdentity
+	origNativeID := verifyCaptureNativeIdentity
+	origResolvePath := resolveCaptureDrivePath
+	t.Cleanup(func() {
+		verifyCaptureProcessIdentity = origProcID
+		verifyCaptureNativeIdentity = origNativeID
+		resolveCaptureDrivePath = origResolvePath
+	})
+	verifyCaptureProcessIdentity = func(context.Context, string, int) (string, error) {
+		return "incarnation-1", nil
+	}
+	verifyCaptureNativeIdentity = func(*os.File) (uint64, uint64, error) {
+		return 77, 88, nil
+	}
+	resolveCaptureDrivePath = func(_ int, drivePath string) string {
+		if drivePath == "/rootfs.img" {
+			return rootfsPath
+		}
+		if drivePath == "/other.img" {
+			return otherDiskPath
+		}
+		return drivePath
+	}
+
+	record := captureRecord{
+		Owner:       &id,
+		Incarnation: "incarnation-1",
+		Backend:     captureBackendNative,
+		Device:      rootfsPath,
+		FileDevice:  77,
+		FileInode:   88,
+	}
+	client := NewClient(sock)
+	defer client.Close()
+	lease := &productionCaptureLease{
+		stateRoot:  stateRoot,
+		apiAddress: sock,
+		state:      state,
+		client:     client,
+		device:     devFile,
+		record:     record,
+	}
+
+	t.Run("allows_jailed_volume_drives_alongside_writable_rootfs", func(t *testing.T) {
+		drives = []vmConfigDrive{
+			{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+			{DriveID: "vol_0", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			{DriveID: "vol_1", Path: "/volumes/vol-1.img", Engine: "Sync", IsRoot: false, ReadOnly: true},
+		}
+		require.NoError(t, lease.VerifyIdentity(context.Background(), record))
+	})
+
+	t.Run("allows_persisted_host_source_volume_drive", func(t *testing.T) {
+		drives = []vmConfigDrive{
+			{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+			{DriveID: "vol_0", Path: volHostPath, Engine: "Sync", IsRoot: false, ReadOnly: false},
+		}
+		require.NoError(t, lease.VerifyIdentity(context.Background(), record))
+	})
+
+	for _, tc := range []struct {
+		name   string
+		drives []vmConfigDrive
+	}{
+		{
+			name: "rejects_extra_writable_non_volume_drive",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "extra", Path: "/other.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_volume_path_marked_as_root_device",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "vol_0", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_non_numeric_volume_path",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "vol_x", Path: "/volumes/vol-abc.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_mismatched_volume_drive_id",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "vol_9", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_path_traversal_under_volumes",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "vol_0", Path: "/volumes/../other.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_only_volume_drives_without_rootfs",
+			drives: []vmConfigDrive{
+				{DriveID: "vol_0", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_readonly_rootfs_drive",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/rootfs.img", Engine: "Sync", IsRoot: true, ReadOnly: true},
+				{DriveID: "vol_0", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+		{
+			name: "rejects_rootfs_drive_not_matching_held_device",
+			drives: []vmConfigDrive{
+				{DriveID: "rootfs", Path: "/other.img", Engine: "Sync", IsRoot: true, ReadOnly: false},
+				{DriveID: "vol_0", Path: "/volumes/vol-0.img", Engine: "Sync", IsRoot: false, ReadOnly: false},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drives = tc.drives
+			err := lease.VerifyIdentity(context.Background(), record)
+			require.ErrorIs(t, err, errCaptureIdentityMismatch)
+		})
+	}
+}
+
+func TestWriteRootfsCapturedManifestStripsPausedVolumes(t *testing.T) {
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("rootfs"), 0o600))
+
+	source := artifacts.NewVMManifest(
+		artifacts.VMMachine{VCPUCount: 2, MemoryMiB: 512, RootfsSizeMiB: 1024, RootfsDriveID: "rootfs", RootfsDrivePath: artifacts.VMRootfsDrivePath, PCIEnabled: true},
+		"6.1",
+		"",
+		artifacts.CPUTemplateT2,
+	)
+	source.Compatibility.FirecrackerVersion = managedRootfsCaptureVersion
+	source.Kernel.Cmdline = "console=ttyS0 root=/dev/vda rw init=/init"
+	source.Platform = &artifacts.VMPlatform{
+		Checkpoint: &artifacts.CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+		PausedVolumes: []artifacts.PausedVolumeHandle{
+			{ClaimName: "ws-rw", FSUUID: "1111-2222", VolumeEpoch: 1},
+		},
+	}
+	rawSource, err := artifacts.MarshalVMManifest(source)
+	require.NoError(t, err)
+
+	_, err = writeRootfsCapturedManifest(staging, rawSource, source, fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "512Mi"})
+	require.NoError(t, err)
+
+	capturedRaw, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
+	require.NoError(t, err)
+	captured, err := artifacts.DecodeVMManifest(capturedRaw)
+	require.NoError(t, err)
+	assert.True(t, captured.IsRootfsOnly())
+	assert.Nil(t, captured.Platform.Checkpoint)
+	assert.Empty(t, captured.Platform.PausedVolumes)
 }

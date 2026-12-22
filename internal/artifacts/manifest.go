@@ -23,6 +23,7 @@ const (
 	VMRootfsDrivePath            = "rootfs.dev"
 	MemorySnapshotTypeFull       = "Full"
 	MemorySnapshotTypeDiff       = "Diff"
+	snapshotModeRootfsOnly       = "rootfsOnly"
 	DisableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
 )
 
@@ -123,6 +124,16 @@ type CheckpointOwner struct {
 	Namespace  string `json:"namespace"`
 }
 
+// PausedVolumeHandle records the durable identity and epoch of one virtio-blk
+// volume captured during a checkpoint pause and verified on restore.
+type PausedVolumeHandle struct {
+	ClaimName   string `json:"claimName"`
+	FSUUID      string `json:"fsUuid"`
+	ReadOnly    bool   `json:"readOnly,omitempty"`
+	CacheType   string `json:"cacheType,omitempty"`
+	VolumeEpoch uint64 `json:"volumeEpoch"`
+}
+
 type ManifestFile struct {
 	SHA256    string `json:"sha256"`
 	SizeBytes int64  `json:"sizeBytes"`
@@ -144,6 +155,7 @@ type VMPlatform struct {
 	Envs           map[string]string       `json:"envs,omitempty"`
 	EgressMitmCA   *MITMCALineage          `json:"egressMitmCA,omitempty"`
 	Checkpoint     *CheckpointOwner        `json:"checkpoint,omitempty"`
+	PausedVolumes  []PausedVolumeHandle    `json:"pausedVolumes,omitempty"`
 	StateFiles     map[string]ManifestFile `json:"stateFiles,omitempty"`
 }
 
@@ -228,26 +240,53 @@ func (m VMManifest) Validate() error {
 
 // IsRootfsOnly recognizes only the explicit mode; legacy manifests retain Full semantics.
 func (m VMManifest) IsRootfsOnly() bool {
-	return m.Platform != nil && m.Platform.SnapshotMode == "rootfsOnly"
+	return m.Platform != nil && m.Platform.SnapshotMode == snapshotModeRootfsOnly
 }
 
 func validateVMPlatform(platform *VMPlatform) error {
-	if platform != nil {
-		if platform.SnapshotMode != "" && platform.SnapshotMode != "rootfsOnly" {
-			return errors.New("unsupported snapshotMode")
+	if platform == nil {
+		return nil
+	}
+	if platform.SnapshotMode != "" && platform.SnapshotMode != snapshotModeRootfsOnly {
+		return errors.New("unsupported snapshotMode")
+	}
+	if owner := platform.Checkpoint; owner != nil && (strings.TrimSpace(owner.SandboxUID) == "" || strings.TrimSpace(owner.Namespace) == "") {
+		return fmt.Errorf("checkpoint requires sandboxUID and namespace")
+	}
+	if err := validatePausedVolumes(platform); err != nil {
+		return err
+	}
+	for name, file := range platform.StateFiles {
+		if name != "policy.json" && name != "vault.json" {
+			return fmt.Errorf("unsupported platform state file %q", name)
 		}
-		if owner := platform.Checkpoint; owner != nil && (strings.TrimSpace(owner.SandboxUID) == "" || strings.TrimSpace(owner.Namespace) == "") {
-			return fmt.Errorf("checkpoint requires sandboxUID and namespace")
+		decoded, err := hex.DecodeString(file.SHA256)
+		if err != nil || len(decoded) != sha256.Size || strings.ToLower(file.SHA256) != file.SHA256 || file.SizeBytes < 1 {
+			return fmt.Errorf("invalid platform state file %q", name)
 		}
-		for name, file := range platform.StateFiles {
-			if name != "policy.json" && name != "vault.json" {
-				return fmt.Errorf("unsupported platform state file %q", name)
-			}
-			decoded, err := hex.DecodeString(file.SHA256)
-			if err != nil || len(decoded) != sha256.Size || strings.ToLower(file.SHA256) != file.SHA256 || file.SizeBytes < 1 {
-				return fmt.Errorf("invalid platform state file %q", name)
-			}
+	}
+	return nil
+}
+
+func validatePausedVolumes(platform *VMPlatform) error {
+	if len(platform.PausedVolumes) == 0 {
+		return nil
+	}
+	if platform.Checkpoint == nil {
+		return errors.New("pausedVolumes are only valid on checkpoint manifests")
+	}
+	if platform.SnapshotMode == snapshotModeRootfsOnly {
+		return errors.New("pausedVolumes are not valid on rootfsOnly manifests")
+	}
+	seenClaims := make(map[string]struct{}, len(platform.PausedVolumes))
+	for _, h := range platform.PausedVolumes {
+		if strings.TrimSpace(h.ClaimName) == "" || strings.TrimSpace(h.FSUUID) == "" || h.VolumeEpoch == 0 {
+			return fmt.Errorf("invalid paused volume handle %q: claimName, fsUuid, and positive volumeEpoch are required", h.ClaimName)
 		}
+		if _, dup := seenClaims[h.ClaimName]; dup {
+			return fmt.Errorf("duplicate paused volume handle %q", h.ClaimName)
+		}
+		seenClaims[h.ClaimName] = struct{}{}
 	}
 	return nil
 }

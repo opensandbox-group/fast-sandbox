@@ -665,6 +665,7 @@ type dumpPlan struct {
 	spillDir             string
 	ociSnapshot          bool
 	keepPaused           bool
+	freezeRWVolumes      bool
 	spilled              bool
 	diffMemory           bool
 	diffFallbackReason   string
@@ -1106,6 +1107,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	}
 	delete(platform, "snapshotMode")
 	delete(platform, "checkpoint")
+	delete(platform, "pausedVolumes")
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		platform["checkpoint"], err = json.Marshal(artifacts.CheckpointOwner{SandboxUID: state.Config.Identity.SandboxUID, Namespace: state.Config.Identity.Namespace})
 		if err != nil {

@@ -9,9 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/klog/v2"
+
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
@@ -24,12 +27,16 @@ const (
 )
 
 var (
-	_ directvm.VMMVolumeValidator = (*VMMEngine)(nil)
-	_ directvm.VMMVolumeQuiescer  = (*VMMEngine)(nil)
+	_ directvm.VMMVolumeValidator         = (*VMMEngine)(nil)
+	_ directvm.VMMVolumeQuiescer          = (*VMMEngine)(nil)
+	_ directvm.SnapshotEligibilityChecker = (*VMMEngine)(nil)
 
 	volumeMountTimeout          = 30 * time.Second
 	volumeMountPollInterval     = 25 * time.Millisecond
 	volumeQuiesceUnmountTimeout = 5 * time.Second
+	volumeQuiesceFreezeLease    = 15 * time.Second
+	volumeQuiesceFreezeTimeout  = 15 * time.Second
+	volumeQuiesceThawTimeout    = 10 * time.Second
 
 	volumeBindMount         = bindMount
 	volumeBindMountReadOnly = bindMountReadOnly
@@ -37,8 +44,8 @@ var (
 )
 
 // ValidateVolumeBoot fails fast before VolumeDriver.Prepare runs when a sandbox
-// requests volumes against an unsupported boot target (legacy MMIO template,
-// checkpoint restore, or Full SandboxSnapshot restore).
+// requests volumes against an unsupported boot target (legacy MMIO template or
+// Full SandboxSnapshot restore).
 func (e *VMMEngine) ValidateVolumeBoot(boot directvm.BootParameters, volumes []fastletapi.SandboxVolumeSpec) error {
 	if len(volumes) == 0 {
 		return nil
@@ -46,10 +53,30 @@ func (e *VMMEngine) ValidateVolumeBoot(boot directvm.BootParameters, volumes []f
 	return validateVolumeBootParams(boot)
 }
 
-func validateVolumeBootParams(boot directvm.BootParameters) error {
-	if boot.Kind == directvm.BootKindCheckpoint {
-		return fmt.Errorf("%w: volume attachments on checkpoint restore are not yet supported", ErrIncompatibleArtifact)
+// CheckSnapshot enforces VMMEngine-level preflight checks without pausing the
+// source VM. In Phase 1, Full non-checkpoint snapshots on volume-attached
+// sandboxes fail closed.
+func (e *VMMEngine) CheckSnapshot(_ context.Context, record directvm.InstanceRecord, input *runtimecontract.SnapshotInput) error {
+	if input == nil {
+		return nil
 	}
+	mode := fastletapi.NormalizeSnapshotMode(input.Mode)
+	kind := input.Kind
+	if kind == "" {
+		kind = fastletapi.SnapshotKindTemplate
+	}
+	if len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0 {
+		if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint {
+			return fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+		}
+		if kind == fastletapi.SnapshotKindCheckpoint && !input.KeepPaused {
+			return fmt.Errorf("%w: checkpoint snapshot of volume-attached sandbox requires KeepPaused=true", runtimecontract.ErrSnapshotUnsupported)
+		}
+	}
+	return nil
+}
+
+func validateVolumeBootParams(boot directvm.BootParameters) error {
 	if boot.Kind == directvm.BootKindFull && boot.EngineMetadata[EngineMetadataMemorySnapshot] != "" {
 		return fmt.Errorf("%w: volume attachments are not supported on Full snapshot restore", ErrIncompatibleArtifact)
 	}
@@ -274,6 +301,24 @@ func (e *VMMEngine) mountStartedVolumes(
 	)
 }
 
+func (e *VMMEngine) finalizeRestoredVolumes(
+	ctx context.Context,
+	sandboxID string,
+	pid int,
+	guestControl *artifacts.VMGuestControl,
+	client *Client,
+	spec directvm.VMStartSpec,
+	drivePaths []string,
+) error {
+	if spec.Boot.Kind == directvm.BootKindCheckpoint {
+		// Guest RAM/vmstate already owns the virtio-blk PCI devices and VFS
+		// mount tree; skip PUT /drives and MountVolumes and thaw frozen RW
+		// volumes serially after SyncGuestClock.
+		return e.thawRestoredCheckpointVolumes(ctx, sandboxID, pid, guestControl, client, spec)
+	}
+	return e.attachAndMountRestoredVolumes(ctx, sandboxID, pid, guestControl, client, spec, drivePaths)
+}
+
 func (e *VMMEngine) attachAndMountRestoredVolumes(
 	ctx context.Context,
 	sandboxID string,
@@ -433,4 +478,166 @@ func clonePersistedVolumes(src []volumecontract.PersistedVolumeAttachment) []vol
 	out := make([]volumecontract.PersistedVolumeAttachment, len(src))
 	copy(out, src)
 	return out
+}
+
+func clonePausedVolumeHandles(src []volumecontract.PausedVolumeHandle) []volumecontract.PausedVolumeHandle {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]volumecontract.PausedVolumeHandle, len(src))
+	copy(out, src)
+	return out
+}
+
+func hasRWOVolumeAttachments(volumes []directvm.VolumeAttachment) bool {
+	for _, vol := range volumes {
+		if !vol.Prepared.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRWOPersistedVolumes(volumes []volumecontract.PersistedVolumeAttachment) bool {
+	for _, vol := range volumes {
+		if !vol.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRWODesiredVolumes(volumes []fastletapi.SandboxVolumeSpec) bool {
+	for _, vol := range volumes {
+		if !vol.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func sandboxHasAnyVolumes(specVolumes []volumecontract.PersistedVolumeAttachment, state *SandboxState) bool {
+	if len(specVolumes) > 0 {
+		return true
+	}
+	if state == nil {
+		return false
+	}
+	return len(state.Volumes) > 0 || len(state.Config.Desired.Volumes) > 0
+}
+
+func sandboxHasRWOVolumes(specVolumes []volumecontract.PersistedVolumeAttachment, state *SandboxState) bool {
+	if hasRWOPersistedVolumes(specVolumes) {
+		return true
+	}
+	if state == nil {
+		return false
+	}
+	return hasRWOPersistedVolumes(state.Volumes) || hasRWODesiredVolumes(state.Config.Desired.Volumes)
+}
+
+func (e *VMMEngine) resolveGuestControlForState(state *SandboxState) *artifacts.VMGuestControl {
+	if state != nil {
+		if manifest, ok, err := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, state); err == nil && ok && manifest.GuestControl != nil {
+			return manifest.GuestControl
+		}
+	}
+	return defaultVolumeGuestControl(nil)
+}
+
+func (e *VMMEngine) resolveLivePIDForQuiesce(ctx context.Context, sandboxID string, state *SandboxState, endpoint string) (int, error) {
+	tracked, hasTracked := e.getTracked(sandboxID)
+	pid := e.resolvedPID(state, tracked, hasTracked)
+	if pid <= 0 && endpoint != "" {
+		if recoveredPID, _ := e.recoverRunningPID(ctx, sandboxID, endpoint); recoveredPID > 0 {
+			pid = recoveredPID
+		}
+	}
+	if pid <= 0 {
+		return 0, fmt.Errorf("live VMM PID unknown for sandbox %s volume quiesce", sandboxID)
+	}
+	return pid, nil
+}
+
+func (e *VMMEngine) freezeRWVolumesForPause(ctx context.Context, sandboxID string, state *SandboxState, endpoint string, client *Client) error {
+	freezeCtx, cancel := context.WithTimeout(ctx, volumeQuiesceFreezeTimeout)
+	defer cancel()
+
+	pid, err := e.resolveLivePIDForQuiesce(freezeCtx, sandboxID, state, endpoint)
+	if err != nil {
+		return err
+	}
+	guestControl := e.resolveGuestControlForState(state)
+	if err := e.cfg.QuiesceGuestVolumes(
+		freezeCtx,
+		sandboxID,
+		pid,
+		defaultVolumeGuestControl(guestControl),
+		client,
+		guestcontrol.VolumeQuiesceFreeze,
+		volumeQuiesceFreezeLease,
+	); err != nil {
+		// Best-effort thaw so a partial or timed-out freeze never leaves RW
+		// guest superblocks frozen while aborting Pause.
+		e.thawRWVolumesBestEffort(ctx, sandboxID, pid, guestControl, client)
+		return err
+	}
+	return nil
+}
+
+func (e *VMMEngine) thawRWVolumesForStateBestEffort(ctx context.Context, sandboxID string, state *SandboxState, endpoint string, client *Client) {
+	thawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), volumeQuiesceThawTimeout)
+	defer cancel()
+	pid, err := e.resolveLivePIDForQuiesce(thawCtx, sandboxID, state, endpoint)
+	if err != nil {
+		klog.FromContext(ctx).Info("best-effort guest volume thaw skipped: live PID unknown",
+			"sandboxUID", sandboxID, "err", err)
+		return
+	}
+	guestControl := e.resolveGuestControlForState(state)
+	e.thawRWVolumesBestEffort(thawCtx, sandboxID, pid, guestControl, client)
+}
+
+func (e *VMMEngine) thawRWVolumesBestEffort(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) {
+	thawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), volumeQuiesceThawTimeout)
+	defer cancel()
+	if err := e.cfg.QuiesceGuestVolumes(
+		thawCtx,
+		sandboxID,
+		pid,
+		defaultVolumeGuestControl(guestControl),
+		client,
+		guestcontrol.VolumeQuiesceThaw,
+		0,
+	); err != nil {
+		klog.FromContext(ctx).Info("best-effort guest volume thaw failed",
+			"sandboxUID", sandboxID, "pid", pid, "err", err)
+	}
+}
+
+func (e *VMMEngine) thawRestoredCheckpointVolumes(
+	ctx context.Context,
+	sandboxID string,
+	pid int,
+	guestControl *artifacts.VMGuestControl,
+	client *Client,
+	spec directvm.VMStartSpec,
+) error {
+	if !hasRWOVolumeAttachments(spec.Volumes) {
+		return nil
+	}
+	thawCtx, cancel := context.WithTimeout(ctx, volumeQuiesceThawTimeout)
+	defer cancel()
+	if err := e.cfg.QuiesceGuestVolumes(
+		thawCtx,
+		sandboxID,
+		pid,
+		defaultVolumeGuestControl(guestControl),
+		client,
+		guestcontrol.VolumeQuiesceThaw,
+		0,
+	); err != nil {
+		return fmt.Errorf("thaw restored checkpoint volumes: %w", err)
+	}
+	return nil
 }

@@ -23,6 +23,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type eventLog struct {
@@ -106,6 +107,7 @@ type fakeArtifactStore struct {
 	guestNetwork         *directvm.GuestNetworkSpec
 	stateFiles           *directvm.VMStateFiles
 	platformState        map[runtimecontract.StateKind]string
+	pausedVolumes        []volumecontract.PausedVolumeHandle
 	resourceLimits       *fastletapi.SandboxResourceVector
 	resolveErr           error
 	prepareErr           error
@@ -187,6 +189,7 @@ func (f *fakeArtifactStore) PrepareBoot(_ context.Context, attempt directvm.VMRe
 		},
 		StateFiles:    f.stateFiles,
 		PlatformState: f.platformState,
+		PausedVolumes: append([]volumecontract.PausedVolumeHandle(nil), f.pausedVolumes...),
 	}
 	if f.jointAttachment {
 		dev := "/dev/overlaybd/" + attempt.Identity.SandboxUID
