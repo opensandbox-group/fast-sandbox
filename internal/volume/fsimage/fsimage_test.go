@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"os/exec"
@@ -349,6 +350,79 @@ func TestPrepareCleansUpOnInvalidRequestAndProvisionError(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	_, statErr = os.Stat(failingStore.Layout().ClaimDir("default", "fail-provision"))
 	assert.True(t, errors.Is(statErr, os.ErrNotExist), "failed first-time provision must clean up empty claimDir")
+}
+
+func TestPrepareDiscardsNewClaimWhenLeaseWriteFails(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%v", readOnly), func(t *testing.T) {
+			ctx := context.Background()
+			store := newTestStore(t, t.TempDir(), nil)
+			defer func() { require.NoError(t, store.Close()) }()
+			layout := store.Layout()
+			owner := testIdentity("creator")
+			req := volumecontract.VolumeRequest{
+				ClaimName:           "fresh",
+				SizeBytes:           4 << 20,
+				ReadOnly:            readOnly,
+				CreateIfNotExists:   true,
+				DeleteOnTermination: true,
+			}
+
+			// A directory in place of the lease file fails the atomic rename.
+			leasePath := layout.ClaimRWLeasePath("default", "fresh")
+			if readOnly {
+				leasePath = layout.ClaimROLeasePath("default", "fresh", owner.SandboxUID)
+			}
+			require.NoError(t, os.MkdirAll(leasePath, dirPerm))
+
+			_, err := store.Prepare(ctx, owner, req)
+			require.Error(t, err)
+			require.NoFileExists(t, layout.ClaimDiskPath("default", "fresh"))
+			require.NoFileExists(t, layout.ClaimMetaPath("default", "fresh"))
+			require.NoError(t, store.Release(ctx, owner, "fresh", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
+
+			// The next Sandbox owns the claim it creates, so its Release deletes it.
+			require.NoError(t, os.Remove(leasePath))
+			next := testIdentity("next")
+			_, err = store.Prepare(ctx, next, req)
+			require.NoError(t, err)
+			require.NoError(t, store.Release(ctx, next, "fresh", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
+			require.NoDirExists(t, layout.ClaimDir("default", "fresh"))
+		})
+	}
+}
+
+func TestPrepareKeepsExistingClaimWhenLeaseWriteFails(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t, t.TempDir(), nil)
+	defer func() { require.NoError(t, store.Close()) }()
+	layout := store.Layout()
+	req := volumecontract.VolumeRequest{ClaimName: "kept", SizeBytes: 4 << 20, CreateIfNotExists: true}
+
+	creator := testIdentity("creator")
+	_, err := store.Prepare(ctx, creator, req)
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, creator, "kept", volumecontract.ReleaseOptions{}))
+	require.NoError(t, os.Mkdir(layout.ClaimRWLeasePath("default", "kept"), dirPerm))
+
+	_, err = store.Prepare(ctx, testIdentity("next"), req)
+	require.Error(t, err)
+	require.FileExists(t, layout.ClaimDiskPath("default", "kept"))
+	require.FileExists(t, layout.ClaimMetaPath("default", "kept"))
+}
+
+func TestDiscardUnleasedClaimKeepsLeasedClaim(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t, t.TempDir(), nil)
+	defer func() { require.NoError(t, store.Close()) }()
+	owner := testIdentity("creator")
+	_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{ClaimName: "leased", SizeBytes: 4 << 20, CreateIfNotExists: true})
+	require.NoError(t, err)
+
+	require.NoError(t, store.discardUnleasedClaim("default", "leased"))
+	require.FileExists(t, store.Layout().ClaimDiskPath("default", "leased"))
+	require.FileExists(t, store.Layout().ClaimMetaPath("default", "leased"))
+	require.NoError(t, store.Release(ctx, owner, "leased", volumecontract.ReleaseOptions{}))
 }
 
 func TestReleasePropagatesDiskStatError(t *testing.T) {
