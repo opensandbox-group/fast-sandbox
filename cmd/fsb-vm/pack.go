@@ -32,6 +32,9 @@ const (
 	packMemorySnapshotName = "memory.snap"
 	defaultMaxRootfsLayers = 24
 	defaultSquashLayers    = 16
+	memfilePageBytes       = 4096
+	memfilePatchBufferSize = 4 << 20
+	memfileZeroWriteChunk  = 1 << 20
 )
 
 type packInputOverrides struct {
@@ -534,7 +537,21 @@ func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek f
 	return artifacts.CopyFileSparseZeroSkippingNoSync(srcPath, dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode, seek)
 }
 
+func punchHoleFD(fd int, offset, length int64) error {
+	for {
+		err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, offset, length)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
 func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
+	return patchSnapfilesMemfileWithHooks(diffPath, targetPath, seek, punchHoleFD)
+}
+
+func patchSnapfilesMemfileWithHooks(diffPath, targetPath string, seek func(int, int64, int) (int64, error), punchHole func(int, int64, int64) error) error {
 	srcInfo, err := os.Stat(diffPath)
 	if err != nil {
 		return err
@@ -559,50 +576,176 @@ func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, i
 	if err != nil {
 		return err
 	}
+	dstClosed := false
+	defer func() {
+		if !dstClosed {
+			_ = dst.Close()
+		}
+	}()
 	length := srcInfo.Size()
-	buffer := make([]byte, 4<<20)
 	writeback := artifacts.NewAsyncWritebackKicker(int(dst.Fd()))
+	patcher := memfileExtentPatcher{
+		src:       src,
+		dst:       dst,
+		buffer:    make([]byte, memfilePatchBufferSize),
+		zeroPage:  make([]byte, memfilePageBytes),
+		writeback: &writeback,
+		punchHole: punchHole,
+	}
 	for offset := int64(0); offset < length; {
 		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
 		if errors.Is(seekErr, unix.ENXIO) {
 			break
 		}
 		if seekErr != nil {
-			_ = dst.Close()
 			return fmt.Errorf("seek diff memory data extent: %w", seekErr)
 		}
 		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
 		if seekErr != nil {
-			_ = dst.Close()
 			return fmt.Errorf("seek diff memory hole extent: %w", seekErr)
 		}
 		if hole > length {
 			hole = length
 		}
 		if hole <= data {
-			_ = dst.Close()
 			return fmt.Errorf("invalid diff memory extent [%d, %d)", data, hole)
 		}
-		for pos := data; pos < hole; {
-			chunk := int64(len(buffer))
-			if hole-pos < chunk {
-				chunk = hole - pos
-			}
-			if _, err := src.ReadAt(buffer[:chunk], pos); err != nil {
-				_ = dst.Close()
-				return err
-			}
-			if _, err := dst.WriteAt(buffer[:chunk], pos); err != nil {
-				_ = dst.Close()
-				return err
-			}
-			writeback.Record(pos, chunk)
-			pos += chunk
+		if err := patcher.patchExtent(data, hole); err != nil {
+			return err
 		}
 		offset = hole
 	}
 	writeback.Flush()
+	dstClosed = true
 	return dst.Close()
+}
+
+type memfileExtentPatcher struct {
+	src              *os.File
+	dst              *os.File
+	buffer           []byte
+	zeroPage         []byte
+	fallbackZeros    []byte
+	writeback        *artifacts.AsyncWritebackKicker
+	punchHole        func(int, int64, int64) error
+	punchUnsupported bool
+	zeroStart        int64
+	zeroLen          int64
+}
+
+func (p *memfileExtentPatcher) writeAt(buf []byte, off int64) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	if _, err := p.dst.WriteAt(buf, off); err != nil {
+		return err
+	}
+	p.writeback.Record(off, int64(len(buf)))
+	return nil
+}
+
+func (p *memfileExtentPatcher) writeZeros(off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	if p.fallbackZeros == nil {
+		p.fallbackZeros = make([]byte, memfileZeroWriteChunk)
+	}
+	for rem := length; rem > 0; {
+		n := int64(len(p.fallbackZeros))
+		if rem < n {
+			n = rem
+		}
+		if err := p.writeAt(p.fallbackZeros[:n], off); err != nil {
+			return err
+		}
+		off += n
+		rem -= n
+	}
+	return nil
+}
+
+// flushZeroRun clears an aligned all-zero SEEK_DATA run by punching an ext4
+// hole so the upper OverlayBD layer records only extent-tree metadata instead
+// of writing zero data blocks, while still masking parent-layer blocks.
+func (p *memfileExtentPatcher) flushZeroRun() error {
+	if p.zeroLen <= 0 {
+		return nil
+	}
+	off, length := p.zeroStart, p.zeroLen
+	p.zeroStart = 0
+	p.zeroLen = 0
+	if p.punchUnsupported || p.punchHole == nil {
+		return p.writeZeros(off, length)
+	}
+	err := p.punchHole(int(p.dst.Fd()), off, length)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+		p.punchUnsupported = true
+		return p.writeZeros(off, length)
+	}
+	return fmt.Errorf("punch hole in memfile [%d, %d): %w", off, off+length, err)
+}
+
+func (p *memfileExtentPatcher) patchExtent(data, hole int64) error {
+	pos := data
+	// Unaligned head bytes cannot be punched without touching adjacent parent
+	// data outside [data, hole); write them directly to reach a 4 KiB boundary.
+	if rem := pos % memfilePageBytes; rem != 0 {
+		head := min(memfilePageBytes-rem, hole-pos)
+		if _, err := p.src.ReadAt(p.buffer[:head], pos); err != nil {
+			return err
+		}
+		if err := p.writeAt(p.buffer[:head], pos); err != nil {
+			return err
+		}
+		pos += head
+	}
+
+	for pos < hole {
+		chunkLen := min(int64(len(p.buffer)), hole-pos)
+		chunk := p.buffer[:chunkLen]
+		if _, err := p.src.ReadAt(chunk, pos); err != nil {
+			return err
+		}
+		if err := p.patchChunk(chunk, pos); err != nil {
+			return err
+		}
+		pos += chunkLen
+	}
+	return p.flushZeroRun()
+}
+
+func (p *memfileExtentPatcher) patchChunk(chunk []byte, baseOffset int64) error {
+	runStart := -1
+	for off := 0; off < len(chunk); off += memfilePageBytes {
+		end := min(off+memfilePageBytes, len(chunk))
+		if end-off == memfilePageBytes && bytes.Equal(chunk[off:end], p.zeroPage) {
+			if runStart >= 0 {
+				if err := p.writeAt(chunk[runStart:off], baseOffset+int64(runStart)); err != nil {
+					return err
+				}
+				runStart = -1
+			}
+			if p.zeroLen == 0 {
+				p.zeroStart = baseOffset + int64(off)
+			}
+			p.zeroLen += memfilePageBytes
+			continue
+		}
+		if err := p.flushZeroRun(); err != nil {
+			return err
+		}
+		if runStart < 0 {
+			runStart = off
+		}
+	}
+	if runStart >= 0 {
+		return p.writeAt(chunk[runStart:], baseOffset+int64(runStart))
+	}
+	return nil
 }
 
 func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers []ocispec.Descriptor, parent *ocitemplate.SnapfilesParent, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
