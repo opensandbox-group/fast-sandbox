@@ -227,8 +227,9 @@ type InstanceRecord struct {
 	// checkpoint reaping must preserve them rather than calling Release.
 	PausedVolumes []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
 	// RollbackCheckpointVolumes durably records that a Checkpoint Restore failed
-	// strictly before guest vCPUs resumed, so any cleanup retry (DeleteSandbox or
-	// startup recovery) re-pauses acquired volume leases instead of calling Release.
+	// strictly before guest vCPUs resumed, or only holds ROX volumes, so any
+	// cleanup retry (DeleteSandbox, startup recovery, or terminal cleanup)
+	// re-pauses acquired volume leases instead of calling Release.
 	RollbackCheckpointVolumes bool   `json:"rollbackCheckpointVolumes,omitempty"`
 	FailureMessage            string `json:"failureMessage,omitempty"`
 	ResourcesReleased         bool   `json:"resourcesReleased,omitempty"`

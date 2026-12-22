@@ -105,19 +105,27 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	preservePaused := !record.CaptureFenced && len(record.PausedVolumes) > 0
-	if err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
-		alreadyExited:     alreadyExited,
-		quiesceVolumes:    !alreadyExited && !preservePaused,
-		skipVolumeRelease: preservePaused,
-		retainTerminal:    true,
-		terminalMessage:   record.FailureMessage,
-	}); err != nil {
+	if err := c.teardownRecordWithOptions(ctx, &record, terminalTeardownOptions(record, alreadyExited)); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{
 		sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
 	}, nil
+}
+
+// terminalTeardownOptions reclaims a TerminalFailed attempt while keeping the
+// volume leases its checkpoint still needs: leases already Paused are left
+// alone, and those of a rolled-back checkpoint restore are paused again.
+func terminalTeardownOptions(record InstanceRecord, alreadyExited bool) teardownOptions {
+	preservePaused := !record.CaptureFenced && len(record.PausedVolumes) > 0
+	return teardownOptions{
+		alreadyExited:          alreadyExited,
+		quiesceVolumes:         !alreadyExited && !preservePaused && !record.RollbackCheckpointVolumes,
+		skipVolumeRelease:      preservePaused,
+		pauseVolumesOnTeardown: record.RollbackCheckpointVolumes,
+		retainTerminal:         true,
+		terminalMessage:        record.FailureMessage,
+	}
 }
 
 // recoverPreparingLocked reconciles an attempt that crashed before Starting
@@ -205,7 +213,7 @@ func (c *Coordinator) recoverActiveLocked(
 	// or strand a RootfsOnly guest at the fsb.vol_init=1 barrier): tear it down
 	// conservatively with NeedsRecovery=true for RWO volumes so the Controller
 	// can recreate cleanly.
-	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+	if isInterruptedVolumeStart(record) {
 		return c.recoverInterruptedVolumeStartLocked(ctx, record, obs, inspectErr)
 	}
 
@@ -373,12 +381,7 @@ func (c *Coordinator) recoverInterruptedVolumeStartLocked(
 	inspectErr error,
 ) (recoveredEntry, error) {
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	// A Fastlet crash during Starting on an RWO checkpoint resume may have left
-	// the guest running and writing to disk.ext4; only preserve/re-pause when
-	// RollbackCheckpointVolumes was durably recorded before vCPUs resumed or
-	// for ROX-only checkpoint restores.
-	preservePaused := record.RollbackCheckpointVolumes ||
-		(record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint && !hasRWOVolume(record.Volumes))
+	preservePaused := canRePauseInterruptedStart(record)
 	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
 		alreadyExited:          alreadyExited,
 		quiesceVolumes:         false,
@@ -394,8 +397,36 @@ func (c *Coordinator) recoverInterruptedVolumeStartLocked(
 	return recoveredEntry{}, nil
 }
 
+// isInterruptedVolumeStart reports whether a volume attempt never reached
+// Running. A start in progress holds the per-UID lock throughout, so a Starting
+// record read under that lock was left behind.
+func isInterruptedVolumeStart(record InstanceRecord) bool {
+	return record.Phase == InstancePhaseStarting && hasVolumes(record)
+}
+
+// canRePauseInterruptedStart reports whether the volume leases of an interrupted
+// start can go back to Paused. A Fastlet crash during Starting on an RWO
+// checkpoint resume may have left the guest running and writing to disk.ext4;
+// only re-pause when RollbackCheckpointVolumes was durably recorded before vCPUs
+// resumed or for ROX-only checkpoint restores.
+func canRePauseInterruptedStart(record InstanceRecord) bool {
+	return record.RollbackCheckpointVolumes ||
+		(record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint && !hasRWOVolume(record.Volumes))
+}
+
+// reconcileInterruptedVolumeStartLocked retries the Stop that startup recovery
+// could not confirm, then records the attempt as failed so terminal cleanup
+// reclaims its resources.
+func (c *Coordinator) reconcileInterruptedVolumeStartLocked(ctx context.Context, record InstanceRecord) error {
+	if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
+		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
+	}
+	record.RollbackCheckpointVolumes = canRePauseInterruptedStart(record)
+	return c.commitExitedTerminalFailureLocked(ctx, record, "sandbox volume start was interrupted before it completed")
+}
+
 func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr error) bool {
-	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+	if isInterruptedVolumeStart(record) {
 		return false
 	}
 	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
@@ -554,8 +585,13 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 		return fmt.Errorf("%w: reconcile target %s does not match durable attempt",
 			ErrIdentityMismatch, identity.SandboxUID)
 	}
-	if record.Phase == InstancePhaseTerminalFailed {
+	switch {
+	case record.Phase == InstancePhaseTerminalFailed:
 		return nil
+	case isInterruptedVolumeStart(record):
+		// As in startup recovery, never promote it to Running or thaw it,
+		// whatever the VMM reports.
+		return c.reconcileInterruptedVolumeStartLocked(ctx, record)
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
@@ -659,10 +695,6 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 	case VMProcessRunning:
 		if !obs.BootVerified || obs.CaptureInFlight {
 			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
-		}
-		if record.Phase == InstancePhaseStarting && hasVolumes(record) {
-			return fmt.Errorf("%w: sandbox %s interrupted volume start cannot be promoted to running",
-				ErrRecoveryRequired, identity.SandboxUID)
 		}
 		if _, err := c.restoreProtectionLocked(ctx, &record, false); err != nil {
 			return err
@@ -874,12 +906,5 @@ func (c *Coordinator) CleanupTerminalFailure(ctx context.Context, identity fastl
 	if record.ResourcesReleased {
 		return nil
 	}
-	preservePaused := !record.CaptureFenced && len(record.PausedVolumes) > 0
-	return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
-		alreadyExited:     false,
-		quiesceVolumes:    !preservePaused,
-		skipVolumeRelease: preservePaused,
-		retainTerminal:    true,
-		terminalMessage:   record.FailureMessage,
-	})
+	return c.teardownRecordWithOptions(ctx, &record, terminalTeardownOptions(record, false))
 }
