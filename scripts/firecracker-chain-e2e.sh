@@ -63,12 +63,12 @@ MINIO_BUCKET="sandbox-images"
 MINIO_CONTAINER="chain-e2e-minio"
 BUILDER_IMAGE="${SANDBOX_TEMPLATE_BUILDER_IMAGE:-sandboxtemplate-builder:chain-e2e}"
 
-FC_VERSION="${FC_VERSION:-v1.16.1}"
-FC_BINARY="${FC_BINARY:-$BIN_DIR/firecracker}"
-FC_JAILER="${FC_JAILER:-$BIN_DIR/jailer}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
+FC_BINARY="${FC_BINARY:-$BIN_DIR/$FC_VERSION/firecracker}"
+FC_JAILER="${FC_JAILER:-$BIN_DIR/$FC_VERSION/jailer}"
 FC_KERNEL="${FC_KERNEL:-$ART_DIR/vmlinux.bin}"
 FC_ROOTFS="${FC_ROOTFS:-$ART_DIR/bionic.rootfs.ext4}"
-FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root}"
+FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root-$FC_VERSION}"
 AGENT_SOCKET="$WORK/runtime.sock"
 AGENT_BIN="$WORK/firecracker-runtime"
 REGISTRY_FILE="$WORK/registry.json"
@@ -238,7 +238,7 @@ docker info >/dev/null 2>&1 || die "docker is not usable (daemon running?)"
 # command substitution (e.g. a curl that could not connect) exits silently.
 trap 'echo "[chain-e2e] ERROR: line $LINENO: $BASH_COMMAND" >&2' ERR
 
-mkdir -p "$BIN_DIR" "$ART_DIR" "$WORK/input" "$STATE_ROOT_DIR" /run/netns /run/fast-sandbox/netns
+mkdir -p "$(dirname "$FC_BINARY")" "$(dirname "$FC_JAILER")" "$ART_DIR" "$WORK/input" "$STATE_ROOT_DIR" /run/netns /run/fast-sandbox/netns
 
 # --- artifacts (firecracker binary + snapshot-prep inputs for the driver E2E)
 download() { # url target
@@ -763,4 +763,4 @@ echo "disk: $(df -h "$WORK" 2>/dev/null | tail -1 | awk '{print "free="$4" of "$
 log "component logs: $WORK/builder.log, $WORK/agent.log, $WORK/driver-e2e.log, MinIO: docker logs $MINIO_CONTAINER"
 
 log "full chain E2E passed: publish -> MinIO -> agent pull -> driver restore -> reachability -> cleanup"
-log "artifacts under $WORK (builder.log, agent.log, state-root/images/$CHAIN_IMAGE)"
+log "artifacts under $WORK (builder.log, agent.log, state-root-$FC_VERSION/images/$CHAIN_IMAGE)"
