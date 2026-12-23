@@ -287,10 +287,25 @@ func newFSBVMCommand(ctx context.Context, args []string) *exec.Cmd {
 }
 
 func (p *ociArtifactProvider) runFSBVM(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+	return p.execFSBVM(ctx, args, stdin, nil)
+}
+
+// runFSBVMPrivateMounts is only for subcommands whose mounts never outlive the
+// fsb-vm process (pack). Mounts Firecracker reads after fsb-vm exits, such as
+// the shared read-only snapfiles mount made by create, must stay in the shared
+// Fastlet mount namespace.
+func (p *ociArtifactProvider) runFSBVMPrivateMounts(ctx context.Context, args []string) ([]byte, error) {
+	return p.execFSBVM(ctx, args, nil, isolateMountNamespace)
+}
+
+func (p *ociArtifactProvider) execFSBVM(ctx context.Context, args []string, stdin []byte, prepare func(*exec.Cmd)) ([]byte, error) {
 	if p.parent.cfg.RunFSBVM != nil {
 		return p.parent.cfg.RunFSBVM(ctx, args, stdin)
 	}
 	cmd := newFSBVMCommand(ctx, args)
+	if prepare != nil {
+		prepare(cmd)
+	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -1944,7 +1959,7 @@ func (p *ociArtifactProvider) packSnapshot(ctx context.Context, artifact directv
 	} else if artifact.StateFiles != nil && artifact.StateFiles.StatePath != "" && artifact.StateFiles.MemoryPath != "" {
 		args = append(args, "--vmstate-file", artifact.StateFiles.StatePath, "--memory-file", artifact.StateFiles.MemoryPath)
 	}
-	output, err := p.runFSBVM(ctx, args, nil)
+	output, err := p.runFSBVMPrivateMounts(ctx, args)
 	if err != nil {
 		return fmt.Errorf("package OCI snapshot: %w: %s", err, strings.TrimSpace(string(output)))
 	}

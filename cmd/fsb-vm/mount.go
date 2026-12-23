@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -157,6 +158,58 @@ func syncFilesystem(mountPoint string) {
 	if syncFilesystemChecked(mountPoint) != nil {
 		syscall.Sync()
 	}
+}
+
+var (
+	waitDeviceReleased  = waitBlockDeviceReleased
+	openDeviceExclusive = func(device string) (int, error) {
+		return unix.Open(device, unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	}
+	deviceReleaseTimeout = 10 * time.Second
+	deviceReleasePoll    = 20 * time.Millisecond
+)
+
+// waitBlockDeviceReleased blocks until no superblock in any mount namespace
+// still holds device. umount(2) only removes this namespace's mount: a copy
+// cloned by a concurrent unshare(CLONE_NEWNS) keeps the superblock alive, and
+// its deferred ext4_put_super would write to the ublk device after detach and
+// leave the sealed layer dirty. An O_EXCL open of a block device fails with
+// EBUSY while any superblock still uses it. A missing node means the device
+// is already gone, so there is nothing left to protect.
+func waitBlockDeviceReleased(ctx context.Context, device string) error {
+	deadline := time.Now().Add(deviceReleaseTimeout)
+	for {
+		fd, err := openDeviceExclusive(device)
+		if err == nil {
+			return unix.Close(fd)
+		}
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.ENOENT):
+			return nil
+		case !errors.Is(err, unix.EBUSY):
+			return fmt.Errorf("open %s exclusively: %w", device, err)
+		case time.Now().After(deadline):
+			return fmt.Errorf("block device %s is still in use after unmount (mounted in another mount namespace?): %w", device, err)
+		}
+		timer := time.NewTimer(deviceReleasePoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for %s release: %w", device, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// unmountReleased unmounts mountPoint and waits until device is no longer
+// referenced by any mount namespace, so the caller may detach or reuse it.
+func unmountReleased(ctx context.Context, device, mountPoint string) error {
+	if err := unmount(mountPoint); err != nil {
+		return err
+	}
+	return waitDeviceReleased(ctx, device)
 }
 
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an

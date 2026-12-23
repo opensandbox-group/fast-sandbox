@@ -633,7 +633,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	progress.start("injecting guest runtime")
 	if options.injectDir != "" {
-		if err := injectDirectory(rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
+		if err := injectDirectory(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
 			return err
 		}
 	}
@@ -644,7 +644,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 			return fmt.Errorf("read init script %s: %w", options.initScriptFile, err)
 		}
 	}
-	if err := injectInitScript(rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
+	if err := injectInitScript(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
 		return err
 	}
 
@@ -840,7 +840,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return 0, err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := unmountReleased(ctx, snapfiles.devPath, snapMount); err != nil {
 		return 0, err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

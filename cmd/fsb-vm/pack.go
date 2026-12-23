@@ -54,6 +54,8 @@ func (t packTiming) emit(started time.Time) {
 }
 
 // pack exports an already captured checkpoint. It never boots a new VM.
+// Fastlet runs pack in a private mount namespace, so every mount it makes must
+// be released before it exits; nothing mounted here is visible to Firecracker.
 func newPackCommand() *cobra.Command {
 	var bundle, output string
 	var vmstateFile, memoryFile string
@@ -516,7 +518,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := unmountReleased(ctx, snapfiles.devPath, snapMount); err != nil {
 		return err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

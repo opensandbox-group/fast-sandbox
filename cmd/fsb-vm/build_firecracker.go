@@ -63,7 +63,7 @@ exec /usr/local/bin/redis-server --protected-mode no
 // absolute guest path) with mode 0755, syncs and unmounts. The script
 // becomes part of the committed rootfs upper layer. The mount joins the
 // rollback so the device is never detached while still mounted.
-func injectInitScript(rootfsDevPath, mountPoint, initPath string, script []byte, undo *rollback) error {
+func injectInitScript(ctx context.Context, rootfsDevPath, mountPoint, initPath string, script []byte, undo *rollback) error {
 	if err := mountReadWrite(rootfsDevPath, mountPoint); err != nil {
 		return err
 	}
@@ -72,10 +72,7 @@ func injectInitScript(rootfsDevPath, mountPoint, initPath string, script []byte,
 		return err
 	}
 	syncFilesystem(mountPoint)
-	if err := unmount(mountPoint); err != nil {
-		return err
-	}
-	return nil
+	return unmountReleased(ctx, rootfsDevPath, mountPoint)
 }
 
 // validateInitPath requires a clean absolute guest path that can be passed
