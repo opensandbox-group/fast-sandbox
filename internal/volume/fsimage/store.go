@@ -394,7 +394,7 @@ func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, l
 	backoff := 2 * time.Millisecond
 	const maxBackoff = 50 * time.Millisecond
 	for {
-		same, err := claimLock.SameFile(lockPath)
+		same, err := s.sameLockFile(claimLock, lockPath)
 		if err != nil {
 			return nil, err
 		}
@@ -404,12 +404,12 @@ func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, l
 
 		ctlLock, err := s.locker.TryLock(ctlLockPath, LockExclusive)
 		if err == nil {
-			sameAfter, checkErr := claimLock.SameFile(lockPath)
+			sameAfter, checkErr := s.sameLockFile(claimLock, lockPath)
 			if checkErr != nil {
 				_ = ctlLock.Unlock()
 				return nil, checkErr
 			}
-			ctlSame, ctlErr := ctlLock.SameFile(ctlLockPath)
+			ctlSame, ctlErr := s.sameLockFile(ctlLock, ctlLockPath)
 			if ctlErr != nil {
 				_ = ctlLock.Unlock()
 				return nil, ctlErr
@@ -514,7 +514,7 @@ func (s *Store) lockMatchesOrAbsent(handle LockHandle, path string) bool {
 // that cannot be determined, so callers that must not guess can retry.
 func (s *Store) checkLockMatchesOrAbsent(handle LockHandle, path string) (bool, error) {
 	if handle != nil {
-		return handle.SameFile(path)
+		return s.sameLockFile(handle, path)
 	}
 	_, err := s.lstatPath(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -757,7 +757,7 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	}
 	defer func() { _ = ctlLock.Unlock() }()
 
-	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+	if same, err := s.sameLockFile(ctlLock, ctlLockPath); err != nil {
 		return err
 	} else if !same {
 		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
@@ -818,7 +818,7 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+	if same, err := s.sameLockFile(ctlLock, ctlLockPath); err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	} else if !same {
 		return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
@@ -1076,7 +1076,7 @@ func (s *Store) reattachAlreadyHeld(ctx context.Context, key handleKey, owner fa
 	}
 	defer func() { _ = ctlLock.Unlock() }()
 
-	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+	if same, err := s.sameLockFile(ctlLock, ctlLockPath); err != nil {
 		return volumecontract.PreparedVolume{}, true, err
 	} else if !same {
 		return volumecontract.PreparedVolume{}, true, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, claimName)
@@ -1283,7 +1283,7 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+	if same, err := s.sameLockFile(ctlLock, ctlLockPath); err != nil {
 		return err
 	} else if !same {
 		return errors.Join(unlockCtl(), releaseLocalHandle(), s.cleanupStagedDeletingDirs(owner.Namespace, claimName, owner.SandboxUID))
@@ -1581,6 +1581,15 @@ func normalizeCacheType(raw string) (string, error) {
 
 func (s *Store) revalidateNegativePath(path string) {
 	revalidateAncestors(s.layout.Root, path, s.syncPath)
+}
+
+// sameLockFile reports whether handle still locks the file at path. It first
+// refreshes the directories leading to path, because a cached lookup keeps
+// resolving a claim directory that another node has renamed or removed, and
+// would match the lock inode that moved with it.
+func (s *Store) sameLockFile(handle LockHandle, path string) (bool, error) {
+	revalidateAncestors(s.layout.ClaimsDir(), path, s.syncPath)
+	return handle.SameFile(path)
 }
 
 func (s *Store) refreshDir(dir string) {

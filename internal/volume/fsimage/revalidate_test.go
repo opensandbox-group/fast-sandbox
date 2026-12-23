@@ -211,3 +211,118 @@ func TestStoreReconcileClaimRevalidatesNegativeDentry(t *testing.T) {
 	_, statErr := os.Stat(layout.ClaimRWLeasePath("default", "reconcile-cross-node"))
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
+
+func TestStorePrepareRejectsClaimDirRenamedOnAnotherNode(t *testing.T) {
+	const claimName = "renamed-claim"
+	owner := fastletapi.SandboxIdentity{
+		Namespace:          "default",
+		Name:               "writer-1",
+		SandboxUID:         "writer-uid-1",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-1",
+		FastletPodUID:      "pod-b",
+	}
+
+	// newStore returns a store that still resolves the claim directory at its
+	// old path, although another node's auto-delete has renamed it. Refreshing
+	// the namespace directory makes the rename visible.
+	newStore := func(t *testing.T) (store *Store, deletingDir, oldUUID string) {
+		t.Helper()
+		layout := Layout{Root: t.TempDir()}
+		stagedDir, oldUUID := stageSyntheticClaim(t, "creator-uid")
+		claimDir := layout.ClaimDir("default", claimName)
+		namespaceDir := layout.NamespaceDir("default")
+		deletingDir = layout.ClaimDeletingDir("default", claimName, "creator-uid")
+		require.NoError(t, os.MkdirAll(namespaceDir, dirPerm))
+		require.NoError(t, os.Rename(stagedDir, claimDir))
+
+		store, err := NewStore(StoreConfig{
+			DriverKind: volumecontract.DriverKind("nfs4"),
+			MountPath:  layout.Root,
+			NodeName:   "worker-b",
+			Locker:     NewOFDLocker(),
+			Provision: ProvisionOptions{
+				FormatExt4: func(_ context.Context, path string, sizeBytes int64) error {
+					writeSyntheticExt4(t, path, sizeBytes, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+					return nil
+				},
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		var renamed atomic.Bool
+		store.syncPath = func(p string) error {
+			if p == namespaceDir && renamed.CompareAndSwap(false, true) {
+				require.NoError(t, os.Rename(claimDir, deletingDir))
+			}
+			_, err := os.Stat(p)
+			return err
+		}
+		return store, deletingDir, oldUUID
+	}
+
+	t.Run("reports an existing-only claim as not found", func(t *testing.T) {
+		store, deletingDir, _ := newStore(t)
+		_, err := store.Prepare(context.Background(), owner, volumecontract.VolumeRequest{ClaimName: claimName})
+		require.ErrorIs(t, err, volumecontract.ErrVolumeNotFound)
+		assert.NoFileExists(t, filepath.Join(deletingDir, "leases", "rw.json"))
+	})
+
+	t.Run("provisions a new claim when allowed to create", func(t *testing.T) {
+		store, deletingDir, oldUUID := newStore(t)
+		prepared, err := store.Prepare(context.Background(), owner, volumecontract.VolumeRequest{
+			ClaimName:         claimName,
+			CreateIfNotExists: true,
+			SizeBytes:         4 << 20,
+		})
+		require.NoError(t, err)
+		assert.NotEqual(t, oldUUID, prepared.FSUUID)
+		assert.FileExists(t, store.layout.ClaimRWLeasePath("default", claimName))
+		assert.NoFileExists(t, filepath.Join(deletingDir, "leases", "rw.json"))
+	})
+}
+
+func TestStoreReconcileClaimSkipsLockFileReplacedOnAnotherNode(t *testing.T) {
+	layout := Layout{Root: t.TempDir()}
+	stagedDir, _ := stageSyntheticClaim(t, "dead-uid")
+	claimDir := layout.ClaimDir("default", "replaced-lock")
+	lockPath := layout.ClaimLockPath("default", "replaced-lock")
+	leasePath := layout.ClaimRWLeasePath("default", "replaced-lock")
+	require.NoError(t, os.MkdirAll(filepath.Dir(claimDir), dirPerm))
+	require.NoError(t, os.Rename(stagedDir, claimDir))
+	require.NoError(t, os.WriteFile(lockPath, nil, filePerm))
+	require.NoError(t, os.WriteFile(layout.ClaimLeaseCtlLockPath("default", "replaced-lock"), nil, filePerm))
+	require.NoError(t, WriteLease(leasePath, LeaseRecord{SandboxUID: "dead-uid", SandboxName: "dead-sb", State: LeaseStatePaused, Epoch: 1}))
+
+	store, err := NewStore(StoreConfig{
+		DriverKind: volumecontract.DriverKind("nfs4"),
+		MountPath:  layout.Root,
+		NodeName:   "worker-b",
+		Locker:     NewOFDLocker(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	// Another node replaced the lock file. Only refreshing the claim directory
+	// makes the new inode visible.
+	var replaced atomic.Bool
+	store.syncPath = func(p string) error {
+		if p == claimDir && replaced.CompareAndSwap(false, true) {
+			newLock := filepath.Join(claimDir, "lock.new")
+			require.NoError(t, os.WriteFile(newLock, nil, filePerm))
+			require.NoError(t, os.Rename(newLock, lockPath))
+		}
+		_, err := os.Stat(p)
+		return err
+	}
+
+	res, err := store.ReconcileClaim(context.Background(), volumecontract.VolumeClaimReconcileRequest{
+		Namespace: "default",
+		ClaimName: "replaced-lock",
+	}, func(context.Context, string, string, string) (bool, error) { return false, nil })
+	require.NoError(t, err)
+	assert.Zero(t, res.ReclaimedLeases)
+	assert.FileExists(t, leasePath)
+}
