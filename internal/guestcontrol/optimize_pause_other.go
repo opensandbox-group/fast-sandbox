@@ -4,11 +4,17 @@ package guestcontrol
 
 import (
 	"errors"
-	"time"
+	"sync"
 )
 
 var errOptimizePauseUnsupported = errors.New("guest pause optimization is unsupported on this platform")
 
-func runOptimizePause(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error) {
-	return nil, nil, errOptimizePauseUnsupported
+type workloadFreezeState struct{}
+
+func newWorkloadFreezeState() *workloadFreezeState { return &workloadFreezeState{} }
+func (*workloadFreezeState) unfreeze() error       { return nil }
+func (*workloadFreezeState) close()                {}
+
+func runOptimizePause(*workloadFreezeState, PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+	return optimizePauseResult{}, errOptimizePauseUnsupported
 }

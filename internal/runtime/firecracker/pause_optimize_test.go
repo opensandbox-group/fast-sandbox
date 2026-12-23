@@ -3,7 +3,6 @@ package firecracker
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,24 +18,54 @@ import (
 )
 
 type fakePauseOptimizeGuest struct {
-	optResp    guestcontrol.Response
-	optErr     error
-	onOptimize func(ctx context.Context, req guestcontrol.Request, opts *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error)
-	optCalls   int
-	lastOpts   *guestcontrol.PauseOptimizeOptions
+	supportedMethods []string
+	capsErr          error
+	optResp          guestcontrol.Response
+	optErr           error
+	onOptimize       func(ctx context.Context, req guestcontrol.Request, opts *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error)
+	unfreezeErrs     []error
+	onUnfreeze       func(ctx context.Context, req guestcontrol.Request) (guestcontrol.Response, error)
+	optCalls         int
+	unfreezeCalls    int
+	lastOpts         *guestcontrol.PauseOptimizeOptions
 }
 
 func (f *fakePauseOptimizeGuest) Call(_ context.Context, _ guestcontrol.Request) (guestcontrol.Response, error) {
-	return guestcontrol.Response{Protocol: guestcontrol.Protocol, Epoch: "epoch-1"}, nil
+	if f.capsErr != nil {
+		return guestcontrol.Response{}, f.capsErr
+	}
+	methods := f.supportedMethods
+	if methods == nil {
+		methods = []string{guestcontrol.MethodOptimizePause, guestcontrol.MethodUnfreezeWorkloads}
+	}
+	return guestcontrol.Response{
+		Protocol:         guestcontrol.Protocol,
+		Epoch:            "epoch-1",
+		SupportedMethods: methods,
+	}, nil
 }
 
 func (f *fakePauseOptimizeGuest) OptimizePause(ctx context.Context, req guestcontrol.Request, opts *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
 	f.optCalls++
-	f.lastOpts = opts
+	if opts != nil {
+		cp := *opts
+		f.lastOpts = &cp
+	}
 	if f.onOptimize != nil {
 		return f.onOptimize(ctx, req, opts)
 	}
 	return f.optResp, f.optErr
+}
+
+func (f *fakePauseOptimizeGuest) UnfreezeWorkloads(ctx context.Context, req guestcontrol.Request) (guestcontrol.Response, error) {
+	f.unfreezeCalls++
+	if f.onUnfreeze != nil {
+		return f.onUnfreeze(ctx, req)
+	}
+	if idx := f.unfreezeCalls - 1; idx < len(f.unfreezeErrs) && f.unfreezeErrs[idx] != nil {
+		return guestcontrol.Response{}, f.unfreezeErrs[idx]
+	}
+	return guestcontrol.Response{Protocol: guestcontrol.Protocol, Epoch: req.Epoch}, nil
 }
 
 func TestPauseOptimizeHelpers(t *testing.T) {
@@ -55,6 +84,13 @@ func TestPauseOptimizeHelpers(t *testing.T) {
 		&guestcontrol.GuestMemoryStats{CachedKiB: 1_000_000, SReclaimKiB: 100_000},
 		&guestcontrol.GuestMemoryStats{CachedKiB: 50_000, SReclaimKiB: 20_000},
 	))
+
+	fullOpts := buildPauseOptimizeOptions(false)
+	require.Equal(t, int64(500), fullOpts.CompactMemoryMs)
+	require.False(t, fullOpts.IsDiffSnapshot)
+	diffOpts := buildPauseOptimizeOptions(true)
+	require.Equal(t, int64(0), diffOpts.CompactMemoryMs)
+	require.True(t, diffOpts.IsDiffSnapshot)
 }
 
 func newPauseOptimizeTestEngine(t *testing.T, balloon *BalloonConfigResponse, hooks *pauseOptimizeHooks) (*VMMEngine, *vmmFakeServer, *SandboxState) {
@@ -82,46 +118,106 @@ func newPauseOptimizeTestEngine(t *testing.T, balloon *BalloonConfigResponse, ho
 
 func TestMaybeOptimizeBeforePauseGatesAndDegradation(t *testing.T) {
 	freed2GiB := guestcontrol.Response{
-		MemoryBefore: &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
-		MemoryAfter:  &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
+		MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		WorkloadsFrozen: true,
+		FrozenCgroup:    "/sys/fs/cgroup/fsb-workload",
+		OptimizeSteps:   []guestcontrol.OptimizeStepResult{{Step: guestcontrol.OptimizeStepFreezeWorkloads, Outcome: guestcontrol.OptimizeOutcomeOK, DurationMs: 5}},
 	}
 	lowCache := guestcontrol.Response{
-		MemoryBefore: &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_000_000, MemFreeKiB: 1_000_000},
-		MemoryAfter:  &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_000_000, MemFreeKiB: 1_016_000}, // 16 MiB < 64 MiB
+		MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_000_000, MemFreeKiB: 1_000_000},
+		MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_000_000, MemFreeKiB: 1_016_000}, // 16 MiB < 64 MiB
+		WorkloadsFrozen: true,
+	}
+	fprFlushed := guestcontrol.Response{
+		MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
+		MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		WorkloadsFrozen: true,
+		FPRFlushed:      true,
 	}
 	fprOn := &BalloonConfigResponse{FreePageReporting: true}
 
 	cases := []struct {
-		name        string
-		balloon     *BalloonConfigResponse
-		rss         func(call int) (uint64, error)
-		resolveErr  error
-		guest       *fakePauseOptimizeGuest
-		rpcTimeout  time.Duration
-		wantOutcome string
-		wantCalls   int
+		name         string
+		isDiff       bool
+		balloon      *BalloonConfigResponse
+		rss          func(call int) (uint64, error)
+		resolveErr   error
+		guest        *fakePauseOptimizeGuest
+		rpcTimeout   time.Duration
+		wantOutcome  string
+		wantCalls    int
+		wantUnfreeze int
+		wantCompact  int64
 	}{
 		{name: "no_balloon_device", balloon: nil, wantOutcome: pauseOptimizeOutcomeSkippedNoFPR},
 		{name: "fpr_disabled", balloon: &BalloonConfigResponse{FreePageReporting: false}, wantOutcome: pauseOptimizeOutcomeSkippedNoFPR},
 		{name: "low_rss", balloon: fprOn, rss: func(int) (uint64, error) { return 128 << 20, nil }, wantOutcome: pauseOptimizeOutcomeSkippedLowRSS},
 		{name: "no_vsock_sentinel", balloon: fprOn, resolveErr: errGuestControlNoVSock, wantOutcome: pauseOptimizeOutcomeSkippedUnsupported},
 		{name: "unsupported_gc_sentinel", balloon: fprOn, resolveErr: errGuestControlUnsupported, wantOutcome: pauseOptimizeOutcomeSkippedUnsupported},
-		{name: "legacy_unknown_method", balloon: fprOn, guest: &fakePauseOptimizeGuest{optResp: guestcontrol.Response{Error: "unknown method"}, optErr: errors.New("unknown method")}, wantOutcome: pauseOptimizeOutcomeSkippedUnsupported, wantCalls: 1},
-		{name: "legacy_immediate_eof", balloon: fprOn, guest: &fakePauseOptimizeGuest{optErr: io.EOF}, wantOutcome: pauseOptimizeOutcomeSkippedUnsupported, wantCalls: 1},
-		{name: "pure_anon_zero_cache_0ms", balloon: fprOn, guest: &fakePauseOptimizeGuest{optResp: lowCache}, wantOutcome: pauseOptimizeOutcomeSkippedLowCache, wantCalls: 1},
 		{
-			name:       "guest_timeout_with_eof_is_guest_error",
+			name:        "legacy_helper_missing_supported_methods_sends_zero_optimize_rpcs",
+			balloon:     fprOn,
+			guest:       &fakePauseOptimizeGuest{supportedMethods: []string{}},
+			wantOutcome: pauseOptimizeOutcomeSkippedUnsupported,
+		},
+		{
+			name:        "diff_unsafe_kernel_clears_thaw_barrier_and_skips_fpr",
+			isDiff:      true,
+			balloon:     fprOn,
+			guest:       &fakePauseOptimizeGuest{optResp: guestcontrol.Response{Error: guestcontrol.OptimizeErrorUnsafeKernel}, optErr: errors.New("guest control: skipped_unsafe_kernel")},
+			wantOutcome: guestcontrol.OptimizeErrorUnsafeKernel,
+			wantCalls:   1,
+			wantCompact: 0,
+		},
+		{
+			name:         "fpr_flushed_fast_path_skips_host_polling_and_thaws",
+			balloon:      fprOn,
+			guest:        &fakePauseOptimizeGuest{optResp: fprFlushed},
+			wantOutcome:  pauseOptimizeOutcomeApplied,
+			wantCalls:    1,
+			wantUnfreeze: 1,
+			wantCompact:  500,
+		},
+		{
+			name:         "pure_anon_zero_cache_0ms_still_thaws_frozen_workloads",
+			balloon:      fprOn,
+			guest:        &fakePauseOptimizeGuest{optResp: lowCache},
+			wantOutcome:  pauseOptimizeOutcomeSkippedLowCache,
+			wantCalls:    1,
+			wantUnfreeze: 1,
+			wantCompact:  500,
+		},
+		{
+			name:    "legacy_init_not_frozen_skips_redundant_unfreeze",
+			isDiff:  true,
+			balloon: fprOn,
+			guest: &fakePauseOptimizeGuest{optResp: guestcontrol.Response{
+				MemoryBefore:    lowCache.MemoryBefore,
+				MemoryAfter:     lowCache.MemoryAfter,
+				WorkloadsFrozen: false,
+				OptimizeSteps:   []guestcontrol.OptimizeStepResult{{Step: guestcontrol.OptimizeStepFreezeWorkloads, Outcome: guestcontrol.OptimizeOutcomeSkippedNoCgroup}},
+			}},
+			wantOutcome:  pauseOptimizeOutcomeSkippedLowCache,
+			wantCalls:    1,
+			wantUnfreeze: 0,
+			wantCompact:  0,
+		},
+		{
+			name:       "guest_timeout_skips_fpr_and_triggers_thaw_barrier",
 			balloon:    fprOn,
 			rpcTimeout: 25 * time.Millisecond,
 			guest: &fakePauseOptimizeGuest{onOptimize: func(ctx context.Context, _ guestcontrol.Request, _ *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
 				<-ctx.Done()
-				return guestcontrol.Response{}, errors.Join(io.EOF, ctx.Err())
+				return guestcontrol.Response{}, ctx.Err()
 			}},
-			wantOutcome: pauseOptimizeOutcomeGuestError,
-			wantCalls:   1,
+			wantOutcome:  pauseOptimizeOutcomeGuestError,
+			wantCalls:    1,
+			wantUnfreeze: 1,
+			wantCompact:  500,
 		},
 		{
-			name:    "poll_rss_error_fails_fast",
+			name:    "poll_rss_error_fails_fast_and_thaws",
 			balloon: fprOn,
 			rss: func(call int) (uint64, error) {
 				if call == 1 {
@@ -129,9 +225,11 @@ func TestMaybeOptimizeBeforePauseGatesAndDegradation(t *testing.T) {
 				}
 				return 0, os.ErrNotExist
 			},
-			guest:       &fakePauseOptimizeGuest{optResp: freed2GiB},
-			wantOutcome: pauseOptimizeOutcomeGuestError,
-			wantCalls:   1,
+			guest:        &fakePauseOptimizeGuest{optResp: freed2GiB},
+			wantOutcome:  pauseOptimizeOutcomeGuestError,
+			wantCalls:    1,
+			wantUnfreeze: 1,
+			wantCompact:  500,
 		},
 	}
 
@@ -159,25 +257,90 @@ func TestMaybeOptimizeBeforePauseGatesAndDegradation(t *testing.T) {
 				},
 				sleep: func(context.Context, time.Duration) error { slept = true; return nil },
 			})
-			require.Equal(t, tc.wantOutcome, eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket))
+			require.Equal(t, tc.wantOutcome, eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, tc.isDiff))
 			require.Equal(t, tc.wantCalls, guest.optCalls)
-			require.Nil(t, guest.lastOpts, "Phase 1 must omit optimize options on wire")
-			require.False(t, slept, "gate/error/low-cache paths must not enter FPR sleep")
+			require.Equal(t, tc.wantUnfreeze, guest.unfreezeCalls)
+			if tc.wantCalls > 0 {
+				require.NotNil(t, guest.lastOpts)
+				require.Equal(t, tc.wantCompact, guest.lastOpts.CompactMemoryMs)
+				require.Equal(t, tc.isDiff, guest.lastOpts.IsDiffSnapshot)
+			}
+			require.False(t, slept, "gate/error/fast-path cases must not enter FPR sleep")
 		})
 	}
 }
 
+func TestMandatoryThawBarrierRetryCancelAndLeaseWait(t *testing.T) {
+	freed2GiB := guestcontrol.Response{
+		MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
+		MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		WorkloadsFrozen: true,
+		FPRFlushed:      true,
+	}
+	runThaw := func(t *testing.T, ctx context.Context, guest *fakePauseOptimizeGuest) (string, time.Duration) {
+		t.Helper()
+		now := time.Unix(2000, 0)
+		var sleptDur time.Duration
+		eng, srv, st := newPauseOptimizeTestEngine(t, &BalloonConfigResponse{FreePageReporting: true}, &pauseOptimizeHooks{
+			now:        func() time.Time { return now },
+			sleep:      func(_ context.Context, d time.Duration) error { sleptDur += d; now = now.Add(d); return nil },
+			readVMMRSS: func(int) (uint64, error) { return 2 << 30, nil },
+			resolveGuest: func(context.Context, int, *artifacts.VMGuestControl, *Client) (pauseOptimizeGuestCaller, error) {
+				return guest, nil
+			},
+		})
+		return eng.maybeOptimizeBeforePause(ctx, "sb-opt", st, st.PID, srv.socket, false), sleptDur
+	}
+
+	t.Run("transient_unfreeze_error_retries_once_without_lease_wait", func(t *testing.T) {
+		guest := &fakePauseOptimizeGuest{optResp: freed2GiB, unfreezeErrs: []error{errors.New("transient vsock reset"), nil}}
+		outcome, sleptDur := runThaw(t, t.Context(), guest)
+		require.Equal(t, pauseOptimizeOutcomeApplied, outcome)
+		require.Equal(t, 2, guest.unfreezeCalls)
+		require.Zero(t, sleptDur)
+	})
+
+	t.Run("unconfirmed_thaw_waits_out_freeze_lease_plus_margin_before_returning", func(t *testing.T) {
+		guest := &fakePauseOptimizeGuest{optResp: freed2GiB, unfreezeErrs: []error{errors.New("timeout 1"), errors.New("timeout 2")}}
+		outcome, sleptDur := runThaw(t, t.Context(), guest)
+		require.Equal(t, pauseOptimizeOutcomeApplied, outcome)
+		require.Equal(t, 2, guest.unfreezeCalls)
+		require.Equal(t, time.Duration(pauseOptimizeFreezeLeaseMs)*time.Millisecond+pauseOptimizeThawSafetyMargin, sleptDur)
+	})
+
+	t.Run("cancelled_caller_still_runs_unfreeze_with_detached_ctx_and_skips_lease_wait_on_failure", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var thawCtxErr error
+		guest := &fakePauseOptimizeGuest{
+			onOptimize: func(context.Context, guestcontrol.Request, *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
+				cancel()
+				return freed2GiB, nil
+			},
+			onUnfreeze: func(uCtx context.Context, _ guestcontrol.Request) (guestcontrol.Response, error) {
+				thawCtxErr = uCtx.Err()
+				return guestcontrol.Response{}, errors.New("vsock down")
+			},
+		}
+		_, sleptDur := runThaw(t, ctx, guest)
+		require.Equal(t, 2, guest.unfreezeCalls)
+		require.NoError(t, thawCtxErr, "unfreeze_workloads must use context.WithoutCancel(ctx)")
+		require.Zero(t, sleptDur, "cancelled capture must not block waiting out guest lease")
+	})
+}
+
 func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 	freed2GiB := guestcontrol.Response{
-		MemoryBefore: &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
-		MemoryAfter:  &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 500_000},
+		MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 4_096_000, MemFreeKiB: 2_548_000},
+		WorkloadsFrozen: true,
 	}
 
 	cases := []struct {
 		name        string
-		rssAt       func(elapsed time.Duration) uint64
+		guestDur    time.Duration
+		rssAt       func(waitElapsed time.Duration) uint64
 		wantOutcome string
-		wantElapsed time.Duration
+		wantWait    time.Duration
 	}{
 		{
 			name: "wave2_reaches_80pct_fast_exit",
@@ -192,28 +355,28 @@ func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 				}
 			},
 			wantOutcome: pauseOptimizeOutcomeApplied,
-			wantElapsed: 1900 * time.Millisecond,
+			wantWait:    1900 * time.Millisecond,
 		},
 		{
-			name: "fragmented_plateau_settles_after_minWaveWait",
+			name:     "slow_guest_rpc_keeps_independent_3s_fpr_budget_for_wave2_settle",
+			guestDur: 1200 * time.Millisecond,
 			rssAt: func(d time.Duration) uint64 {
 				if d < 100*time.Millisecond {
 					return 2500 << 20
 				}
-				return 1200 << 20 // 65% flat plateau
+				return 1200 << 20 // 65% flat plateau settles after minWaveWait
 			},
 			wantOutcome: pauseOptimizeOutcomeApplied,
-			wantElapsed: pauseOptimizeMinWaveWait,
+			wantWait:    pauseOptimizeMinWaveWait,
 		},
 		{
 			name: "continuous_drain_hits_3000ms_ceiling",
 			rssAt: func(d time.Duration) uint64 {
-				// Drops 20 MiB every 100ms, never settling or reaching 80% before 3s.
 				steps := uint64(d / (100 * time.Millisecond))
 				return (2500 - steps*20) << 20
 			},
 			wantOutcome: pauseOptimizeOutcomeTimeoutPartial,
-			wantElapsed: pauseOptimizeTotalBudget,
+			wantWait:    pauseOptimizeTotalFPRBudget,
 		},
 	}
 
@@ -221,17 +384,25 @@ func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Unix(1000, 0)
 			now := start
-			guest := &fakePauseOptimizeGuest{optResp: freed2GiB}
+			guestDoneAt := start
+			guest := &fakePauseOptimizeGuest{
+				onOptimize: func(context.Context, guestcontrol.Request, *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
+					now = now.Add(tc.guestDur)
+					guestDoneAt = now
+					return freed2GiB, nil
+				},
+			}
 			eng, srv, st := newPauseOptimizeTestEngine(t, &BalloonConfigResponse{FreePageReporting: true}, &pauseOptimizeHooks{
 				now:        func() time.Time { return now },
 				sleep:      func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil },
-				readVMMRSS: func(int) (uint64, error) { return tc.rssAt(now.Sub(start)), nil },
+				readVMMRSS: func(int) (uint64, error) { return tc.rssAt(now.Sub(guestDoneAt)), nil },
 				resolveGuest: func(context.Context, int, *artifacts.VMGuestControl, *Client) (pauseOptimizeGuestCaller, error) {
 					return guest, nil
 				},
 			})
-			require.Equal(t, tc.wantOutcome, eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket))
-			require.Equal(t, tc.wantElapsed, now.Sub(start))
+			require.Equal(t, tc.wantOutcome, eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, false))
+			require.Equal(t, tc.wantWait, now.Sub(guestDoneAt))
+			require.Equal(t, 1, guest.unfreezeCalls)
 		})
 	}
 }
@@ -265,9 +436,14 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 					return guestcontrol.Response{}, optErr
 				}
 				return guestcontrol.Response{
-					MemoryBefore: &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
-					MemoryAfter:  &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
+					MemoryBefore:    &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
+					MemoryAfter:     &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
+					WorkloadsFrozen: true,
 				}, nil
+			},
+			onUnfreeze: func(context.Context, guestcontrol.Request) (guestcontrol.Response, error) {
+				require.Equal(t, vmRunning, server.currentState(), "unfreeze_workloads must complete before PauseVM")
+				return guestcontrol.Response{Protocol: guestcontrol.Protocol, Epoch: "epoch-1"}, nil
 			},
 		}
 
@@ -319,17 +495,19 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 		return server, guest, cloneCalls, err
 	}
 
-	t.Run("checkpoint_runs_optimize_before_pause_vm", func(t *testing.T) {
+	t.Run("checkpoint_runs_optimize_and_unfreeze_before_pause_vm", func(t *testing.T) {
 		server, guest, cloneCalls, err := runCapture(t, "sb-cap-opt", fastletapi.SnapshotKindCheckpoint, 10<<30, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, guest.optCalls)
+		require.Equal(t, 1, guest.unfreezeCalls)
 		require.Equal(t, 1, cloneCalls)
 		require.Equal(t, vmPaused, server.currentState())
 	})
-	t.Run("timed_out_optimize_reflinks_only_after_pause_vm", func(t *testing.T) {
+	t.Run("timed_out_optimize_thaws_before_pause_vm_and_reflinks_after", func(t *testing.T) {
 		server, guest, cloneCalls, err := runCapture(t, "sb-cap-timeout", fastletapi.SnapshotKindCheckpoint, 10<<30, context.DeadlineExceeded)
 		require.NoError(t, err)
 		require.Equal(t, 1, guest.optCalls)
+		require.Equal(t, 1, guest.unfreezeCalls)
 		require.Equal(t, 1, cloneCalls)
 		require.Equal(t, vmPaused, server.currentState())
 	})
@@ -337,12 +515,14 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 		_, guest, cloneCalls, err := runCapture(t, "sb-cap-tpl", fastletapi.SnapshotKindTemplate, 10<<30, nil)
 		require.NoError(t, err)
 		require.Zero(t, guest.optCalls)
+		require.Zero(t, guest.unfreezeCalls)
 		require.Equal(t, 1, cloneCalls)
 	})
 	t.Run("insufficient_storage_rejects_before_optimize", func(t *testing.T) {
 		server, guest, cloneCalls, err := runCapture(t, "sb-cap-nospace", fastletapi.SnapshotKindCheckpoint, 1024, nil)
 		require.Error(t, err)
 		require.Zero(t, guest.optCalls)
+		require.Zero(t, guest.unfreezeCalls)
 		require.Zero(t, cloneCalls)
 		require.Equal(t, vmRunning, server.currentState())
 	})

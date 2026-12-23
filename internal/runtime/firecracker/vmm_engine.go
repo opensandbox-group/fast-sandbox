@@ -1148,8 +1148,8 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	// (preserving zero-side-effect ErrInsufficientStorage rejection) and strictly
 	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
 	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
-	if spec.Optimize && kind == fastletapi.SnapshotKindCheckpoint && fastletapi.NormalizeSnapshotMode(spec.Mode) == fastletapi.SnapshotModeFull {
-		e.maybeOptimizeBeforePause(ctx, sandboxID, state, e.resolvedPID(state, tracked, hasTracked), endpoint)
+	if shouldOptimizeBeforePause(spec, kind) {
+		e.maybeOptimizeBeforePause(ctx, sandboxID, state, e.resolvedPID(state, tracked, hasTracked), endpoint, prevalidatedDiff != nil)
 	}
 
 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {

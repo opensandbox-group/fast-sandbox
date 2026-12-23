@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -17,6 +16,8 @@ import (
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/guestcontrol"
 	"fast-sandbox/internal/observability"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 const (
@@ -28,20 +29,28 @@ const (
 	pauseOptimizeOutcomeSkippedUnsupported = "skipped_unsupported"
 	pauseOptimizeOutcomeGuestError         = "guest_error"
 
-	pauseOptimizeMinHostRSSBytes    uint64  = 256 << 20
-	pauseOptimizeMinGuestFreedBytes uint64  = 64 << 20
-	pauseOptimizeTargetRatio        float64 = 0.80
-	pauseOptimizeMinDropDeltaBytes  uint64  = 16 << 20
-	pauseOptimizeMinWaveWait                = 2200 * time.Millisecond
-	pauseOptimizeSettleWindow               = 400 * time.Millisecond
-	pauseOptimizeGuestRPCTimeout            = 1500 * time.Millisecond
-	pauseOptimizeTotalBudget                = 3000 * time.Millisecond
-	pauseOptimizePollInterval               = 100 * time.Millisecond
+	pauseOptimizeMinHostRSSBytes     uint64  = 256 << 20
+	pauseOptimizeMinGuestFreedBytes  uint64  = 64 << 20
+	pauseOptimizeTargetRatio         float64 = 0.80
+	pauseOptimizeMinDropDeltaBytes   uint64  = 16 << 20
+	pauseOptimizeMinWaveWait                 = 2200 * time.Millisecond
+	pauseOptimizeSettleWindow                = 400 * time.Millisecond
+	pauseOptimizeGuestRPCTimeout             = 2500 * time.Millisecond
+	pauseOptimizeUnfreezeRPCTimeout          = 500 * time.Millisecond
+	pauseOptimizeTotalFPRBudget              = 3000 * time.Millisecond
+	pauseOptimizeThawSafetyMargin            = 250 * time.Millisecond
+	pauseOptimizePollInterval                = 100 * time.Millisecond
+	pauseOptimizeFreezeWorkloadsMs   int64   = 500
+	pauseOptimizeFreezeLeaseMs       int64   = 7000
+	pauseOptimizeSyncRootfsMs        int64   = 1000
+	pauseOptimizeDropCachesMs        int64   = 500
+	pauseOptimizeCompactMemoryFullMs int64   = 500
 )
 
 type pauseOptimizeGuestCaller interface {
 	Call(ctx context.Context, req guestcontrol.Request) (guestcontrol.Response, error)
 	OptimizePause(ctx context.Context, req guestcontrol.Request, opts *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error)
+	UnfreezeWorkloads(ctx context.Context, req guestcontrol.Request) (guestcontrol.Response, error)
 }
 
 // pauseOptimizeHooks overrides OS, guest, and clock primitives for unit tests.
@@ -89,8 +98,33 @@ func (e *VMMEngine) pauseOptimizeOps() pauseOptimizeHooks {
 	return h
 }
 
+func shouldOptimizeBeforePause(spec directvm.CaptureSpec, kind fastletapi.SnapshotKind) bool {
+	return spec.Optimize && kind == fastletapi.SnapshotKindCheckpoint && fastletapi.NormalizeSnapshotMode(spec.Mode) == fastletapi.SnapshotModeFull
+}
+
+func buildPauseOptimizeOptions(isDiff bool) guestcontrol.PauseOptimizeOptions {
+	opts := guestcontrol.PauseOptimizeOptions{
+		FreezeWorkloadsMs: pauseOptimizeFreezeWorkloadsMs,
+		FreezeLeaseMs:     pauseOptimizeFreezeLeaseMs,
+		SyncRootfsMs:      pauseOptimizeSyncRootfsMs,
+		DropCachesMs:      pauseOptimizeDropCachesMs,
+		CompactMemoryMs:   pauseOptimizeCompactMemoryFullMs,
+		IsDiffSnapshot:    isDiff,
+	}
+	if isDiff {
+		opts.CompactMemoryMs = 0
+	}
+	return opts
+}
+
 type pauseOptimizeTelemetry struct {
 	outcome              string
+	isDiff               bool
+	compactMemoryEnabled bool
+	workloadsFrozen      bool
+	frozenCgroup         string
+	fprFlushed           bool
+	steps                []guestcontrol.OptimizeStepResult
 	rssBefore            uint64
 	rssAfter             uint64
 	guestFreed           uint64
@@ -99,17 +133,21 @@ type pauseOptimizeTelemetry struct {
 	logErr               error
 }
 
-func (e *VMMEngine) maybeOptimizeBeforePause(ctx context.Context, sandboxID string, state *SandboxState, pid int, endpoint string) string {
+func (e *VMMEngine) maybeOptimizeBeforePause(
+	ctx context.Context,
+	sandboxID string,
+	state *SandboxState,
+	pid int,
+	endpoint string,
+	isDiff bool,
+) string {
 	h := e.pauseOptimizeOps()
 	started := h.now()
-	hardDeadline := started.Add(pauseOptimizeTotalBudget)
 
-	optCtx, cancel := context.WithTimeout(ctx, pauseOptimizeTotalBudget)
-	defer cancel()
-	optCtx, span := observability.Start(optCtx, "fastlet.firecracker.snapshot.pause_optimize")
+	optCtx, span := observability.Start(ctx, "fastlet.firecracker.snapshot.pause_optimize")
 	defer span.End()
 
-	tel := e.runPauseOptimize(optCtx, h, state, pid, endpoint, hardDeadline)
+	tel := e.runPauseOptimize(optCtx, h, sandboxID, state, pid, endpoint, isDiff)
 	reclaimed := saturatingSubU64(tel.rssBefore, tel.rssAfter)
 	totalDur := h.now().Sub(started)
 
@@ -118,21 +156,35 @@ func (e *VMMEngine) maybeOptimizeBeforePause(ctx context.Context, sandboxID stri
 	if reclaimed > 0 {
 		pauseOptimizeReclaimedBytesTotal.Add(float64(reclaimed))
 	}
-	span.SetAttributes(
+
+	attrs := []attribute.KeyValue{
 		attribute.String("outcome", tel.outcome),
+		attribute.Bool("is_diff", tel.isDiff),
+		attribute.Bool("workload_frozen", tel.workloadsFrozen),
+		attribute.String("frozen_cgroup", tel.frozenCgroup),
+		attribute.Bool("compact_memory_enabled", tel.compactMemoryEnabled),
+		attribute.Bool("fpr_flushed", tel.fprFlushed),
 		attribute.Int64("rss_before_mib", int64(tel.rssBefore>>20)),
 		attribute.Int64("rss_after_mib", int64(tel.rssAfter>>20)),
 		attribute.Int64("reclaimed_mib", int64(reclaimed>>20)),
 		attribute.Int64("guest_freed_mib", int64(tel.guestFreed>>20)),
 		attribute.Int64("guest_cached_before_mib", int64(tel.guestCachedBeforeMiB)),
 		attribute.Int64("guest_cached_after_mib", int64(tel.guestCachedAfterMiB)),
-	)
+	}
+	for _, step := range tel.steps {
+		attrs = append(attrs, attribute.String("step."+step.Step+".outcome", step.Outcome))
+	}
+	span.SetAttributes(attrs...)
+
 	if tel.logErr != nil {
 		klog.InfoS("pre-pause checkpoint optimization fell back to standard pause",
-			"sandboxID", sandboxID, "outcome", tel.outcome, "durationMs", totalDur.Milliseconds(), "err", tel.logErr)
+			"sandboxID", sandboxID, "outcome", tel.outcome, "isDiff", tel.isDiff,
+			"durationMs", totalDur.Milliseconds(), "err", tel.logErr)
 	} else {
 		klog.V(2).InfoS("pre-pause checkpoint optimization finished",
-			"sandboxID", sandboxID, "outcome", tel.outcome,
+			"sandboxID", sandboxID, "outcome", tel.outcome, "isDiff", tel.isDiff,
+			"workloadFrozen", tel.workloadsFrozen, "frozenCgroup", tel.frozenCgroup,
+			"fprFlushed", tel.fprFlushed,
 			"rssBeforeMiB", tel.rssBefore>>20, "rssAfterMiB", tel.rssAfter>>20,
 			"reclaimedMiB", reclaimed>>20, "guestFreedMiB", tel.guestFreed>>20,
 			"durationMs", totalDur.Milliseconds())
@@ -143,43 +195,168 @@ func (e *VMMEngine) maybeOptimizeBeforePause(ctx context.Context, sandboxID stri
 func (e *VMMEngine) runPauseOptimize(
 	ctx context.Context,
 	h pauseOptimizeHooks,
+	sandboxID string,
 	state *SandboxState,
 	pid int,
 	endpoint string,
-	hardDeadline time.Time,
+	isDiff bool,
 ) pauseOptimizeTelemetry {
+	opts := buildPauseOptimizeOptions(isDiff)
+	tel := pauseOptimizeTelemetry{
+		isDiff:               isDiff,
+		compactMemoryEnabled: opts.CompactMemoryMs > 0,
+	}
+
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
 
 	guest, rssBefore, outcome, err := e.pauseOptimizePreflight(ctx, h, client, state, pid)
-	tel := pauseOptimizeTelemetry{outcome: outcome, rssBefore: rssBefore, rssAfter: rssBefore, logErr: err}
-	if outcome != "" {
-		return tel
-	}
-
-	resp, outcome, err := callGuestOptimizePause(ctx, h, guest)
+	tel.rssBefore, tel.rssAfter = rssBefore, rssBefore
 	if outcome != "" {
 		tel.outcome, tel.logErr = outcome, err
 		return tel
 	}
+
+	// Discover supported methods before sending PauseOptimizeOptions so legacy
+	// helpers running DisallowUnknownFields() never disconnect on unknown fields.
+	capsCtx, capsCancel := context.WithTimeout(ctx, h.guestRPCTimeout)
+	caps, err := guest.Call(capsCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
+	capsCancel()
+	if err != nil {
+		tel.outcome = pauseOptimizeOutcomeGuestError
+		tel.logErr = fmt.Errorf("guest capabilities: %w", err)
+		return tel
+	}
+	if !caps.SupportsMethod(guestcontrol.MethodOptimizePause) {
+		tel.outcome = pauseOptimizeOutcomeSkippedUnsupported
+		return tel
+	}
+	if !caps.SupportsMethod(guestcontrol.MethodUnfreezeWorkloads) {
+		opts.FreezeWorkloadsMs = 0
+	}
+
+	// Arm mandatory thaw barrier before dispatching optimize_pause so any error,
+	// timeout, or cancellation still thaws workloads (or waits out the guest
+	// auto-thaw lease) strictly before dumpFullSnapshotWindow / PauseVM.
+	optimizeDispatchedAt := h.now()
+	mayBeFrozen := opts.FreezeWorkloadsMs > 0
+	defer func() {
+		if !mayBeFrozen {
+			return
+		}
+		ensureWorkloadsThawed(
+			ctx, h, guest, caps.Epoch, optimizeDispatchedAt,
+			time.Duration(opts.FreezeLeaseMs)*time.Millisecond, sandboxID,
+		)
+	}()
+
+	guestStarted := h.now()
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, h.guestRPCTimeout)
+	resp, err := guest.OptimizePause(rpcCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch}, &opts)
+	rpcCancel()
+	pauseOptimizeDurationSeconds.WithLabelValues("guest").Observe(h.now().Sub(guestStarted).Seconds())
+
+	if err != nil {
+		if resp.Error == guestcontrol.OptimizeErrorUnsafeKernel {
+			mayBeFrozen = false
+			tel.outcome = guestcontrol.OptimizeErrorUnsafeKernel
+			return tel
+		}
+		if rpcCtx.Err() == nil && resp.Error == "unknown method" {
+			mayBeFrozen = false
+			tel.outcome = pauseOptimizeOutcomeSkippedUnsupported
+			return tel
+		}
+		tel.outcome = pauseOptimizeOutcomeGuestError
+		tel.logErr = fmt.Errorf("guest optimize_pause: %w", err)
+		return tel
+	}
+
+	if !resp.WorkloadsFrozen {
+		mayBeFrozen = false
+	}
+	tel.workloadsFrozen = resp.WorkloadsFrozen
+	tel.frozenCgroup = resp.FrozenCgroup
+	tel.fprFlushed = resp.FPRFlushed
+	tel.steps = resp.OptimizeSteps
+	recordPauseOptimizeStepMetrics(resp.OptimizeSteps, resp.WorkloadsFrozen)
+
 	if resp.MemoryBefore != nil {
 		tel.guestCachedBeforeMiB = resp.MemoryBefore.CachedKiB >> 10
 	}
 	if resp.MemoryAfter != nil {
 		tel.guestCachedAfterMiB = resp.MemoryAfter.CachedKiB >> 10
 	}
-
 	tel.guestFreed = computeGuestFreedBytes(resp.MemoryBefore, resp.MemoryAfter)
-	if tel.guestFreed < pauseOptimizeMinGuestFreedBytes {
+
+	if resp.FPRFlushed || tel.guestFreed < pauseOptimizeMinGuestFreedBytes {
 		if currentRSS, readErr := h.readVMMRSS(pid); readErr == nil {
 			tel.rssAfter = currentRSS
 		}
 		tel.outcome = pauseOptimizeOutcomeSkippedLowCache
+		if resp.FPRFlushed {
+			tel.outcome = pauseOptimizeOutcomeApplied
+		}
 		return tel
 	}
 
-	tel.rssAfter, tel.outcome, tel.logErr = waitPauseOptimizeFPR(ctx, h, pid, rssBefore, tel.guestFreed, hardDeadline)
+	tel.rssAfter, tel.outcome, tel.logErr = waitPauseOptimizeFPR(ctx, h, pid, rssBefore, tel.guestFreed)
 	return tel
+}
+
+func recordPauseOptimizeStepMetrics(steps []guestcontrol.OptimizeStepResult, workloadsFrozen bool) {
+	for _, step := range steps {
+		pauseOptimizeStepDurationSeconds.WithLabelValues(step.Step, step.Outcome).Observe(float64(step.DurationMs) / 1000.0)
+		if step.Step == guestcontrol.OptimizeStepFreezeWorkloads {
+			freezeLabel := step.Outcome
+			if step.Outcome == guestcontrol.OptimizeOutcomeOK && workloadsFrozen {
+				freezeLabel = "frozen"
+			}
+			pauseOptimizeWorkloadFreezeTotal.WithLabelValues(freezeLabel).Inc()
+		}
+	}
+}
+
+func ensureWorkloadsThawed(
+	ctx context.Context,
+	h pauseOptimizeHooks,
+	guest pauseOptimizeGuestCaller,
+	epoch string,
+	dispatchedAt time.Time,
+	lease time.Duration,
+	sandboxID string,
+) {
+	started := h.now()
+	defer func() {
+		pauseOptimizeDurationSeconds.WithLabelValues("unfreeze").Observe(h.now().Sub(started).Seconds())
+	}()
+
+	thawBase := context.WithoutCancel(ctx)
+	var lastErr error
+	for range 2 {
+		tCtx, cancel := context.WithTimeout(thawBase, pauseOptimizeUnfreezeRPCTimeout)
+		resp, err := guest.UnfreezeWorkloads(tCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: epoch})
+		cancel()
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if resp.Error == "agent epoch mismatch" {
+			break
+		}
+	}
+	klog.InfoS("workload cgroup thaw unconfirmed; waiting for guest auto-thaw lease before PauseVM",
+		"sandboxID", sandboxID, "err", lastErr)
+	if ctx.Err() != nil {
+		return
+	}
+	if lease <= 0 {
+		lease = time.Duration(pauseOptimizeFreezeLeaseMs) * time.Millisecond
+	}
+	waitUntil := dispatchedAt.Add(lease + pauseOptimizeThawSafetyMargin)
+	if rem := waitUntil.Sub(h.now()); rem > 0 {
+		_ = h.sleep(ctx, rem)
+	}
 }
 
 func (e *VMMEngine) pauseOptimizePreflight(
@@ -190,7 +367,9 @@ func (e *VMMEngine) pauseOptimizePreflight(
 	pid int,
 ) (pauseOptimizeGuestCaller, uint64, string, error) {
 	// Live Firecracker balloon configuration is the single source of truth for FPR.
-	balloonCfg, err := client.GetBalloon(ctx)
+	preflightCtx, cancel := context.WithTimeout(ctx, h.guestRPCTimeout)
+	defer cancel()
+	balloonCfg, err := client.GetBalloon(preflightCtx)
 	if err != nil {
 		if isAPIStatus(err, http.StatusBadRequest, http.StatusNotFound) {
 			return nil, 0, pauseOptimizeOutcomeSkippedNoFPR, nil
@@ -217,7 +396,7 @@ func (e *VMMEngine) pauseOptimizePreflight(
 	if !ok || manifest.GuestControl == nil || manifest.GuestControl.Port != 1234 {
 		return nil, rssBefore, pauseOptimizeOutcomeSkippedUnsupported, nil
 	}
-	guest, err := h.resolveGuest(ctx, pid, manifest.GuestControl, client)
+	guest, err := h.resolveGuest(preflightCtx, pid, manifest.GuestControl, client)
 	if err != nil {
 		if errors.Is(err, errGuestControlNoVSock) || errors.Is(err, errGuestControlUnsupported) {
 			return nil, rssBefore, pauseOptimizeOutcomeSkippedUnsupported, nil
@@ -227,42 +406,14 @@ func (e *VMMEngine) pauseOptimizePreflight(
 	return guest, rssBefore, "", nil
 }
 
-func callGuestOptimizePause(ctx context.Context, h pauseOptimizeHooks, guest pauseOptimizeGuestCaller) (guestcontrol.Response, string, error) {
-	guestStarted := h.now()
-	rpcCtx, rpcCancel := context.WithTimeout(ctx, h.guestRPCTimeout)
-	defer rpcCancel()
-
-	caps, err := guest.Call(rpcCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
-	if err != nil {
-		pauseOptimizeDurationSeconds.WithLabelValues("guest").Observe(h.now().Sub(guestStarted).Seconds())
-		return guestcontrol.Response{}, pauseOptimizeOutcomeGuestError, fmt.Errorf("guest capabilities: %w", err)
-	}
-	// Omit the optional "optimize" field in Phase 1 so legacy helpers using
-	// DisallowUnknownFields() decode cleanly and return "unknown method".
-	resp, err := guest.OptimizePause(rpcCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch}, nil)
-	pauseOptimizeDurationSeconds.WithLabelValues("guest").Observe(h.now().Sub(guestStarted).Seconds())
-	if err != nil {
-		if rpcCtx.Err() == nil && (resp.Error == "unknown method" || errors.Is(err, io.EOF)) {
-			return resp, pauseOptimizeOutcomeSkippedUnsupported, nil
-		}
-		return resp, pauseOptimizeOutcomeGuestError, fmt.Errorf("guest optimize_pause: %w", err)
-	}
-	return resp, "", nil
-}
-
 func waitPauseOptimizeFPR(
 	ctx context.Context,
 	h pauseOptimizeHooks,
 	pid int,
 	rssBefore, guestFreed uint64,
-	hardDeadline time.Time,
 ) (uint64, string, error) {
-	// Anchor minWaveWait at waitStarted (after drop_caches completes) rather than
-	// request start: slow syncfs("/") runs before drop_caches arms Linux's 2s FPR
-	// timer, so anchoring earlier would cut off Wave 2 reclamation. When syncfs
-	// consumes >800ms of the 3s total budget and reclamation stays below 80%, the
-	// hardDeadline exits honestly as timeout_partial without exceeding the SLA.
 	waitStarted := h.now()
+	hardDeadline := waitStarted.Add(pauseOptimizeTotalFPRBudget)
 	targetDrop := uint64(float64(guestFreed) * pauseOptimizeTargetRatio)
 	minRSS, rssAfter, lastDropAt := rssBefore, rssBefore, waitStarted
 	waitOutcome := pauseOptimizeOutcomeTimeoutPartial

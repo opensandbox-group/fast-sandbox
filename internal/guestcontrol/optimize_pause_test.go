@@ -3,57 +3,14 @@ package guestcontrol
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestClientOptimizePauseOmitsUnknownWireFieldWhenNil(t *testing.T) {
-	rawCh := make(chan string, 1)
-	sock := scriptedSocket(t, func(conn net.Conn) {
-		defer conn.Close()
-		br := bufio.NewReader(conn)
-		if _, err := br.ReadString('\n'); err != nil {
-			return
-		}
-		if _, err := conn.Write([]byte("OK 1234\n")); err != nil {
-			return
-		}
-		reqLine, err := br.ReadString('\n')
-		if err != nil {
-			return
-		}
-		rawCh <- reqLine
-		resp, _ := json.Marshal(Response{
-			Protocol:     Protocol,
-			Epoch:        "ep-opt",
-			MemoryBefore: &GuestMemoryStats{MemTotalKiB: 4096000, MemFreeKiB: 512000, CachedKiB: 2048000},
-			MemoryAfter:  &GuestMemoryStats{MemTotalKiB: 4096000, MemFreeKiB: 2560000, CachedKiB: 32000},
-		})
-		_, _ = conn.Write(append(resp, '\n'))
-	})
-
-	c := Client{SocketPath: sock, Port: 1234, Timeout: 2 * time.Second}
-	resp, err := c.OptimizePause(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt"}, nil)
-	if err != nil || resp.MemoryAfter == nil || resp.MemoryAfter.MemFreeKiB != 2560000 {
-		t.Fatalf("OptimizePause resp=%+v err=%v", resp, err)
-	}
-
-	var wire map[string]any
-	if err := json.Unmarshal([]byte(<-rawCh), &wire); err != nil {
-		t.Fatalf("unmarshal wire payload: %v", err)
-	}
-	if _, hasOptimize := wire["optimize"]; hasOptimize {
-		t.Fatalf("Phase 1 nil opts must omit \"optimize\" key on the wire: %v", wire)
-	}
-	if wire["method"] != methodOptimizePause {
-		t.Fatalf("method = %v, want %q", wire["method"], methodOptimizePause)
-	}
-}
-
-func TestOptimizePauseValidationDefaultsAndLockFreeConcurrency(t *testing.T) {
+func TestCapabilitiesAndClientOptimizeWireProtocol(t *testing.T) {
 	m, _ := fixture(t)
 	s, err := NewService(m)
 	if err != nil {
@@ -61,15 +18,117 @@ func TestOptimizePauseValidationDefaultsAndLockFreeConcurrency(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Reject unexpected fields symmetrically across optimize_pause and volume RPCs.
+	caps := s.Handle(Request{Protocol: Protocol, Method: methodCapabilities})
+	if caps.Error != "" || !caps.SupportsMethod(MethodOptimizePause) || !caps.SupportsMethod(MethodUnfreezeWorkloads) {
+		t.Fatalf("capabilities missing optimize methods: %+v", caps)
+	}
+
+	serveOnce := func(reply Response) (string, <-chan Request) {
+		reqCh := make(chan Request, 1)
+		sock := scriptedSocket(t, func(conn net.Conn) {
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			if _, err := br.ReadString('\n'); err != nil {
+				return
+			}
+			if _, err := conn.Write([]byte("OK 1234\n")); err != nil {
+				return
+			}
+			reqLine, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req Request
+			if err := json.Unmarshal([]byte(reqLine), &req); err != nil {
+				return
+			}
+			reqCh <- req
+			raw, _ := json.Marshal(reply)
+			_, _ = conn.Write(append(raw, '\n'))
+		})
+		return sock, reqCh
+	}
+
+	optSock, optReqCh := serveOnce(Response{
+		Protocol:        Protocol,
+		Epoch:           "ep-opt",
+		MemoryBefore:    &GuestMemoryStats{MemTotalKiB: 4096000, MemFreeKiB: 512000, CachedKiB: 2048000},
+		MemoryAfter:     &GuestMemoryStats{MemTotalKiB: 4096000, MemFreeKiB: 2560000, CachedKiB: 32000},
+		WorkloadsFrozen: true,
+		FrozenCgroup:    "/sys/fs/cgroup/fsb-workload",
+		FPRFlushed:      true,
+		OptimizeSteps: []OptimizeStepResult{
+			{Step: OptimizeStepFreezeWorkloads, Outcome: OptimizeOutcomeOK, DurationMs: 6},
+			{Step: OptimizeStepDropCaches, Outcome: OptimizeOutcomeOK, DurationMs: 42},
+		},
+	})
+	opts := &PauseOptimizeOptions{
+		FreezeWorkloadsMs: 500,
+		FreezeLeaseMs:     7000,
+		SyncRootfsMs:      1000,
+		DropCachesMs:      500,
+		CompactMemoryMs:   0,
+		IsDiffSnapshot:    true,
+	}
+	c := Client{SocketPath: optSock, Port: 1234, Timeout: 2 * time.Second}
+	resp, err := c.OptimizePause(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt"}, opts)
+	if err != nil || !resp.WorkloadsFrozen || !resp.FPRFlushed || resp.FrozenCgroup != "/sys/fs/cgroup/fsb-workload" || len(resp.OptimizeSteps) != 2 {
+		t.Fatalf("OptimizePause resp=%+v err=%v", resp, err)
+	}
+	optReq := <-optReqCh
+	if optReq.Method != methodOptimizePause || optReq.Optimize == nil || optReq.Optimize.CompactMemoryMs != 0 || !optReq.Optimize.IsDiffSnapshot || optReq.Optimize.FreezeLeaseMs != 7000 {
+		t.Fatalf("wire optimize request = %+v", optReq)
+	}
+
+	thawSock, thawReqCh := serveOnce(Response{Protocol: Protocol, Epoch: "ep-opt"})
+	c.SocketPath = thawSock
+	if _, err := c.UnfreezeWorkloads(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt"}); err != nil {
+		t.Fatalf("UnfreezeWorkloads: %v", err)
+	}
+	if thawReq := <-thawReqCh; thawReq.Method != methodUnfreezeWorkloads || thawReq.Optimize != nil {
+		t.Fatalf("wire unfreeze request = %+v", thawReq)
+	}
+}
+
+func TestNormalizePauseOptimizeOptions(t *testing.T) {
+	got, err := normalizePauseOptimizeOptions(nil)
+	if err != nil || got.FreezeWorkloadsMs != 500 || got.FreezeLeaseMs != 7000 || got.SyncRootfsMs != 1000 ||
+		got.TrimRootfsMs != 0 || got.DropCachesMs != 500 || got.CompactMemoryMs != 500 || got.IsDiffSnapshot {
+		t.Fatalf("nil defaults = %+v, err=%v", got, err)
+	}
+	// Explicit 0 disables individual steps; FreezeLeaseMs defaults to 7000 and clamps to 10000.
+	got, err = normalizePauseOptimizeOptions(&PauseOptimizeOptions{FreezeWorkloadsMs: 200, DropCachesMs: 500, IsDiffSnapshot: true})
+	if err != nil || got.FreezeLeaseMs != 7000 || got.SyncRootfsMs != 0 || got.CompactMemoryMs != 0 {
+		t.Fatalf("explicit partial = %+v, err=%v", got, err)
+	}
+	got, err = normalizePauseOptimizeOptions(&PauseOptimizeOptions{FreezeWorkloadsMs: 200, FreezeLeaseMs: 99000})
+	if err != nil || got.FreezeLeaseMs != 10000 {
+		t.Fatalf("clamped lease = %+v, err=%v", got, err)
+	}
+	if _, err := normalizePauseOptimizeOptions(&PauseOptimizeOptions{SyncRootfsMs: -1}); err == nil {
+		t.Fatal("expected error for negative step budget")
+	}
+}
+
+func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
+	m, _ := fixture(t)
+	s, err := NewService(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
 	for _, req := range []Request{
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, Generation: 1},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, OperationID: "op-1"},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, LeaseMillis: 1000},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, TimeUnixNano: 100},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze},
-		{Protocol: Protocol, Method: methodMountVolumes, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCaches: true}},
-		{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceThaw, Optimize: &PauseOptimizeOptions{DropCaches: true}},
+		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: -5}},
+		{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, Generation: 1},
+		{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
+		{Protocol: Protocol, Method: methodMountVolumes, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
+		{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceThaw, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
 	} {
 		if resp := s.Handle(req); resp.Error == "" {
 			t.Fatalf("expected validation error for %+v", req)
@@ -78,12 +137,14 @@ func TestOptimizePauseValidationDefaultsAndLockFreeConcurrency(t *testing.T) {
 
 	started, release := make(chan struct{}), make(chan struct{})
 	var gotOpts PauseOptimizeOptions
-	var gotDeadline time.Time
-	s.optimizePauseFn = func(opts PauseOptimizeOptions, deadline time.Time) (*GuestMemoryStats, *GuestMemoryStats, error) {
-		gotOpts, gotDeadline = opts, deadline
+	s.optimizePauseFn = func(opts PauseOptimizeOptions, _ *sync.WaitGroup) (optimizePauseResult, error) {
+		gotOpts = opts
 		close(started)
 		<-release
-		return &GuestMemoryStats{MemFreeKiB: 100}, &GuestMemoryStats{MemFreeKiB: 900}, nil
+		return optimizePauseResult{
+			MemoryBefore: &GuestMemoryStats{MemFreeKiB: 100},
+			MemoryAfter:  &GuestMemoryStats{MemFreeKiB: 900},
+		}, nil
 	}
 
 	var wg sync.WaitGroup
@@ -95,9 +156,12 @@ func TestOptimizePauseValidationDefaultsAndLockFreeConcurrency(t *testing.T) {
 	}()
 	<-started
 
-	// Overlap fails fast while capabilities/freeze/thaw proceed lock-free without racing s.generation.
+	// Overlap fails fast while capabilities/unfreeze/freeze/thaw proceed lock-free without racing s.generation.
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "optimize already in progress" {
 		t.Fatalf("overlap error = %q", resp.Error)
+	}
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch}); resp.Error != "" || resp.Generation != 0 {
+		t.Fatalf("unfreeze_workloads failed: %+v", resp)
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodCapabilities}); resp.Error != "" {
 		t.Fatalf("capabilities failed: %+v", resp)
@@ -114,12 +178,12 @@ func TestOptimizePauseValidationDefaultsAndLockFreeConcurrency(t *testing.T) {
 	if optResp.Error != "" || optResp.Generation != 0 {
 		t.Fatalf("unexpected optimize_pause response: %+v", optResp)
 	}
-	if !gotOpts.DropCaches || !gotOpts.CompactMemory || gotOpts.TrimRootfs || gotDeadline.IsZero() {
-		t.Fatalf("unexpected defaults: opts=%+v deadline=%v", gotOpts, gotDeadline)
+	if gotOpts.FreezeWorkloadsMs != 500 || gotOpts.SyncRootfsMs != 1000 || gotOpts.DropCachesMs != 500 || gotOpts.CompactMemoryMs != 500 {
+		t.Fatalf("unexpected default opts: %+v", gotOpts)
 	}
 }
 
-func TestQuiesceVolumesFreezeOptimizeBarrier(t *testing.T) {
+func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	m, _ := fixture(t)
 	s, err := NewService(m)
 	if err != nil {
@@ -131,32 +195,48 @@ func TestQuiesceVolumesFreezeOptimizeBarrier(t *testing.T) {
 		t.Fatalf("optimizeBarrierTimeout = %v, want < %v", s.optimizeBarrierTimeout, quiesceVolumesRequestDeadline)
 	}
 
-	started, release := make(chan struct{}), make(chan struct{})
-	s.optimizePauseFn = func(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error) {
-		close(started)
-		<-release
-		return nil, nil, errors.New("simulated slow syncfs")
+	var unfreezeCount atomic.Int32
+	s.unfreezeWorkloadsFn = func() error {
+		unfreezeCount.Add(1)
+		return nil
+	}
+
+	// Simulate an optimize_pause RPC that returned early after sync_rootfs timed out
+	// while a straggler syscall goroutine is still tracked by bgWG.
+	stragglerStarted, releaseStraggler := make(chan struct{}), make(chan struct{})
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			close(stragglerStarted)
+			<-releaseStraggler
+		}()
+		<-stragglerStarted
+		return optimizePauseResult{HasStraggler: true, WorkloadsFrozen: true}, nil
 	}
 	s.optimizeBarrierTimeout = 2 * time.Second
 
-	optDone := make(chan Response, 1)
-	go func() { optDone <- s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}) }()
-	<-started
-
-	// Invalid lease fails fast before waiting on the optimize barrier.
-	if resp := s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze, LeaseMillis: -1}); resp.Error != "invalid lease" {
-		t.Fatalf("invalid lease error = %q, want %q", resp.Error, "invalid lease")
+	optResp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch})
+	if optResp.Error != "" || !optResp.WorkloadsFrozen {
+		t.Fatalf("optimize_pause resp = %+v", optResp)
+	}
+	// Overlap must still be rejected while straggler is active.
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "optimize already in progress" {
+		t.Fatalf("straggler overlap error = %q", resp.Error)
 	}
 
-	// quiesce_volumes(freeze) waits on optimizeDone; thaw stays unblocked.
+	// quiesce_volumes(freeze) invokes unfreezeWorkloads and blocks until straggler completes; thaw stays unblocked.
 	freezeDone := make(chan Response, 1)
 	go func() {
 		freezeDone <- s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze, OperationID: "op-f1"})
 	}()
 	select {
 	case resp := <-freezeDone:
-		t.Fatalf("freeze returned before optimize_pause finished: %+v", resp)
+		t.Fatalf("freeze returned before straggler finished: %+v", resp)
 	case <-time.After(40 * time.Millisecond):
+	}
+	if unfreezeCount.Load() < 1 {
+		t.Fatalf("expected unfreezeWorkloads before waiting on optimizeDone, got %d", unfreezeCount.Load())
 	}
 
 	thawCh := make(chan Response, 1)
@@ -169,25 +249,28 @@ func TestQuiesceVolumesFreezeOptimizeBarrier(t *testing.T) {
 		t.Fatal("quiesce_volumes(thaw) blocked on optimizeDone")
 	}
 
-	close(release)
-	<-optDone
+	close(releaseStraggler)
 	select {
 	case resp := <-freezeDone:
 		if resp.Error == "timed out waiting for in-flight optimize_pause to complete" {
 			t.Fatalf("freeze timed out unexpectedly: %+v", resp)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("freeze did not unblock after optimize_pause completed")
+		t.Fatal("freeze did not unblock after straggler finished")
+	}
+	if unfreezeCount.Load() < 2 {
+		t.Fatalf("expected post-wait idempotent unfreezeWorkloads, got %d", unfreezeCount.Load())
 	}
 
 	// Barrier timeout returns explicit error and releases freezePending cleanly.
 	started2, release2 := make(chan struct{}), make(chan struct{})
 	s.optimizeBarrierTimeout = 30 * time.Millisecond
-	s.optimizePauseFn = func(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
 		close(started2)
 		<-release2
-		return nil, nil, nil
+		return optimizePauseResult{}, nil
 	}
+	optDone := make(chan Response, 1)
 	go func() { optDone <- s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}) }()
 	<-started2
 
@@ -206,8 +289,8 @@ func TestQuiesceVolumesFreezeOptimizeBarrier(t *testing.T) {
 		t.Fatalf("blocked error = %q", resp.Error)
 	}
 	s.endVolumeFreezeBarrier()
-	s.optimizePauseFn = func(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error) {
-		return &GuestMemoryStats{MemFreeKiB: 1}, &GuestMemoryStats{MemFreeKiB: 2}, nil
+	s.optimizePauseFn = func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+		return optimizePauseResult{MemoryBefore: &GuestMemoryStats{MemFreeKiB: 1}, MemoryAfter: &GuestMemoryStats{MemFreeKiB: 2}}, nil
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "" {
 		t.Fatalf("optimize_pause after barrier release failed: %+v", resp)

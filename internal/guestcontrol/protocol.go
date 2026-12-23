@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 )
@@ -25,7 +26,6 @@ const (
 	// Leave headroom inside quiesceVolumesRequestDeadline so a barrier timeout
 	// encodes its structured JSON error before the socket deadline expires.
 	defaultOptimizeBarrierTimeout = quiesceVolumesRequestDeadline - 2*time.Second
-	defaultOptimizeStepBudget     = 1500 * time.Millisecond
 
 	methodCapabilities   = "capabilities"
 	methodFreeze         = "freeze"
@@ -34,7 +34,13 @@ const (
 	methodSetTime        = "settime"
 	methodMountVolumes   = "mount_volumes"
 	methodQuiesceVolumes = "quiesce_volumes"
-	methodOptimizePause  = "optimize_pause"
+
+	// MethodOptimizePause and MethodUnfreezeWorkloads are advertised in
+	// capabilities.SupportedMethods for OSEP-0039 pre-pause memory reclaim.
+	MethodOptimizePause     = "optimize_pause"
+	MethodUnfreezeWorkloads = "unfreeze_workloads"
+	methodOptimizePause     = MethodOptimizePause
+	methodUnfreezeWorkloads = MethodUnfreezeWorkloads
 )
 
 type VolumeMountTarget struct {
@@ -66,15 +72,25 @@ type VolumeQuiesceResult struct {
 	VolumeRecoveryRequired bool
 }
 
-// PauseOptimizeOptions selects guest-side pre-pause reclamation steps.
-// When omitted on the wire (nil), the guest helper defaults to DropCaches and
-// CompactMemory so Phase 1 callers can omit unknown fields for legacy helper
-// compatibility.
+// PauseOptimizeOptions configures per-step timeout budgets (in milliseconds)
+// for guest-side pre-pause memory reclamation. Zero disables an individual
+// step; omitting the struct on the wire applies Full checkpoint defaults.
 type PauseOptimizeOptions struct {
-	DropCaches    bool `json:"dropCaches,omitempty"`
-	CompactMemory bool `json:"compactMemory,omitempty"`
-	// TrimRootfs is reserved for Phase 2 rootfs trimming (ignored in Phase 1).
-	TrimRootfs bool `json:"trimRootfs,omitempty"`
+	FreezeWorkloadsMs int64 `json:"freezeWorkloadsMs,omitempty"`
+	FreezeLeaseMs     int64 `json:"freezeLeaseMs,omitempty"`
+	SyncRootfsMs      int64 `json:"syncRootfsMs,omitempty"`
+	TrimRootfsMs      int64 `json:"trimRootfsMs,omitempty"`
+	DropCachesMs      int64 `json:"dropCachesMs,omitempty"`
+	CompactMemoryMs   int64 `json:"compactMemoryMs,omitempty"`
+	IsDiffSnapshot    bool  `json:"isDiffSnapshot,omitempty"`
+}
+
+// OptimizeStepResult reports the outcome and latency of one guest reclaim step.
+type OptimizeStepResult struct {
+	Step       string `json:"step"`
+	Outcome    string `json:"outcome"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // GuestMemoryStats captures selected /proc/meminfo counters in KiB before and
@@ -127,9 +143,19 @@ type Response struct {
 	// VolumeRecoveryRequired reports that at least one writable volume fell back
 	// to FIFREEZE + MNT_DETACH without a resolved fsUuid, requiring all attached
 	// RWO volumes to be flagged for recovery.
-	VolumeRecoveryRequired bool              `json:"volumeRecoveryRequired,omitempty"`
-	MemoryBefore           *GuestMemoryStats `json:"memoryBefore,omitempty"`
-	MemoryAfter            *GuestMemoryStats `json:"memoryAfter,omitempty"`
+	VolumeRecoveryRequired bool                 `json:"volumeRecoveryRequired,omitempty"`
+	SupportedMethods       []string             `json:"supportedMethods,omitempty"`
+	MemoryBefore           *GuestMemoryStats    `json:"memoryBefore,omitempty"`
+	MemoryAfter            *GuestMemoryStats    `json:"memoryAfter,omitempty"`
+	WorkloadsFrozen        bool                 `json:"workloadsFrozen,omitempty"`
+	FrozenCgroup           string               `json:"frozenCgroup,omitempty"`
+	FPRFlushed             bool                 `json:"fprFlushed,omitempty"`
+	OptimizeSteps          []OptimizeStepResult `json:"optimizeSteps,omitempty"`
+}
+
+// SupportsMethod reports whether a capabilities response advertises method.
+func (r Response) SupportsMethod(method string) bool {
+	return slices.Contains(r.SupportedMethods, method)
 }
 
 // Service binds each generation to a unique operation ID.
@@ -142,11 +168,12 @@ type Service struct {
 	generation             uint64
 	operationID            string
 	volumes                *volumeState
+	workloadFreeze         *workloadFreezeState
 	optimizeMu             sync.Mutex
 	optimizeDone           chan struct{}
 	freezePending          int
-	optimizePauseFn        func(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error)
-	optimizeStepBudget     time.Duration
+	optimizePauseFn        func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error)
+	unfreezeWorkloadsFn    func() error
 	optimizeBarrierTimeout time.Duration
 }
 
@@ -162,20 +189,26 @@ func NewService(manager *Manager) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	wf := newWorkloadFreezeState()
 	return &Service{
-		manager:                manager,
-		epoch:                  hex.EncodeToString(nonce[:]),
-		helperVersion:          version,
-		volumes:                newVolumeState(),
-		optimizePauseFn:        runOptimizePause,
-		optimizeStepBudget:     defaultOptimizeStepBudget,
+		manager:        manager,
+		epoch:          hex.EncodeToString(nonce[:]),
+		helperVersion:  version,
+		volumes:        newVolumeState(),
+		workloadFreeze: wf,
+		optimizePauseFn: func(opts PauseOptimizeOptions, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(wf, opts, bgWG)
+		},
 		optimizeBarrierTimeout: defaultOptimizeBarrierTimeout,
 	}, nil
 }
 
-// Close releases retained volume descriptors and cancels any pending volume
-// auto-thaw timer when the service exits.
+// Close releases retained volume descriptors and cancels any pending volume or
+// workload auto-thaw timers when the service exits.
 func (s *Service) Close() {
+	if s.workloadFreeze != nil {
+		s.workloadFreeze.close()
+	}
 	if s.volumes != nil {
 		s.volumes.close()
 	}
@@ -215,10 +248,16 @@ func (s *Service) baseResponse(generation uint64) Response {
 }
 
 func (s *Service) Handle(r Request) Response {
-	// Dispatch optimize_pause before acquiring s.mu so slow syncfs/compaction
-	// never blocks capabilities/status/thaw or races with freeze generation.
-	if r.Protocol == Protocol && r.Method == methodOptimizePause {
-		return s.handleOptimizePauseRequest(r)
+	// Dispatch optimize_pause and unfreeze_workloads before acquiring s.mu so
+	// slow syncfs/compaction never blocks capabilities/status/thaw or races
+	// with freeze generation.
+	if r.Protocol == Protocol {
+		switch r.Method {
+		case methodOptimizePause:
+			return s.handleOptimizePauseRequest(r)
+		case methodUnfreezeWorkloads:
+			return s.handleUnfreezeWorkloadsRequest(r)
+		}
 	}
 	s.mu.Lock()
 	out := s.baseResponse(s.generation)
@@ -228,6 +267,7 @@ func (s *Service) Handle(r Request) Response {
 		return fail("unsupported protocol")
 	}
 	if r.Method == methodCapabilities {
+		out.SupportedMethods = []string{MethodOptimizePause, MethodUnfreezeWorkloads}
 		s.mu.Unlock()
 		return out
 	}
@@ -421,6 +461,11 @@ func (s *Service) handleOptimizePauseRequest(r Request) Response {
 		len(r.Volumes) != 0 || r.ExpectEntrypointRestart || r.QuiesceAction != "" {
 		return fail("unexpected fields on optimize_pause request")
 	}
+	opts, err := normalizePauseOptimizeOptions(r.Optimize)
+	if err != nil {
+		return fail(err.Error())
+	}
+
 	s.optimizeMu.Lock()
 	if s.optimizeDone != nil {
 		s.optimizeMu.Unlock()
@@ -433,32 +478,77 @@ func (s *Service) handleOptimizePauseRequest(r Request) Response {
 	done := make(chan struct{})
 	s.optimizeDone = done
 	s.optimizeMu.Unlock()
+
+	var bgWG sync.WaitGroup
+	asyncRelease := false
 	defer func() {
-		s.optimizeMu.Lock()
-		s.optimizeDone = nil
-		close(done)
-		s.optimizeMu.Unlock()
+		if asyncRelease {
+			go func() {
+				bgWG.Wait()
+				s.releaseOptimizeDone(done)
+			}()
+			return
+		}
+		bgWG.Wait()
+		s.releaseOptimizeDone(done)
 	}()
 
-	opts := PauseOptimizeOptions{DropCaches: true, CompactMemory: true}
-	if r.Optimize != nil {
-		opts = *r.Optimize
-	}
 	fn := s.optimizePauseFn
 	if fn == nil {
-		fn = runOptimizePause
+		fn = func(o PauseOptimizeOptions, wg *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(s.workloadFreeze, o, wg)
+		}
 	}
-	budget := s.optimizeStepBudget
-	if budget <= 0 {
-		budget = defaultOptimizeStepBudget
+	res, runErr := fn(opts, &bgWG)
+	asyncRelease = res.HasStraggler
+	if runErr != nil {
+		return fail(runErr.Error())
 	}
-	before, after, err := fn(opts, time.Now().Add(budget))
-	out.MemoryBefore = before
-	out.MemoryAfter = after
-	if err != nil {
+	if res.UnsafeKernel {
+		return fail(OptimizeErrorUnsafeKernel)
+	}
+	out.MemoryBefore = res.MemoryBefore
+	out.MemoryAfter = res.MemoryAfter
+	out.WorkloadsFrozen = res.WorkloadsFrozen
+	out.FrozenCgroup = res.FrozenCgroup
+	out.FPRFlushed = res.FPRFlushed
+	out.OptimizeSteps = res.Steps
+	return out
+}
+
+func (s *Service) handleUnfreezeWorkloadsRequest(r Request) Response {
+	out := s.baseResponse(0)
+	fail := func(message string) Response { out.Error = message; return out }
+	if r.Epoch != s.epoch {
+		return fail("agent epoch mismatch")
+	}
+	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
+		len(r.Volumes) != 0 || r.ExpectEntrypointRestart || r.QuiesceAction != "" || r.Optimize != nil {
+		return fail("unexpected fields on unfreeze_workloads request")
+	}
+	if err := s.unfreezeWorkloads(); err != nil {
 		return fail(err.Error())
 	}
 	return out
+}
+
+func (s *Service) unfreezeWorkloads() error {
+	if s.unfreezeWorkloadsFn != nil {
+		return s.unfreezeWorkloadsFn()
+	}
+	if s.workloadFreeze == nil {
+		return nil
+	}
+	return s.workloadFreeze.unfreeze()
+}
+
+func (s *Service) releaseOptimizeDone(done chan struct{}) {
+	s.optimizeMu.Lock()
+	if s.optimizeDone == done {
+		s.optimizeDone = nil
+	}
+	close(done)
+	s.optimizeMu.Unlock()
 }
 
 func (s *Service) beginVolumeFreezeBarrier() error {
@@ -466,22 +556,34 @@ func (s *Service) beginVolumeFreezeBarrier() error {
 	s.freezePending++
 	done := s.optimizeDone
 	s.optimizeMu.Unlock()
-	if done == nil {
-		return nil
-	}
-	timeout := s.optimizeBarrierTimeout
-	if timeout <= 0 {
-		timeout = defaultOptimizeBarrierTimeout
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
+
+	// Unfreeze any frozen workload cgroup before waiting so a frozen process
+	// cannot impede in-flight cleanup or persist across FIFREEZE.
+	if err := s.unfreezeWorkloads(); err != nil {
 		s.endVolumeFreezeBarrier()
-		return errors.New("timed out waiting for in-flight optimize_pause to complete")
+		return err
 	}
+	if done != nil {
+		timeout := s.optimizeBarrierTimeout
+		if timeout <= 0 {
+			timeout = defaultOptimizeBarrierTimeout
+		}
+		timer := time.NewTimer(timeout)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			s.endVolumeFreezeBarrier()
+			return errors.New("timed out waiting for in-flight optimize_pause to complete")
+		}
+		// Re-run idempotent unfreeze in case optimize_pause armed cgroup.freeze
+		// while we were waiting on optimizeDone.
+		if err := s.unfreezeWorkloads(); err != nil {
+			s.endVolumeFreezeBarrier()
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) endVolumeFreezeBarrier() {

@@ -144,12 +144,21 @@ func (c Client) QuiesceVolumes(ctx context.Context, request Request, action Volu
 }
 
 // OptimizePause sends one optimize_pause request over guest-control.sock.
-// Passing opts == nil omits the "optimize" JSON field on the wire so legacy
-// helpers running DisallowUnknownFields() decode cleanly and reply with
-// "unknown method" instead of disconnecting.
+// Callers should check capabilities.SupportsMethod(MethodOptimizePause) before
+// sending structured options so legacy helpers with DisallowUnknownFields() do
+// not disconnect on unknown JSON keys.
 func (c Client) OptimizePause(ctx context.Context, request Request, opts *PauseOptimizeOptions) (Response, error) {
 	request.Method = methodOptimizePause
 	request.Optimize = opts
+	return c.Call(ctx, request)
+}
+
+// UnfreezeWorkloads sends one idempotent unfreeze_workloads request over
+// guest-control.sock to release any cgroup v2 workload freeze armed by
+// optimize_pause.
+func (c Client) UnfreezeWorkloads(ctx context.Context, request Request) (Response, error) {
+	request.Method = methodUnfreezeWorkloads
+	request.Optimize = nil
 	return c.Call(ctx, request)
 }
 
