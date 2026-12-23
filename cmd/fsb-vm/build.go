@@ -633,7 +633,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	progress.start("injecting guest runtime")
 	if options.injectDir != "" {
-		if err := injectDirectory(rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
+		if err := injectDirectory(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
 			return err
 		}
 	}
@@ -644,7 +644,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 			return fmt.Errorf("read init script %s: %w", options.initScriptFile, err)
 		}
 	}
-	if err := injectInitScript(rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
+	if err := injectInitScript(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
 		return err
 	}
 
@@ -810,10 +810,10 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return 0, err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
+	mounted, err := mountWritable(snapfiles.devPath, snapMount, mountSnapfilesReadWrite, undo)
+	if err != nil {
 		return 0, err
 	}
-	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
 		return 0, err
 	}
@@ -840,7 +840,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return 0, err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := mounted.release(ctx); err != nil {
 		return 0, err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

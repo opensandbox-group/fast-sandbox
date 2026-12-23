@@ -489,10 +489,10 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 		return err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
+	mounted, err := mountWritable(snapfiles.devPath, snapMount, mountSnapfilesReadWrite, undo)
+	if err != nil {
 		return err
 	}
-	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := patchSnapfilesMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile)); err != nil {
 		return err
 	}
@@ -516,7 +516,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := mounted.release(ctx); err != nil {
 		return err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

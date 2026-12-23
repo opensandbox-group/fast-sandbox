@@ -6,18 +6,47 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// errSnapfilesNeedsRecovery marks a sealed snapfiles layer whose ext4 journal
+// was never checkpointed because the layer was not cleanly unmounted when it
+// was packed (#544). The last metadata updates exist only in that journal, so
+// mounting with noload would silently expose stale vmstate/memfile contents;
+// the layer must be re-created instead.
+var errSnapfilesNeedsRecovery = errors.New("snapfiles layer has an unrecovered ext4 journal (it was not cleanly unmounted when packed); re-create the checkpoint or rebuild the template")
 
 // mountReadOnly mounts the snapfiles ext4 device read-only at mountPoint
 // (ADR-006). The snapfiles image is never written, so ro protects the shared
 // read-only layer.
 func mountReadOnly(device, mountPoint string) error {
-	return mountExt4(device, mountPoint, "ro")
+	err := mountExt4(device, mountPoint, "ro")
+	if err != nil && ext4NeedsRecovery(device) {
+		return fmt.Errorf("%w: %w", errSnapfilesNeedsRecovery, err)
+	}
+	return err
+}
+
+// ext4NeedsRecovery reports whether device carries an ext4 journal that still
+// needs replay. mount(8) only reports "cannot mount read-only"; the cause is in
+// the superblock feature flags. Any probe failure keeps the original error.
+func ext4NeedsRecovery(device string) bool {
+	output, err := exec.Command("dumpe2fs", "-h", device).Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if key, value, found := strings.Cut(line, ":"); found && strings.TrimSpace(key) == "Filesystem features" {
+			return slices.Contains(strings.Fields(value), "needs_recovery")
+		}
+	}
+	return false
 }
 
 // mountReadWrite mounts an ext4 device writable (build flow: init-script
@@ -157,6 +186,87 @@ func syncFilesystem(mountPoint string) {
 	if syncFilesystemChecked(mountPoint) != nil {
 		syscall.Sync()
 	}
+}
+
+var (
+	waitDeviceReleased  = waitBlockDeviceReleased
+	openDeviceExclusive = func(device string) (int, error) {
+		return unix.Open(device, unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	}
+	deviceReleaseTimeout = 10 * time.Second
+	deviceReleasePoll    = 20 * time.Millisecond
+)
+
+// waitBlockDeviceReleased blocks until no superblock in any mount namespace
+// still holds device. umount(2) only removes this namespace's mount: a copy
+// cloned by a concurrent unshare(CLONE_NEWNS) keeps the superblock alive, and
+// its deferred ext4_put_super would write to the ublk device after detach and
+// leave the sealed layer dirty. An O_EXCL open of a block device fails with
+// EBUSY while any superblock still uses it. A missing node means the device
+// is already gone, so there is nothing left to protect.
+func waitBlockDeviceReleased(ctx context.Context, device string) error {
+	deadline := time.Now().Add(deviceReleaseTimeout)
+	for {
+		fd, err := openDeviceExclusive(device)
+		if err == nil {
+			return unix.Close(fd)
+		}
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.ENOENT):
+			return nil
+		case !errors.Is(err, unix.EBUSY):
+			return fmt.Errorf("open %s exclusively: %w", device, err)
+		case time.Now().After(deadline):
+			return fmt.Errorf("block device %s is still in use after unmount (mounted in another mount namespace?): %w", device, err)
+		}
+		timer := time.NewTimer(deviceReleasePoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for %s release: %w", device, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// writableMount is a read-write ext4 mount whose device must stay attached
+// until every mount namespace has dropped its superblock.
+type writableMount struct {
+	device     string
+	mountPoint string
+	released   bool
+}
+
+// mountWritable mounts device and registers a rollback step that also goes
+// through the release barrier. Rollback keys on released rather than
+// isMounted: once the local umount succeeds the mount point looks free even
+// while a cloned namespace still pins the device, and detaching it then would
+// reintroduce the deferred ext4_put_super write.
+func mountWritable(device, mountPoint string, mount func(string, string) error, undo *rollback) (*writableMount, error) {
+	if err := mount(device, mountPoint); err != nil {
+		return nil, err
+	}
+	m := &writableMount{device: device, mountPoint: mountPoint}
+	undo.push("mount "+mountPoint, func() error { return m.release(context.Background()) })
+	return m, nil
+}
+
+// release unmounts and waits until the device is no longer referenced by any
+// mount namespace, so the caller may detach or reuse it.
+func (m *writableMount) release(ctx context.Context) error {
+	if m.released {
+		return nil
+	}
+	if err := unmount(m.mountPoint); err != nil {
+		return err
+	}
+	if err := waitDeviceReleased(ctx, m.device); err != nil {
+		return err
+	}
+	m.released = true
+	return nil
 }
 
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an
