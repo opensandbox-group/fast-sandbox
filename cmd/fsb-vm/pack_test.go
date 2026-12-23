@@ -1124,6 +1124,42 @@ func TestSnapfilesMkfsAndMountOptions(t *testing.T) {
 		strings.Split(strings.TrimSpace(string(rawMount)), "\n"))
 }
 
+func TestMountReadOnlyReportsUnrecoveredJournal(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mnt := filepath.Join(dir, "mnt")
+	stub := func(name, script string) {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o755))
+	}
+	features := func(list string) string {
+		return "echo 'dumpe2fs 1.47.0' >&2\nprintf 'Filesystem volume name:   <none>\\nFilesystem features:      " + list + "\\nBlock size:               4096\\n'\n"
+	}
+	mountFails := "echo \"mount: $6: cannot mount $5 read-only.\" >&2\nexit 32\n"
+
+	stub("mount", mountFails)
+	stub("dumpe2fs", features("has_journal ext_attr needs_recovery extent"))
+	err := mountReadOnly("/dev/ublkb5", mnt)
+	require.ErrorIs(t, err, errSnapfilesNeedsRecovery)
+	require.ErrorContains(t, err, "re-create the checkpoint or rebuild the template")
+	require.ErrorContains(t, err, "cannot mount /dev/ublkb5 read-only")
+
+	stub("dumpe2fs", features("has_journal ext_attr extent"))
+	err = mountReadOnly("/dev/ublkb5", mnt)
+	require.ErrorContains(t, err, "exit status 32")
+	require.NotErrorIs(t, err, errSnapfilesNeedsRecovery)
+
+	stub("dumpe2fs", "exit 1\n")
+	require.NotErrorIs(t, mountReadOnly("/dev/ublkb5", mnt), errSnapfilesNeedsRecovery)
+
+	probed := filepath.Join(dir, "probed")
+	stub("mount", "exit 0\n")
+	stub("dumpe2fs", ": > "+probed+"\n")
+	require.NoError(t, mountReadOnly("/dev/ublkb5", mnt))
+	require.NoFileExists(t, probed, "a successful mount must not probe the superblock")
+}
+
 func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
 	previous := global
 	t.Cleanup(func() { global = previous })

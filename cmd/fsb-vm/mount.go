@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -14,11 +15,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// errSnapfilesNeedsRecovery marks a sealed snapfiles layer whose ext4 journal
+// was never checkpointed because the layer was not cleanly unmounted when it
+// was packed (#544). The last metadata updates exist only in that journal, so
+// mounting with noload would silently expose stale vmstate/memfile contents;
+// the layer must be re-created instead.
+var errSnapfilesNeedsRecovery = errors.New("snapfiles layer has an unrecovered ext4 journal (it was not cleanly unmounted when packed); re-create the checkpoint or rebuild the template")
+
 // mountReadOnly mounts the snapfiles ext4 device read-only at mountPoint
 // (ADR-006). The snapfiles image is never written, so ro protects the shared
 // read-only layer.
 func mountReadOnly(device, mountPoint string) error {
-	return mountExt4(device, mountPoint, "ro")
+	err := mountExt4(device, mountPoint, "ro")
+	if err != nil && ext4NeedsRecovery(device) {
+		return fmt.Errorf("%w: %w", errSnapfilesNeedsRecovery, err)
+	}
+	return err
+}
+
+// ext4NeedsRecovery reports whether device carries an ext4 journal that still
+// needs replay. mount(8) only reports "cannot mount read-only"; the cause is in
+// the superblock feature flags. Any probe failure keeps the original error.
+func ext4NeedsRecovery(device string) bool {
+	output, err := exec.Command("dumpe2fs", "-h", device).Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if key, value, found := strings.Cut(line, ":"); found && strings.TrimSpace(key) == "Filesystem features" {
+			return slices.Contains(strings.Fields(value), "needs_recovery")
+		}
+	}
+	return false
 }
 
 // mountReadWrite mounts an ext4 device writable (build flow: init-script
