@@ -137,7 +137,7 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 
 	started, release := make(chan struct{}), make(chan struct{})
 	var gotOpts PauseOptimizeOptions
-	s.optimizePauseFn = func(opts PauseOptimizeOptions, _ *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(opts PauseOptimizeOptions, _ uint64, _ *sync.WaitGroup) (optimizePauseResult, error) {
 		gotOpts = opts
 		close(started)
 		<-release
@@ -204,7 +204,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	// Simulate an optimize_pause RPC that returned early after sync_rootfs timed out
 	// while a straggler syscall goroutine is still tracked by bgWG.
 	stragglerStarted, releaseStraggler := make(chan struct{}), make(chan struct{})
-	s.optimizePauseFn = func(_ PauseOptimizeOptions, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, _ uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -265,7 +265,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	// Barrier timeout returns explicit error and releases freezePending cleanly.
 	started2, release2 := make(chan struct{}), make(chan struct{})
 	s.optimizeBarrierTimeout = 30 * time.Millisecond
-	s.optimizePauseFn = func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
 		close(started2)
 		<-release2
 		return optimizePauseResult{}, nil
@@ -289,7 +289,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 		t.Fatalf("blocked error = %q", resp.Error)
 	}
 	s.endVolumeFreezeBarrier()
-	s.optimizePauseFn = func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
 		return optimizePauseResult{MemoryBefore: &GuestMemoryStats{MemFreeKiB: 1}, MemoryAfter: &GuestMemoryStats{MemFreeKiB: 2}}, nil
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "" {

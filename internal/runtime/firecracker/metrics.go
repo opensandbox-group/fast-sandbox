@@ -21,7 +21,7 @@ var (
 	pauseOptimizeDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "fast_sandbox_pause_optimize_duration_seconds",
 		Help:    "Duration of pre-pause checkpoint optimization phases in seconds.",
-		Buckets: prometheus.ExponentialBuckets(0.005, 2, 11),
+		Buckets: prometheus.ExponentialBuckets(0.005, 2, 12),
 	}, []string{"phase"})
 
 	pauseOptimizeStepDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{

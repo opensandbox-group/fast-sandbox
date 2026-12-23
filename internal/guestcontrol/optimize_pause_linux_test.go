@@ -19,7 +19,7 @@ func TestOptimizePauseRejectedWhileVolumesFrozen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	s.optimizePauseFn = func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
 		return optimizePauseResult{
 			MemoryBefore: &GuestMemoryStats{MemFreeKiB: 10},
 			MemoryAfter:  &GuestMemoryStats{MemFreeKiB: 20},
@@ -251,7 +251,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 			}
 			return nil
 		}
-		res, err := runOptimizePauseWithOps(ops, wf, defaultPauseOptimizeOptions(), &bgWG)
+		res, err := runOptimizePauseWithOps(ops, wf, defaultPauseOptimizeOptions(), wf.currentThawEpoch(), &bgWG)
 		bgWG.Wait()
 		if err != nil || !res.WorkloadsFrozen || res.FrozenCgroup != wl || res.FPRFlushed || res.HasStraggler {
 			t.Fatalf("unexpected res=%+v err=%v", res, err)
@@ -286,7 +286,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 		opts := defaultPauseOptimizeOptions()
 		opts.IsDiffSnapshot = true
 		opts.CompactMemoryMs = 0
-		res, err := runOptimizePauseWithOps(ops, wf, opts, nil)
+		res, err := runOptimizePauseWithOps(ops, wf, opts, wf.currentThawEpoch(), nil)
 		if err != nil || !res.UnsafeKernel || res.WorkloadsFrozen || len(res.Steps) != 0 || mutated {
 			t.Fatalf("unexpected unsafe kernel result=%+v err=%v mutated=%v", res, err, mutated)
 		}
@@ -313,7 +313,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 			return nil
 		}
 		opts := PauseOptimizeOptions{FreezeWorkloadsMs: 15, FreezeLeaseMs: 5000, SyncRootfsMs: 500, DropCachesMs: 500, CompactMemoryMs: 0}
-		res, err := runOptimizePauseWithOps(ops, wf, opts, &bgWG)
+		res, err := runOptimizePauseWithOps(ops, wf, opts, wf.currentThawEpoch(), &bgWG)
 		bgWG.Wait()
 		if err != nil || res.WorkloadsFrozen {
 			t.Fatalf("expected rolled-back freeze, res=%+v err=%v", res, err)
@@ -337,7 +337,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 		ops.syncRoot = func() error { <-releaseSync; return nil }
 		ops.writeFile = func(string, []byte) error { return nil }
 		opts := PauseOptimizeOptions{FreezeWorkloadsMs: 500, SyncRootfsMs: 15, DropCachesMs: 500, CompactMemoryMs: 500}
-		res, err := runOptimizePauseWithOps(ops, wf, opts, &bgWG)
+		res, err := runOptimizePauseWithOps(ops, wf, opts, wf.currentThawEpoch(), &bgWG)
 		if err != nil || !res.HasStraggler || !res.FPRFlushed {
 			t.Fatalf("unexpected sync-timeout res=%+v err=%v", res, err)
 		}
@@ -368,7 +368,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 			return nil
 		}
 		opts := PauseOptimizeOptions{SyncRootfsMs: 500, DropCachesMs: 500, CompactMemoryMs: 500}
-		res, err := runOptimizePauseWithOps(ops, wf, opts, &bgWG)
+		res, err := runOptimizePauseWithOps(ops, wf, opts, wf.currentThawEpoch(), &bgWG)
 		bgWG.Wait()
 		if err != nil || compactCalled || res.FPRFlushed {
 			t.Fatalf("unexpected drop-error res=%+v err=%v compactCalled=%v", res, err, compactCalled)
@@ -391,7 +391,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 			}
 			return nil
 		}
-		gen1, err := wf.freeze("/cg/wl1", 25*time.Millisecond, writeFn)
+		gen1, err := wf.freeze("/cg/wl1", 25*time.Millisecond, wf.currentThawEpoch(), writeFn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -403,7 +403,7 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Fatal("auto-thaw safety lease did not fire")
 		}
-		gen2, err := wf.freeze("/cg/wl2", time.Hour, writeFn)
+		gen2, err := wf.freeze("/cg/wl2", time.Hour, wf.currentThawEpoch(), writeFn)
 		if err != nil || gen2 <= gen1 {
 			t.Fatalf("second freeze failed: gen2=%d err=%v", gen2, err)
 		}
@@ -413,6 +413,110 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 		}
 		if err := wf.unfreeze(); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("concurrent_unfreeze_before_freeze_supersedes_late_cgroup_freeze", func(t *testing.T) {
+		cgRoot, wl := setupCgroup(t, "populated 1\nfrozen 1\n")
+		m, _ := fixture(t)
+		s, err := NewService(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		step0Entered, releaseStep0 := make(chan struct{}), make(chan struct{})
+		wroteFreeze := false
+		ops := newTestOps(cgRoot, true, map[string][]byte{procSelfCgroupPath: []byte("0::/fsb-system\n")})
+		baseRead := ops.readFile
+		ops.readFile = func(path string) ([]byte, error) {
+			if path == procMeminfoPath {
+				select {
+				case <-step0Entered:
+				default:
+					close(step0Entered)
+					<-releaseStep0
+				}
+				return memBefore, nil
+			}
+			return baseRead(path)
+		}
+		ops.syncRoot = func() error { return nil }
+		ops.writeFile = func(path string, data []byte) error {
+			if path == filepath.Join(wl, "cgroup.freeze") && string(data) == "1" {
+				wroteFreeze = true
+			}
+			if path == sysfsPageReportingFlushPath {
+				return os.ErrNotExist
+			}
+			return nil
+		}
+		s.optimizePauseFn = func(opts PauseOptimizeOptions, attemptEpoch uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePauseWithOps(ops, s.workloadFreeze, opts, attemptEpoch, bgWG)
+		}
+
+		optDone := make(chan Response, 1)
+		go func() {
+			optDone <- s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch})
+		}()
+		<-step0Entered
+
+		// Host thaw barrier arrives while optimize_pause is still in Step 0 before wf.freeze().
+		if resp := s.Handle(Request{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch}); resp.Error != "" {
+			t.Fatalf("unfreeze_workloads failed: %+v", resp)
+		}
+		close(releaseStep0)
+		optResp := <-optDone
+		if optResp.Error != "" || optResp.WorkloadsFrozen || wroteFreeze {
+			t.Fatalf("late freeze must be superseded: resp=%+v wroteFreeze=%v", optResp, wroteFreeze)
+		}
+		got := stepOutcomes(optResp.OptimizeSteps)
+		if got[OptimizeStepFreezeWorkloads] != OptimizeOutcomeError {
+			t.Fatalf("freeze_workloads outcome = %q, want error", got[OptimizeStepFreezeWorkloads])
+		}
+	})
+
+	t.Run("failed_prior_thaw_preserved_on_reentrant_freeze_failure", func(t *testing.T) {
+		wf := newWorkloadFreezeState()
+		defer wf.close()
+
+		var failThaw bool
+		var mu sync.Mutex
+		var writes []string
+		writeFn := func(path string, data []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			writes = append(writes, path+"="+string(data))
+			if string(data) == "0" && failThaw {
+				return errors.New("injected thaw failure")
+			}
+			return nil
+		}
+
+		if _, err := wf.freeze("/cg/wl1", time.Hour, wf.currentThawEpoch(), writeFn); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		failThaw = true
+		mu.Unlock()
+		if err := wf.unfreeze(); err == nil {
+			t.Fatal("expected thaw failure")
+		}
+		// Re-entering freeze while prior thaw is failing must keep /cg/wl1 tracked and retryable.
+		if _, err := wf.freeze("/cg/wl2", time.Hour, wf.currentThawEpoch(), writeFn); err == nil {
+			t.Fatal("expected reentrant freeze to fail when prior cgroup cannot thaw")
+		}
+		mu.Lock()
+		failThaw = false
+		mu.Unlock()
+		if err := wf.unfreeze(); err != nil {
+			t.Fatalf("subsequent unfreeze failed: %v", err)
+		}
+		mu.Lock()
+		last := writes[len(writes)-1]
+		mu.Unlock()
+		if last != filepath.Join("/cg/wl1", "cgroup.freeze")+"=0" {
+			t.Fatalf("last write = %q, want thaw of original /cg/wl1", last)
 		}
 	})
 }

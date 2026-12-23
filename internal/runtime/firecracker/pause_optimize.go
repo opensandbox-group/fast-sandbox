@@ -28,6 +28,7 @@ const (
 	pauseOptimizeOutcomeSkippedNoFPR       = "skipped_no_fpr"
 	pauseOptimizeOutcomeSkippedUnsupported = "skipped_unsupported"
 	pauseOptimizeOutcomeGuestError         = "guest_error"
+	pauseOptimizeLabelOther                = "other"
 
 	pauseOptimizeMinHostRSSBytes     uint64  = 256 << 20
 	pauseOptimizeMinGuestFreedBytes  uint64  = 64 << 20
@@ -68,12 +69,9 @@ func (e *VMMEngine) pauseOptimizeOps() pauseOptimizeHooks {
 	h := pauseOptimizeHooks{
 		guestRPCTimeout: pauseOptimizeGuestRPCTimeout,
 		readVMMRSS:      readProcStatmRSSBytes,
-		resolveGuest: func(ctx context.Context, pid int, gc *artifacts.VMGuestControl, client *Client) (pauseOptimizeGuestCaller, error) {
-			return resolveCaptureGuestByPID(ctx, pid, gc, client)
-		},
-		loadManifest: resumeSourceManifest,
-		now:          time.Now,
-		sleep:        sleepContext,
+		loadManifest:    resumeSourceManifest,
+		now:             time.Now,
+		sleep:           sleepContext,
 	}
 	if o := e.cfg.PauseOptimizeHooks; o != nil {
 		if o.guestRPCTimeout > 0 {
@@ -93,6 +91,19 @@ func (e *VMMEngine) pauseOptimizeOps() pauseOptimizeHooks {
 		}
 		if o.sleep != nil {
 			h.sleep = o.sleep
+		}
+	}
+	if h.resolveGuest == nil {
+		// resolveCaptureGuestByPID defaults guestcontrol.Client.Timeout to 2s,
+		// which would silently truncate our 2.5s guestRPCTimeout inside Client.Call.
+		rpcTimeout := h.guestRPCTimeout
+		h.resolveGuest = func(ctx context.Context, pid int, gc *artifacts.VMGuestControl, client *Client) (pauseOptimizeGuestCaller, error) {
+			guest, err := resolveCaptureGuestByPID(ctx, pid, gc, client)
+			if err != nil {
+				return nil, err
+			}
+			guest.Timeout = rpcTimeout
+			return guest, nil
 		}
 	}
 	return h
@@ -275,11 +286,12 @@ func (e *VMMEngine) runPauseOptimize(
 	if !resp.WorkloadsFrozen {
 		mayBeFrozen = false
 	}
+	sanitizedSteps := sanitizeOptimizeSteps(resp.OptimizeSteps)
 	tel.workloadsFrozen = resp.WorkloadsFrozen
-	tel.frozenCgroup = resp.FrozenCgroup
+	tel.frozenCgroup = sanitizeFrozenCgroup(resp.FrozenCgroup)
 	tel.fprFlushed = resp.FPRFlushed
-	tel.steps = resp.OptimizeSteps
-	recordPauseOptimizeStepMetrics(resp.OptimizeSteps, resp.WorkloadsFrozen)
+	tel.steps = sanitizedSteps
+	recordPauseOptimizeStepMetrics(sanitizedSteps, resp.WorkloadsFrozen)
 
 	if resp.MemoryBefore != nil {
 		tel.guestCachedBeforeMiB = resp.MemoryBefore.CachedKiB >> 10
@@ -304,13 +316,88 @@ func (e *VMMEngine) runPauseOptimize(
 	return tel
 }
 
+// sanitizeOptimizeSteps bounds untrusted guest-reported steps to the closed
+// OSEP-0039 step and outcome enums so a malicious guest cannot cause Prometheus
+// or OTel label cardinality explosion.
+func sanitizeOptimizeSteps(raw []guestcontrol.OptimizeStepResult) []guestcontrol.OptimizeStepResult {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]guestcontrol.OptimizeStepResult, 0, min(len(raw), 6))
+	seen := make(map[string]struct{}, 6)
+	for _, s := range raw {
+		if !isKnownOptimizeStep(s.Step) {
+			continue
+		}
+		if _, dup := seen[s.Step]; dup {
+			continue
+		}
+		seen[s.Step] = struct{}{}
+		dur := max(0, s.DurationMs)
+		out = append(out, guestcontrol.OptimizeStepResult{
+			Step:       s.Step,
+			Outcome:    normalizeOptimizeOutcome(s.Outcome),
+			DurationMs: dur,
+		})
+	}
+	return out
+}
+
+func isKnownOptimizeStep(step string) bool {
+	switch step {
+	case guestcontrol.OptimizeStepFreezeWorkloads,
+		guestcontrol.OptimizeStepSyncRootfs,
+		guestcontrol.OptimizeStepTrimRootfs,
+		guestcontrol.OptimizeStepDropCaches,
+		guestcontrol.OptimizeStepCompactMemory,
+		guestcontrol.OptimizeStepFlushFPR:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeOptimizeOutcome(outcome string) string {
+	switch outcome {
+	case guestcontrol.OptimizeOutcomeOK,
+		guestcontrol.OptimizeOutcomeSkippedDisabled,
+		guestcontrol.OptimizeOutcomeSkippedNoCgroup,
+		guestcontrol.OptimizeOutcomeSkippedUnsupported,
+		guestcontrol.OptimizeOutcomeTimedOut,
+		guestcontrol.OptimizeOutcomeError:
+		return outcome
+	default:
+		return pauseOptimizeLabelOther
+	}
+}
+
+func sanitizeFrozenCgroup(path string) string {
+	switch path {
+	case "",
+		"/sys/fs/cgroup/fsb-workload/opensandbox-workload",
+		"/sys/fs/cgroup/opensandbox-workload",
+		"/sys/fs/cgroup/fsb-workload":
+		return path
+	default:
+		return pauseOptimizeLabelOther
+	}
+}
+
 func recordPauseOptimizeStepMetrics(steps []guestcontrol.OptimizeStepResult, workloadsFrozen bool) {
 	for _, step := range steps {
 		pauseOptimizeStepDurationSeconds.WithLabelValues(step.Step, step.Outcome).Observe(float64(step.DurationMs) / 1000.0)
 		if step.Step == guestcontrol.OptimizeStepFreezeWorkloads {
-			freezeLabel := step.Outcome
-			if step.Outcome == guestcontrol.OptimizeOutcomeOK && workloadsFrozen {
-				freezeLabel = "frozen"
+			freezeLabel := pauseOptimizeLabelOther
+			switch step.Outcome {
+			case guestcontrol.OptimizeOutcomeOK:
+				if workloadsFrozen {
+					freezeLabel = "frozen"
+				}
+			case guestcontrol.OptimizeOutcomeSkippedNoCgroup,
+				guestcontrol.OptimizeOutcomeSkippedDisabled,
+				guestcontrol.OptimizeOutcomeTimedOut,
+				guestcontrol.OptimizeOutcomeError:
+				freezeLabel = step.Outcome
 			}
 			pauseOptimizeWorkloadFreezeTotal.WithLabelValues(freezeLabel).Inc()
 		}

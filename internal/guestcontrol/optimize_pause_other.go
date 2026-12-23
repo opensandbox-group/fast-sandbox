@@ -11,10 +11,11 @@ var errOptimizePauseUnsupported = errors.New("guest pause optimization is unsupp
 
 type workloadFreezeState struct{}
 
-func newWorkloadFreezeState() *workloadFreezeState { return &workloadFreezeState{} }
-func (*workloadFreezeState) unfreeze() error       { return nil }
-func (*workloadFreezeState) close()                {}
+func newWorkloadFreezeState() *workloadFreezeState    { return &workloadFreezeState{} }
+func (*workloadFreezeState) currentThawEpoch() uint64 { return 0 }
+func (*workloadFreezeState) unfreeze() error          { return nil }
+func (*workloadFreezeState) close()                   {}
 
-func runOptimizePause(*workloadFreezeState, PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error) {
+func runOptimizePause(*workloadFreezeState, PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
 	return optimizePauseResult{}, errOptimizePauseUnsupported
 }

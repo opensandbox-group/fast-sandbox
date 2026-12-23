@@ -3,11 +3,15 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
@@ -526,4 +530,101 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 		require.Zero(t, cloneCalls)
 		require.Equal(t, vmRunning, server.currentState())
 	})
+}
+
+func TestPauseOptimizeDefaultResolveGuestUsesGuestRPCTimeout(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "fc-api.sock")
+	ln, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/vm/config" {
+				_, _ = w.Write([]byte(`{"vsock":{"uds_path":"/run/vsock.sock"}}`))
+				return
+			}
+			http.NotFound(w, r)
+		}),
+		ReadHeaderTimeout: time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	client := NewClient(sock)
+	defer client.Close()
+	gc := &artifacts.VMGuestControl{Port: 1234}
+
+	eng := NewVMMEngine(VMMEngineConfig{Config: runtimecatalog.FirecrackerConfig{StateRoot: t.TempDir()}})
+	caller, err := eng.pauseOptimizeOps().resolveGuest(t.Context(), 4242, gc, client)
+	require.NoError(t, err)
+	gcClient, ok := caller.(guestcontrol.Client)
+	require.True(t, ok)
+	require.Equal(t, pauseOptimizeGuestRPCTimeout, gcClient.Timeout, "default resolveGuest must not truncate to resolveCaptureGuestByPID's 2s timeout")
+
+	customTimeout := 3200 * time.Millisecond
+	engCustom := NewVMMEngine(VMMEngineConfig{
+		Config:             runtimecatalog.FirecrackerConfig{StateRoot: t.TempDir()},
+		PauseOptimizeHooks: &pauseOptimizeHooks{guestRPCTimeout: customTimeout},
+	})
+	caller, err = engCustom.pauseOptimizeOps().resolveGuest(t.Context(), 4242, gc, client)
+	require.NoError(t, err)
+	gcClient, ok = caller.(guestcontrol.Client)
+	require.True(t, ok)
+	require.Equal(t, customTimeout, gcClient.Timeout)
+}
+
+func TestPauseOptimizeSanitizesUntrustedGuestStepsAndBucketsCoverTail(t *testing.T) {
+	malicious := make([]guestcontrol.OptimizeStepResult, 0, 64)
+	for i := range 50 {
+		malicious = append(malicious, guestcontrol.OptimizeStepResult{
+			Step:       fmt.Sprintf("evil_step_%d", i),
+			Outcome:    fmt.Sprintf("evil_outcome_%d", i),
+			DurationMs: 10,
+		})
+	}
+	malicious = append(malicious,
+		guestcontrol.OptimizeStepResult{Step: guestcontrol.OptimizeStepFreezeWorkloads, Outcome: "forged_outcome", DurationMs: -5},
+		guestcontrol.OptimizeStepResult{Step: guestcontrol.OptimizeStepFreezeWorkloads, Outcome: guestcontrol.OptimizeOutcomeOK, DurationMs: 99},
+		guestcontrol.OptimizeStepResult{Step: guestcontrol.OptimizeStepDropCaches, Outcome: guestcontrol.OptimizeOutcomeOK, DurationMs: 42},
+	)
+
+	sanitized := sanitizeOptimizeSteps(malicious)
+	require.Len(t, sanitized, 2, "unknown steps and duplicate steps must be dropped")
+	require.Equal(t, guestcontrol.OptimizeStepFreezeWorkloads, sanitized[0].Step)
+	require.Equal(t, pauseOptimizeLabelOther, sanitized[0].Outcome)
+	require.Equal(t, int64(0), sanitized[0].DurationMs)
+	require.Equal(t, guestcontrol.OptimizeStepDropCaches, sanitized[1].Step)
+	require.Equal(t, guestcontrol.OptimizeOutcomeOK, sanitized[1].Outcome)
+
+	require.Equal(t, "/sys/fs/cgroup/fsb-workload", sanitizeFrozenCgroup("/sys/fs/cgroup/fsb-workload"))
+	require.Equal(t, "", sanitizeFrozenCgroup(""))
+	require.Equal(t, pauseOptimizeLabelOther, sanitizeFrozenCgroup("/sys/fs/cgroup/attacker-random-uuid"))
+
+	// Record sanitized steps and verify Prometheus registry rejects attacker labels
+	// and pauseOptimizeDurationSeconds finite buckets cover > 7.25s tail latency.
+	recordPauseOptimizeStepMetrics(sanitized, true)
+	pauseOptimizeDurationSeconds.WithLabelValues("total").Observe(7.5)
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var maxFiniteBucket float64
+	for _, mf := range families {
+		switch mf.GetName() {
+		case "fast_sandbox_pause_optimize_step_duration_seconds":
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					require.NotContains(t, lp.GetValue(), "evil_")
+					require.NotEqual(t, "forged_outcome", lp.GetValue())
+				}
+			}
+		case "fast_sandbox_pause_optimize_duration_seconds":
+			for _, m := range mf.GetMetric() {
+				for _, b := range m.GetHistogram().GetBucket() {
+					if ub := b.GetUpperBound(); ub < 1e9 && ub > maxFiniteBucket {
+						maxFiniteBucket = ub
+					}
+				}
+			}
+		}
+	}
+	require.GreaterOrEqual(t, maxFiniteBucket, 10.0, "duration histogram must cover ~6s total and ~7.25s thaw lease tail")
 }

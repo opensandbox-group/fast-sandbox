@@ -172,7 +172,7 @@ type Service struct {
 	optimizeMu             sync.Mutex
 	optimizeDone           chan struct{}
 	freezePending          int
-	optimizePauseFn        func(PauseOptimizeOptions, *sync.WaitGroup) (optimizePauseResult, error)
+	optimizePauseFn        func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error)
 	unfreezeWorkloadsFn    func() error
 	optimizeBarrierTimeout time.Duration
 }
@@ -196,8 +196,8 @@ func NewService(manager *Manager) (*Service, error) {
 		helperVersion:  version,
 		volumes:        newVolumeState(),
 		workloadFreeze: wf,
-		optimizePauseFn: func(opts PauseOptimizeOptions, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
-			return runOptimizePause(wf, opts, bgWG)
+		optimizePauseFn: func(opts PauseOptimizeOptions, attemptEpoch uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(wf, opts, attemptEpoch, bgWG)
 		},
 		optimizeBarrierTimeout: defaultOptimizeBarrierTimeout,
 	}, nil
@@ -493,13 +493,21 @@ func (s *Service) handleOptimizePauseRequest(r Request) Response {
 		s.releaseOptimizeDone(done)
 	}()
 
+	// Snapshot thawEpoch before running Step 0/Step 1 so an unfreeze_workloads
+	// arriving while optimize_pause is still pre-freezing supersedes wf.freeze()
+	// and prevents late cgroup.freeze=1 writes after the host's thaw barrier.
+	var attemptEpoch uint64
+	if s.workloadFreeze != nil {
+		attemptEpoch = s.workloadFreeze.currentThawEpoch()
+	}
+
 	fn := s.optimizePauseFn
 	if fn == nil {
-		fn = func(o PauseOptimizeOptions, wg *sync.WaitGroup) (optimizePauseResult, error) {
-			return runOptimizePause(s.workloadFreeze, o, wg)
+		fn = func(o PauseOptimizeOptions, epoch uint64, wg *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(s.workloadFreeze, o, epoch, wg)
 		}
 	}
-	res, runErr := fn(opts, &bgWG)
+	res, runErr := fn(opts, attemptEpoch, &bgWG)
 	asyncRelease = res.HasStraggler
 	if runErr != nil {
 		return fail(runErr.Error())
