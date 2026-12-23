@@ -203,13 +203,42 @@ func waitBlockDeviceReleased(ctx context.Context, device string) error {
 	}
 }
 
-// unmountReleased unmounts mountPoint and waits until device is no longer
-// referenced by any mount namespace, so the caller may detach or reuse it.
-func unmountReleased(ctx context.Context, device, mountPoint string) error {
-	if err := unmount(mountPoint); err != nil {
+// writableMount is a read-write ext4 mount whose device must stay attached
+// until every mount namespace has dropped its superblock.
+type writableMount struct {
+	device     string
+	mountPoint string
+	released   bool
+}
+
+// mountWritable mounts device and registers a rollback step that also goes
+// through the release barrier. Rollback keys on released rather than
+// isMounted: once the local umount succeeds the mount point looks free even
+// while a cloned namespace still pins the device, and detaching it then would
+// reintroduce the deferred ext4_put_super write.
+func mountWritable(device, mountPoint string, mount func(string, string) error, undo *rollback) (*writableMount, error) {
+	if err := mount(device, mountPoint); err != nil {
+		return nil, err
+	}
+	m := &writableMount{device: device, mountPoint: mountPoint}
+	undo.push("mount "+mountPoint, func() error { return m.release(context.Background()) })
+	return m, nil
+}
+
+// release unmounts and waits until the device is no longer referenced by any
+// mount namespace, so the caller may detach or reuse it.
+func (m *writableMount) release(ctx context.Context) error {
+	if m.released {
+		return nil
+	}
+	if err := unmount(m.mountPoint); err != nil {
 		return err
 	}
-	return waitDeviceReleased(ctx, device)
+	if err := waitDeviceReleased(ctx, m.device); err != nil {
+		return err
+	}
+	m.released = true
+	return nil
 }
 
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an

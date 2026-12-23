@@ -10,15 +10,15 @@ import (
 
 // injectDirectory copies only regular files, confining guest writes with os.Root.
 func injectDirectory(ctx context.Context, device, mountPoint, source string, undo *rollback) error {
-	if err := mountReadWrite(device, mountPoint); err != nil {
+	mounted, err := mountWritable(device, mountPoint, mountReadWrite, undo)
+	if err != nil {
 		return err
 	}
-	undo.push("mount "+mountPoint, func() error { return unmount(mountPoint) })
 	if err := copyInjection(mountPoint, source); err != nil {
 		return err
 	}
 	syncFilesystem(mountPoint)
-	return unmountReleased(ctx, device, mountPoint)
+	return mounted.release(ctx)
 }
 
 func copyInjection(mountPoint, source string) error {

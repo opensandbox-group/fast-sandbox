@@ -64,15 +64,15 @@ exec /usr/local/bin/redis-server --protected-mode no
 // becomes part of the committed rootfs upper layer. The mount joins the
 // rollback so the device is never detached while still mounted.
 func injectInitScript(ctx context.Context, rootfsDevPath, mountPoint, initPath string, script []byte, undo *rollback) error {
-	if err := mountReadWrite(rootfsDevPath, mountPoint); err != nil {
+	mounted, err := mountWritable(rootfsDevPath, mountPoint, mountReadWrite, undo)
+	if err != nil {
 		return err
 	}
-	undo.push("mount "+mountPoint, func() error { return unmount(mountPoint) })
 	if err := writeGuestFile(mountPoint, initPath, script, 0o755); err != nil {
 		return err
 	}
 	syncFilesystem(mountPoint)
-	return unmountReleased(ctx, rootfsDevPath, mountPoint)
+	return mounted.release(ctx)
 }
 
 // validateInitPath requires a clean absolute guest path that can be passed
