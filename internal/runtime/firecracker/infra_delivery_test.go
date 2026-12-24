@@ -242,6 +242,25 @@ func TestGuestInfraDelivererDoesNotMountWithoutLoopDevice(t *testing.T) {
 	}
 }
 
+func TestGuestInfraDelivererDetachesLoopDeviceWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := &infraRunner{}
+	runner.onRun = func(runCtx context.Context, command string, _ []string) error {
+		cancel()
+		if command == "losetup" {
+			require.NoError(t, runCtx.Err(), "a killed losetup may leave the image attached")
+		}
+		return runCtx.Err()
+	}
+	deliverer, _, mp := newTestDeliverer(t, runner)
+
+	err := deliverer.Deliver(ctx, "/rootfs.img", fastletinfra.PreparedInstance{Mounts: infraMounts(t)}, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Contains(t, runner.commands, "losetup --detach "+runner.loopDevice)
+	require.False(t, isFileOpen(t, runner.loopDevice))
+	require.NoDirExists(t, mp)
+}
+
 func TestGuestInfraDelivererCleansUpAfterMountFailure(t *testing.T) {
 	runner := &infraRunner{failOn: "mount "}
 	deliverer, _, mp := newTestDeliverer(t, runner)

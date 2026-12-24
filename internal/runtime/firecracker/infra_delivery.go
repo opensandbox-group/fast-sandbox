@@ -142,6 +142,8 @@ func (d *GuestInfraDeliverer) attachLoopDevice(ctx context.Context, imagePath st
 	if err := ensureLoops(); err != nil {
 		return nil, fmt.Errorf("prepare loop devices for Infra delivery: %w", err)
 	}
+	// Killing losetup on cancellation could leave the image attached for good.
+	ctx = context.WithoutCancel(ctx)
 	output, err := d.runner.Run(ctx, "losetup", "--find", "--show", "--nooverlap", imagePath)
 	if err != nil {
 		return nil, fmt.Errorf("attach guest rootfs to a loop device: %w", err)
@@ -150,7 +152,7 @@ func (d *GuestInfraDeliverer) attachLoopDevice(ctx context.Context, imagePath st
 	loop, openErr := os.Open(device)
 	// Detaching a loop device that is in use takes effect on its last close, so
 	// the kernel also cleans up if Fastlet dies during the delivery.
-	_, detachErr := d.runner.Run(context.WithoutCancel(ctx), "losetup", "--detach", device)
+	_, detachErr := d.runner.Run(ctx, "losetup", "--detach", device)
 	if err := errors.Join(openErr, detachErr); err != nil {
 		if loop != nil {
 			_ = loop.Close()
