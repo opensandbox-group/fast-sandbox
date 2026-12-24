@@ -9,7 +9,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -168,4 +170,101 @@ func TestPublishRouteProxyFailureRevokesAndNotifies(t *testing.T) {
 	default:
 		t.Fatal("expected RouteUnavailableNotify signal when proxy route readiness is revoked")
 	}
+}
+
+func TestReconcileProxyRoutesPreservesCompletionAndDataPlaneHook(t *testing.T) {
+	caller := newOverlapActionCaller()
+	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
+		Name:           "egress",
+		TargetHTTPPort: 18080,
+		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookDataPlaneReady},
+	}}, caller)
+
+	runtime := newAdmissionRuntime()
+	runtime.allocation = fastletapi.RuntimeAllocation{Network: testOverlapNetwork()}
+	// Keep ApplyRoute failing so the background data-plane worker cannot race
+	// and complete the sandbox; only ReconcileProxyRoutes (via ReconcileRoutes)
+	// can heal it.
+	publisher := &admissionRoutePublisher{applyError: errors.New("proxy temporarily unavailable")}
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+
+	req := overlapCreateRequest("sandbox-self-heal-actions", []fastletapi.ActionBindingInput{
+		{Handler: "egress", Input: `{"default":"deny"}`},
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, createErr := manager.CreateSandbox(t.Context(), req)
+		done <- createErr
+	}()
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		meta := manager.sandboxes["sandbox-self-heal-actions"]
+		return meta != nil && meta.Phase == sandboxStateRouteUnavailable && !manager.routeReady
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
+
+	select {
+	case hook := <-caller.hookEntered:
+		require.Equal(t, actionapi.LifecycleHookDataPlaneReady, hook)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected DataPlaneReady hook to run when self-healing proxy routes")
+	}
+
+	select {
+	case createErr := <-done:
+		require.NoError(t, createErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("CreateSandbox(READY) timed out instead of waking after ReconcileProxyRoutes")
+	}
+
+	manager.mu.RLock()
+	phase := manager.sandboxes["sandbox-self-heal-actions"].Phase
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateRunning, phase)
+	require.True(t, manager.RouteReady())
+}
+
+func TestReconcileProxyRoutesSignalsReadinessWithoutActions(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	// Keep ApplyRoute failing so only ReconcileProxyRoutes can complete readiness.
+	publisher := &admissionRoutePublisher{applyError: errors.New("proxy temporarily unavailable")}
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+
+	req := overlapCreateRequest("sandbox-self-heal-ready", nil)
+	done := make(chan error, 1)
+	go func() {
+		_, createErr := manager.CreateSandbox(t.Context(), req)
+		done <- createErr
+	}()
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		meta := manager.sandboxes["sandbox-self-heal-ready"]
+		return meta != nil && meta.Phase == sandboxStateRouteUnavailable && !manager.routeReady
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
+
+	select {
+	case createErr := <-done:
+		require.NoError(t, createErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("CreateSandbox(READY) timed out instead of waking after ReconcileProxyRoutes")
+	}
+
+	manager.mu.RLock()
+	phase := manager.sandboxes["sandbox-self-heal-ready"].Phase
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateRunning, phase)
+	require.True(t, manager.RouteReady())
 }

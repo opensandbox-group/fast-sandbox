@@ -10,6 +10,7 @@ import (
 	"k8s.io/klog/v2"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -23,7 +24,12 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		return nil
 	}
 	m.routeMu.Lock()
-	defer m.routeMu.Unlock()
+	routeLocked := true
+	defer func() {
+		if routeLocked {
+			m.routeMu.Unlock()
+		}
+	}()
 	m.mu.RLock()
 	metadata := make([]SandboxMetadata, 0, len(m.sandboxes))
 	owners := make([]*SandboxMetadata, 0, len(m.sandboxes))
@@ -85,14 +91,44 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		m.MarkProxyRouteUnavailable()
 		return err
 	}
+	var completed []*SandboxMetadata
+	var completedWithActions []bool
 	m.mu.Lock()
+	readinessChanged := !m.routeReady
 	for _, sandbox := range publishedOwners {
-		if m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
-			sandbox.Phase = sandboxStateRunning
+		uid := sandbox.Config.Identity.SandboxUID
+		if m.sandboxes[uid] == sandbox && m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
+			hasActions := len(sandbox.ActionBindingStatuses) > 0
+			if !hasActions {
+				sandbox.Phase = sandboxStateRunning
+				m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
+				klog.InfoS("sandbox data plane ready; route published", "sandboxID", uid)
+				readinessChanged = true
+			} else {
+				sandbox.Phase = sandboxStatePublishingRoute
+			}
+			completed = append(completed, sandbox)
+			completedWithActions = append(completedWithActions, hasActions)
 		}
 	}
 	m.routeReady = true
+	if readinessChanged {
+		m.signalReadinessChangedLocked()
+	}
 	m.mu.Unlock()
+	m.routeMu.Unlock()
+	routeLocked = false
+	for i, sandbox := range completed {
+		hookCtx, cancel := context.WithTimeout(
+			observability.WithIdentity(context.WithoutCancel(ctx), runtimeIdentity(sandbox.Config.Identity)),
+			5*time.Second,
+		)
+		m.recordActionHook(hookCtx, sandbox, actionapi.LifecycleHookDataPlaneReady, 2)
+		cancel()
+		if completedWithActions[i] {
+			m.promoteDataPlaneReadyActions(sandbox)
+		}
+	}
 	return nil
 }
 
