@@ -521,7 +521,7 @@ func (l *Loop) probeInitialCandidate(
 		}
 		return false
 	}
-	settled, ok := l.probeOneResult(sweepCtx, info, probeTimeout, 1)
+	settled, ok := l.probeOneResult(sweepCtx, info.HeartbeatTarget(), probeTimeout, 1)
 	<-semaphore
 
 	if !ok {
@@ -577,7 +577,7 @@ func (l *Loop) probeRemaining(ctx context.Context, candidates []placement.Fastle
 				case <-ctx.Done():
 					return
 				}
-				settled, ok := l.probeOneResult(ctx, current, timeout, 1)
+				settled, ok := l.probeOneResult(ctx, current.HeartbeatTarget(), timeout, 1)
 				<-semaphore
 				if (!ok || !settled) && ctx.Err() == nil && !current.DrainRequested {
 					retryMu.Lock()
@@ -595,12 +595,12 @@ func (l *Loop) syncOnce(ctx context.Context) {
 	timeout := l.effectiveRequestTimeout()
 	semaphore := l.ensureProbeSemaphore()
 	var group sync.WaitGroup
-	for _, info := range l.Registry.GetAllFastlets() {
-		if info.PodIP == "" {
+	for _, target := range l.Registry.HeartbeatTargets() {
+		if target.PodIP == "" {
 			continue
 		}
 		group.Add(1)
-		go func(info placement.FastletInfo) {
+		go func(target placement.HeartbeatTarget) {
 			defer group.Done()
 			select {
 			case semaphore <- struct{}{}:
@@ -608,8 +608,8 @@ func (l *Loop) syncOnce(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
-			l.probeOne(ctx, info, timeout, 1)
-		}(info)
+			l.probeOne(ctx, target, timeout, 1)
+		}(target)
 	}
 	group.Wait()
 }
@@ -676,7 +676,7 @@ func (l *Loop) probeUntilSchedulable(ctx context.Context, observed placement.Fas
 			return
 		}
 		timeout := l.effectiveRequestTimeout()
-		settled := l.probeOne(ctx, current, timeout, attempt)
+		settled := l.probeOne(ctx, current.HeartbeatTarget(), timeout, attempt)
 		<-semaphore
 		if settled {
 			return
@@ -747,7 +747,7 @@ func (l *Loop) probeFencedNodeRuntimeOnce(ctx context.Context) {
 	var group sync.WaitGroup
 	for _, info := range targets {
 		group.Add(1)
-		go func(info placement.FastletInfo) {
+		go func(target placement.HeartbeatTarget) {
 			defer group.Done()
 			select {
 			case semaphore <- struct{}{}:
@@ -755,8 +755,8 @@ func (l *Loop) probeFencedNodeRuntimeOnce(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
-			l.probeOne(ctx, info, timeout, 1)
-		}(info)
+			l.probeOne(ctx, target, timeout, 1)
+		}(info.HeartbeatTarget())
 	}
 	group.Wait()
 }
@@ -767,35 +767,35 @@ func (l *Loop) probeFencedNodeRuntimeOnce(ctx context.Context) {
 // complete readiness observation — a full Fastlet may still be ineligible,
 // but positive capacity proves readiness initialization has converged and
 // steady-state polling can resume.
-func (l *Loop) probeOne(ctx context.Context, info placement.FastletInfo, timeout time.Duration, attempt int) bool {
-	settled, _ := l.probeOneResult(ctx, info, timeout, attempt)
+func (l *Loop) probeOne(ctx context.Context, target placement.HeartbeatTarget, timeout time.Duration, attempt int) bool {
+	settled, _ := l.probeOneResult(ctx, target, timeout, attempt)
 	return settled
 }
 
-func (l *Loop) probeOneResult(ctx context.Context, info placement.FastletInfo, timeout time.Duration, attempt int) (settled bool, ok bool) {
+func (l *Loop) probeOneResult(ctx context.Context, target placement.HeartbeatTarget, timeout time.Duration, attempt int) (settled bool, ok bool) {
 	logger := klog.Background().WithName("fastlet-heartbeat-loop")
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	heartbeat, err := l.FastletClient.Heartbeat(requestContext, info.PodIP, &fastletapi.HeartbeatRequest{
-		Cache: fastletapi.CacheCursor{Epoch: info.CacheEpoch, Revision: info.CacheRevision},
+	heartbeat, err := l.FastletClient.Heartbeat(requestContext, target.PodIP, &fastletapi.HeartbeatRequest{
+		Cache: target.Cache,
 	})
 	if err != nil {
 		// Suppress error-level noise when the caller's own context expired
 		// (shutdown or bounded initial sweep cutoff); real per-Fastlet failures
 		// keep the first failure loud and downgrade repeats.
 		if ctx.Err() != nil || attempt > 1 {
-			logger.V(2).Info("fastlet heartbeat failed", "pod", info.PodName, "podUID", info.PodUID, "consecutiveFailures", attempt, "err", err)
+			logger.V(2).Info("fastlet heartbeat failed", "pod", target.PodName, "podUID", target.PodUID, "consecutiveFailures", attempt, "err", err)
 		} else {
-			logger.Error(err, "Fastlet Heartbeat failed", "pod", info.PodName, "podUID", info.PodUID)
+			logger.Error(err, "Fastlet Heartbeat failed", "pod", target.PodName, "podUID", target.PodUID)
 		}
 		return false, false
 	}
-	if err := l.Registry.ApplyHeartbeat(info.ID, info.PodUID, heartbeat, time.Now()); err != nil {
+	if err := l.Registry.ApplyHeartbeat(target.ID, target.PodUID, heartbeat, time.Now()); err != nil {
 		if errors.Is(err, placement.ErrStaleHeartbeat) {
-			logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", info.PodName, "podUID", info.PodUID)
+			logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", target.PodName, "podUID", target.PodUID)
 			return false, false
 		}
-		logger.Error(err, "Reject Fastlet Heartbeat", "pod", info.PodName, "podUID", info.PodUID)
+		logger.Error(err, "Reject Fastlet Heartbeat", "pod", target.PodName, "podUID", target.PodUID)
 		return false, false
 	}
 	return heartbeat.Draining || (heartbeat.RuntimeReady && heartbeat.InfraReady && heartbeat.Admission.Capacity > 0), true
