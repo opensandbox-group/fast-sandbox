@@ -15,6 +15,7 @@ import (
 
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/hostmount"
 )
 
 const infraUnmountTimeout = 10 * time.Second
@@ -24,17 +25,21 @@ const infraUnmountTimeout = 10 * time.Second
 // later read-write mount, unlike non-journaled debugfs writes). It has no
 // VMM-driver state so DirectVM engines can share it directly.
 type GuestInfraDeliverer struct {
-	runner            fastletnetwork.CommandRunner
-	ensureLoopDevices func() error
-	mkTempDir         func() (string, error)
+	runner             fastletnetwork.CommandRunner
+	ensureLoopDevices  func() error
+	mkTempDir          func() (string, error)
+	syncFilesystem     func(mountpoint string) error
+	waitDeviceReleased func(ctx context.Context, device string) error
 }
 
 // NewGuestInfraDeliverer returns an offline guest Infra deliverer backed by runner.
 func NewGuestInfraDeliverer(runner fastletnetwork.CommandRunner) *GuestInfraDeliverer {
 	return &GuestInfraDeliverer{
-		runner:            runner,
-		ensureLoopDevices: ensureLoopDevices,
-		mkTempDir:         defaultInfraMountpoint,
+		runner:             runner,
+		ensureLoopDevices:  ensureLoopDevices,
+		mkTempDir:          defaultInfraMountpoint,
+		syncFilesystem:     hostmount.Sync,
+		waitDeviceReleased: hostmount.WaitReleased,
 	}
 }
 
@@ -66,18 +71,19 @@ func ensureLoopDevices() error {
 		if _, err := os.Stat(device.path); err == nil {
 			continue
 		}
-		// mknod must not fail the mount on read-only /dev: the mount below
-		// reports the authoritative error if a loop device is missing.
+		// mknod must not fail the delivery on read-only /dev: losetup reports
+		// the authoritative error if a loop device is missing.
 		_ = exec.Command("mknod", device.path, device.kind,
 			strconv.Itoa(device.major), strconv.Itoa(device.minor)).Run()
 	}
 	return nil
 }
 
-// Deliver mounts rootfsPath (directly for block devices, via loop mount for
+// Deliver mounts rootfsPath (directly for block devices, via a loop device for
 // file images) and copies every prepared Infra artifact into its guest
-// destination.
-func (d *GuestInfraDeliverer) Deliver(ctx context.Context, rootfsPath string, instance fastletinfra.PreparedInstance, blockDevice bool) (resultErr error) {
+// destination. It succeeds only once the copies are written back and the host
+// has let go of the device, so the caller may boot a guest from it.
+func (d *GuestInfraDeliverer) Deliver(ctx context.Context, rootfsPath string, instance fastletinfra.PreparedInstance, blockDevice bool) error {
 	if d == nil || d.runner == nil {
 		return fmt.Errorf("%w: command runner is required for Infra delivery", ErrInvalidConfig)
 	}
@@ -91,47 +97,30 @@ func (d *GuestInfraDeliverer) Deliver(ctx context.Context, rootfsPath string, in
 		ctx = context.Background()
 	}
 
+	device := rootfsPath
+	if !blockDevice {
+		loop, err := d.attachLoopDevice(ctx, rootfsPath)
+		if err != nil {
+			return err
+		}
+		defer loop.Close()
+		device = loop.Name()
+	}
+
 	mountpoint, err := d.createMountpoint()
 	if err != nil {
 		return err
 	}
-
-	mounted := false
-	keepMountpoint := false
-	defer func() {
-		if cleanupErr := d.cleanupMount(ctx, rootfsPath, mountpoint, blockDevice, mounted, keepMountpoint); cleanupErr != nil {
-			resultErr = errors.Join(resultErr, cleanupErr)
-		}
-	}()
-
-	args, err := d.mountArgs(rootfsPath, mountpoint, blockDevice)
-	if err != nil {
-		return err
-	}
-	if _, err := d.runner.Run(ctx, "mount", args...); err != nil {
+	if _, err := d.runner.Run(ctx, "mount", device, mountpoint); err != nil {
+		removeMountpoint(ctx, rootfsPath, mountpoint)
 		return fmt.Errorf("mount guest rootfs for Infra delivery: %w", err)
 	}
-	mounted = true
 
-	if err := d.copyMounts(ctx, rootfsPath, mountpoint, instance.Mounts, blockDevice); err != nil {
-		return err
+	err = d.copyMounts(ctx, rootfsPath, mountpoint, instance.Mounts, blockDevice)
+	if err == nil {
+		err = d.syncFilesystem(mountpoint)
 	}
-
-	if _, err := d.runner.Run(ctx, "umount", mountpoint); err != nil {
-		// If ctx is still active, unmount failed for a real host reason (e.g. EBUSY):
-		// retain mountpoint instead of retrying blindly or calling RemoveAll on a
-		// mounted guest filesystem. If ctx was canceled, let defer attempt one
-		// uncanceled unmount before deciding whether mountpoint is safe to remove.
-		if ctx.Err() == nil {
-			mounted = false
-			keepMountpoint = true
-			klog.FromContext(ctx).Error(err, "unmount guest rootfs failed after Infra delivery; retaining mountpoint to protect guest filesystem",
-				"rootfs", rootfsPath, "mountpoint", mountpoint, "blockDevice", blockDevice)
-		}
-		return fmt.Errorf("unmount guest rootfs after Infra delivery: %w", err)
-	}
-	mounted = false
-	return nil
+	return errors.Join(err, d.releaseMount(ctx, rootfsPath, device, mountpoint))
 }
 
 func (d *GuestInfraDeliverer) createMountpoint() (string, error) {
@@ -142,11 +131,10 @@ func (d *GuestInfraDeliverer) createMountpoint() (string, error) {
 	return mkTempDir()
 }
 
-func (d *GuestInfraDeliverer) mountArgs(rootfsPath, mountpoint string, blockDevice bool) ([]string, error) {
-	args := []string{rootfsPath, mountpoint}
-	if blockDevice {
-		return args, nil
-	}
+// attachLoopDevice attaches imagePath to a loop device that stays attached
+// until the returned file is closed. Holding it open keeps the kernel from
+// giving the device to another image while Deliver waits for its release.
+func (d *GuestInfraDeliverer) attachLoopDevice(ctx context.Context, imagePath string) (*os.File, error) {
 	ensureLoops := d.ensureLoopDevices
 	if ensureLoops == nil {
 		ensureLoops = ensureLoopDevices
@@ -154,7 +142,24 @@ func (d *GuestInfraDeliverer) mountArgs(rootfsPath, mountpoint string, blockDevi
 	if err := ensureLoops(); err != nil {
 		return nil, fmt.Errorf("prepare loop devices for Infra delivery: %w", err)
 	}
-	return append([]string{"-o", "loop"}, args...), nil
+	// Killing losetup on cancellation could leave the image attached for good.
+	ctx = context.WithoutCancel(ctx)
+	output, err := d.runner.Run(ctx, "losetup", "--find", "--show", "--nooverlap", imagePath)
+	if err != nil {
+		return nil, fmt.Errorf("attach guest rootfs to a loop device: %w", err)
+	}
+	device := strings.TrimSpace(string(output))
+	loop, openErr := os.Open(device)
+	// Detaching a loop device that is in use takes effect on its last close, so
+	// the kernel also cleans up if Fastlet dies during the delivery.
+	_, detachErr := d.runner.Run(ctx, "losetup", "--detach", device)
+	if err := errors.Join(openErr, detachErr); err != nil {
+		if loop != nil {
+			_ = loop.Close()
+		}
+		return nil, fmt.Errorf("hold loop device %q for Infra delivery: %w", device, err)
+	}
+	return loop, nil
 }
 
 func (d *GuestInfraDeliverer) copyMounts(ctx context.Context, rootfsPath, mountpoint string, mounts []fastletinfra.Mount, blockDevice bool) error {
@@ -184,24 +189,31 @@ func (d *GuestInfraDeliverer) copyMounts(ctx context.Context, rootfsPath, mountp
 	return nil
 }
 
-func (d *GuestInfraDeliverer) cleanupMount(ctx context.Context, rootfsPath, mountpoint string, blockDevice, mounted, keepMountpoint bool) error {
-	if mounted {
-		unmountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), infraUnmountTimeout)
-		defer cancel()
-		if _, unmountErr := d.runner.Run(unmountCtx, "umount", mountpoint); unmountErr != nil {
-			// Never RemoveAll a still-mounted directory: doing so would traverse
-			// into and delete files inside the guest rootfs.
-			klog.FromContext(ctx).Error(unmountErr, "unmount guest rootfs failed during cleanup; retaining mountpoint to protect guest filesystem",
-				"rootfs", rootfsPath, "mountpoint", mountpoint, "blockDevice", blockDevice)
-			return fmt.Errorf("unmount guest rootfs during cleanup: %w", unmountErr)
-		}
+// releaseMount unmounts the guest rootfs and waits until no mount namespace
+// uses device anymore. The unmount ignores cancellation of ctx, because a
+// canceled delivery must not leave the rootfs mounted.
+func (d *GuestInfraDeliverer) releaseMount(ctx context.Context, rootfsPath, device, mountpoint string) error {
+	unmountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), infraUnmountTimeout)
+	defer cancel()
+	if _, err := d.runner.Run(unmountCtx, "umount", mountpoint); err != nil {
+		klog.FromContext(ctx).Error(err, "unmount guest rootfs failed after Infra delivery; retaining mountpoint to protect guest filesystem",
+			"rootfs", rootfsPath, "mountpoint", mountpoint, "device", device)
+		return fmt.Errorf("unmount guest rootfs after Infra delivery: %w", err)
 	}
-	if keepMountpoint {
-		return nil
-	}
-	if removeErr := os.RemoveAll(mountpoint); removeErr != nil {
-		klog.FromContext(ctx).V(2).Info("remove guest infra mountpoint failed",
-			"rootfs", rootfsPath, "mountpoint", mountpoint, "blockDevice", blockDevice, "err", removeErr)
+	// Remove the mountpoint before waiting: that makes the kernel detach copies of
+	// the mount in other namespaces, except where a process still uses one.
+	removeMountpoint(ctx, rootfsPath, mountpoint)
+	if err := d.waitDeviceReleased(ctx, device); err != nil {
+		return fmt.Errorf("release guest rootfs after Infra delivery: %w", err)
 	}
 	return nil
+}
+
+// removeMountpoint removes only an empty directory: an interrupted mount(8) may
+// have mounted the guest rootfs, and RemoveAll would delete the files in it.
+func removeMountpoint(ctx context.Context, rootfsPath, mountpoint string) {
+	if err := os.Remove(mountpoint); err != nil {
+		klog.FromContext(ctx).V(2).Info("remove guest infra mountpoint failed",
+			"rootfs", rootfsPath, "mountpoint", mountpoint, "err", err)
+	}
 }

@@ -1280,16 +1280,11 @@ func TestPackRootfsCommitSealedUsesConfiguredCommitOptions(t *testing.T) {
 	}, strings.Split(strings.TrimSpace(string(raw)), "\n"))
 }
 
-func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, syncFilesystemChecked(dir))
+func TestPackAbortsBeforeSealingOnWritebackError(t *testing.T) {
+	orig := syncFilesystemChecked
+	syncFilesystemChecked = func(string) error { return errors.New("injected EIO") }
+	t.Cleanup(func() { syncFilesystemChecked = orig })
 
-	orig := syncfsFD
-	syncfsFD = func(int) error { return errors.New("injected EIO") }
-	t.Cleanup(func() { syncfsFD = orig })
-	require.ErrorContains(t, syncFilesystemChecked(dir), "injected EIO")
-
-	// Verify captureSnapfiles aborts before sealing when syncfs reports a writeback error.
 	root, bundle, _ := setupPackTestEnv(t, "#!/bin/sh\neval \"out=\\${$#}\"\nprintf 'payload' > \"$out\"\n", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
 	})
