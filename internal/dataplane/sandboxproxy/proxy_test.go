@@ -119,6 +119,52 @@ func TestSandboxProxyFallsBackOnStaleWatchAndForwardsToAssignedFastlet(t *testin
 	require.Equal(t, 2, resolver.freshCalls)
 }
 
+func TestSandboxProxyForwardsQueryUnchanged(t *testing.T) {
+	// The capture server stands in for the assigned Fastlet Proxy.
+	observed := make(chan string, 1)
+	fastlet := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		observed <- request.RequestURI
+	}))
+	defer fastlet.Close()
+	fastletURL, err := url.Parse(fastlet.URL)
+	require.NoError(t, err)
+	fastletPort, err := strconv.Atoi(fastletURL.Port())
+	require.NoError(t, err)
+
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+	require.NoError(t, err)
+	verifier, err := routeauth.NewVerifier(publicKey, time.Now)
+	require.NoError(t, err)
+	route := Route{
+		Namespace: "default", SandboxUID: "uid-a", FastletPodUID: "pod-a", FastletPodIP: fastletURL.Hostname(),
+		AssignmentAttempt: 1, RouteGeneration: 1,
+	}
+	token, _, err := issuer.Issue(routeauth.Claims{
+		Namespace: "default", SandboxUID: "uid-a", TargetKind: routeauth.TargetKindPort,
+		Protocol: "HTTP", TargetPort: 8080, FastletPodUID: "pod-a",
+		AssignmentAttempt: 1, RouteGeneration: 1,
+	})
+	require.NoError(t, err)
+	server := httptest.NewServer(&Proxy{Resolver: &fakeResolver{cached: route, fresh: route}, Verifier: verifier, FastletPort: fastletPort})
+	defer server.Close()
+
+	for _, suffix := range []string{"/search?b=2&a=1", "/search?filter=a;b&limit=10", "/search?q=100%&limit=10"} {
+		t.Run(suffix, func(t *testing.T) {
+			path := dataplane.RoutePath("uid-a", 8080) + suffix
+			request, err := http.NewRequest(http.MethodGet, server.URL+path, nil)
+			require.NoError(t, err)
+			request.Header.Set(dataplane.HeaderRouteCredential, token)
+			response, err := http.DefaultClient.Do(request)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, path, <-observed)
+		})
+	}
+}
+
 func TestSandboxProxyReportsRetryableNotReady(t *testing.T) {
 	publicKey, _, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)

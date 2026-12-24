@@ -117,6 +117,10 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		Transport: transport, FlushInterval: -1,
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
 			proxyRequest.SetURL(mustParseURL(upstream))
+			// ReverseProxy drops query parameters it cannot parse before
+			// Rewrite runs; the proxy does not read them, so forward the
+			// query as received.
+			proxyRequest.Out.URL.RawQuery = proxyRequest.In.URL.RawQuery
 			proxyRequest.Out.Host = proxyRequest.In.Host
 			stripForwardingAuthority(proxyRequest.Out.Header)
 			proxyRequest.Out.Header.Set(dataplane.HeaderRouteCredential, token)
