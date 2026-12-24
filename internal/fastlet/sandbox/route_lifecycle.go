@@ -102,7 +102,43 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 	}
 	m.mu.Lock()
 	m.routeReady = false
+	ch := m.routeUnavailableCh
 	m.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// RouteReady reports whether the Fastlet Proxy route store is currently synced.
+func (m *SandboxManager) RouteReady() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.routePublisher == nil || m.routeReady
+}
+
+// RouteUnavailableNotify returns a buffered channel signaled whenever
+// MarkProxyRouteUnavailable revokes Pod-wide route readiness.
+func (m *SandboxManager) RouteUnavailableNotify() <-chan struct{} {
+	return m.routeUnavailableCh
+}
+
+// isSandboxScopedRouteError reports whether a route publication error belongs
+// solely to the target Sandbox (runtime already absent/exited or work canceled
+// during teardown) rather than a Pod-wide proxy control-plane failure.
+func (m *SandboxManager) isSandboxScopedRouteError(err error, metadata *SandboxMetadata) bool {
+	if errors.Is(err, ErrSandboxNotFound) || errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		m.mu.RLock()
+		stopped := !m.runtimeWorkAllowedLocked(metadata)
+		m.mu.RUnlock()
+		return stopped
+	}
+	return false
 }
 
 // resolveReconcileRoute builds the route publication for one Sandbox during
@@ -212,17 +248,23 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	m.mu.RUnlock()
 	publication, err := m.routePublication(ctx, &snapshot)
 	if err != nil {
-		m.MarkProxyRouteUnavailable()
+		if !m.isSandboxScopedRouteError(err, metadata) {
+			m.MarkProxyRouteUnavailable()
+		}
 		return err
 	}
 	if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
 		if err := publisher.ResumeRoute(ctx, publication); err != nil {
-			m.MarkProxyRouteUnavailable()
+			if !m.isSandboxScopedRouteError(err, metadata) {
+				m.MarkProxyRouteUnavailable()
+			}
 			return err
 		}
 	}
 	if err := m.routePublisher.ApplyRoute(ctx, publication); err != nil {
-		m.MarkProxyRouteUnavailable()
+		if !m.isSandboxScopedRouteError(err, metadata) {
+			m.MarkProxyRouteUnavailable()
+		}
 		return err
 	}
 	return nil
