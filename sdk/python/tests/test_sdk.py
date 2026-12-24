@@ -202,6 +202,15 @@ class SDKTest(unittest.TestCase):
         self.assertEqual("sandbox-a", request.sandbox.namespaced_name.name)
         self.assertEqual("uid-a", request.sandbox.expected_uid)
 
+    def test_sandbox_routes_fence_replacement_uid(self):
+        sandbox = self.client.get("sandbox-a")
+        sandbox.resolve_endpoint(8080)
+        sandbox.resolve_component("execd")
+        self.assertEqual(
+            ["uid-a", "uid-a"],
+            [request.sandbox.expected_uid for request in self.stub.resolve_requests],
+        )
+
     def test_action_input_must_be_an_opaque_string(self):
         with self.assertRaises(TypeError):
             self.client.create(
@@ -229,6 +238,7 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(8080, route.resolved_port)
         request = self.stub.resolve_requests[-1]
         self.assertEqual(8080, request.target.port)
+        self.assertEqual("", request.sandbox.expected_uid)
 
     def test_optional_opentelemetry_context_reaches_grpc(self):
         def inject(carrier):

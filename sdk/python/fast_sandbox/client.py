@@ -190,24 +190,31 @@ class Client:
         name: str,
         target_port: int,
         namespace: Optional[str] = None,
+        *,
+        expected_uid: str = "",
     ) -> ResolvedRoute:
         """Return a transparent raw user-port route.
 
         Ports reserved by Pool Infra Components must be resolved by name.
         """
-        return self._resolver.resolve_port(name, target_port, namespace or self.namespace)
+        return self._resolver.resolve_port(
+            name, target_port, namespace or self.namespace, expected_uid=expected_uid
+        )
 
     def resolve_component(
         self,
         name: str,
         component_name: str,
         namespace: Optional[str] = None,
+        *,
+        expected_uid: str = "",
     ) -> ResolvedRoute:
         """Resolve one named component if its Fastlet-local route is Ready."""
         return self._resolver.resolve_component(
             name,
             component_name,
             namespace or self.namespace,
+            expected_uid=expected_uid,
         )
 
     def close(self) -> None:
