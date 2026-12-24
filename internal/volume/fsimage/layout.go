@@ -81,12 +81,29 @@ func (l Layout) ClaimLeaseCtlLockPath(namespace, claimName string) string {
 	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), ".ctl.lock")
 }
 
+const (
+	rwLeaseFileName = "rw.json"
+	roLeasePrefix   = "ro-"
+	leaseFileExt    = ".json"
+)
+
+func roLeaseFileName(sandboxUID string) string {
+	return roLeasePrefix + sandboxUID + leaseFileExt
+}
+
+func parseROLeaseFileName(name string) (string, bool) {
+	if len(name) < len(roLeasePrefix)+len(leaseFileExt) || !strings.HasPrefix(name, roLeasePrefix) || !strings.HasSuffix(name, leaseFileExt) {
+		return "", false
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(name, roLeasePrefix), leaseFileExt), true
+}
+
 func (l Layout) ClaimRWLeasePath(namespace, claimName string) string {
-	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), "rw.json")
+	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), rwLeaseFileName)
 }
 
 func (l Layout) ClaimROLeasePath(namespace, claimName, sandboxUID string) string {
-	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), "ro-"+sandboxUID+".json")
+	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), roLeaseFileName(sandboxUID))
 }
 
 const maxPathSegmentBytes = 255
@@ -155,36 +172,62 @@ func ParseTier(tier string) (int64, error) {
 	return n * mult, nil
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
-	dir := filepath.Dir(path)
+func writeStagedTempFile(dir, base string, data []byte, perm os.FileMode) (string, error) {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return err
+		return "", err
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func(cause error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", cause
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return cleanup(err)
+	}
+	if err := Fdatasync(tmp); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmpPath, err := writeStagedTempFile(dir, filepath.Base(path), data, perm)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if retErr != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		return err
-	}
-	if err := Fdatasync(tmp); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
+	}
+	return syncDir(dir)
+}
+
+// writeFileExclusive publishes path via hard-link without overwriting an
+// existing entry, returning an error wrapping os.ErrExist on collision so
+// concurrent same-UID ROX Prepare calls cannot clobber each other under LOCK_SH.
+func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmpPath, err := writeStagedTempFile(dir, filepath.Base(path), data, perm)
+	if err != nil {
+		return err
+	}
+	linkErr := os.Link(tmpPath, path)
+	_ = os.Remove(tmpPath)
+	if linkErr != nil {
+		return linkErr
 	}
 	return syncDir(dir)
 }
