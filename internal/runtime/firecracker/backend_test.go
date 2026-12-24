@@ -74,18 +74,6 @@ func (a *backendPublishAgent) PublishImage(_ context.Context, _, kind, key, dir 
 	}, nil
 }
 
-type recordingCmdRunner struct {
-	mu       sync.Mutex
-	commands [][]string
-}
-
-func (r *recordingCmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.commands = append(r.commands, append([]string{name}, args...))
-	return nil, nil
-}
-
 func testFirecrackerProfile(stateRoot, vmmDir string) runtimecatalog.RuntimeProfile {
 	return runtimecatalog.RuntimeProfile{
 		Name:            apiv1alpha2.RuntimeFirecracker,
@@ -318,10 +306,8 @@ func TestFirecrackerBackendAdapters(t *testing.T) {
 	})
 
 	t.Run("guest_infra_adapter_delivers_offline_and_preserves_restore_guest_copy", func(t *testing.T) {
-		runner := &recordingCmdRunner{}
-		deliverer := NewGuestInfraDeliverer(runner)
-		deliverer.ensureLoopDevices = func() error { return nil }
-		deliverer.mkTempDir = func() (string, error) { return t.TempDir(), nil }
+		runner := &infraRunner{}
+		deliverer, _, mountpoint := newTestDeliverer(t, runner)
 		adapter := &guestInfraAdapter{deliverer: deliverer}
 
 		prepared := fastletinfra.PreparedInstance{
@@ -339,17 +325,8 @@ func TestFirecrackerBackendAdapters(t *testing.T) {
 		require.NoError(t, adapter.DeliverOffline(context.Background(), directvm.VMRef{}, fileDisk, prepared))
 		require.NoError(t, adapter.QualifyRestore(context.Background(), directvm.VMRef{}, directvm.BootParameters{Kind: directvm.BootKindFull}, ociDisk, prepared))
 
-		// First mount uses loop (-o loop) for file disk; restore mount mounts block device directly.
-		require.GreaterOrEqual(t, len(runner.commands), 8)
-		assert.Equal(t, "mount", runner.commands[0][0])
-		assert.Contains(t, runner.commands[0], "-o")
-		var sawBlockMount bool
-		for _, cmd := range runner.commands {
-			if cmd[0] == "mount" && len(cmd) == 3 && cmd[1] == "/dev/ublkb0" {
-				sawBlockMount = true
-			}
-		}
-		assert.True(t, sawBlockMount, "QualifyRestore must execute GuestCopy on Full/Checkpoint restore")
+		assert.Contains(t, runner.commands, "mount "+runner.loopDevice+" "+mountpoint)
+		assert.Contains(t, runner.commands, "mount /dev/ublkb0 "+mountpoint, "QualifyRestore must execute GuestCopy on Full/Checkpoint restore")
 	})
 }
 
