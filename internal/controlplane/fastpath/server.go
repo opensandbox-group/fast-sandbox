@@ -1654,14 +1654,22 @@ func (s *Server) ListSandboxes(ctx context.Context, request *fastpathv2.ListSand
 		options = append(options, client.Continue(request.PageToken))
 	}
 	reader := s.K8sClient
-	if s.RouteCache != nil && request.PageSize == 0 && request.PageToken == "" {
+	fromCache := s.RouteCache != nil && request.PageSize == 0 && request.PageToken == ""
+	if fromCache {
 		reader = s.RouteCache
+		// Summaries copy only scalar fields. Keep the shared cache objects read-only.
+		options = append(options, client.UnsafeDisableDeepCopy)
 	}
 	var list apiv1alpha2.SandboxList
 	if err := reader.List(ctx, &list, options...); err != nil {
 		return nil, grpcKubernetesError(err)
 	}
-	response := &fastpathv2.ListSandboxesResponse{Items: make([]*fastpathv2.SandboxSummary, 0, len(list.Items)), NextPageToken: list.Continue}
+	nextPageToken := list.Continue
+	if fromCache {
+		// controller-runtime's cache always sets Continue="continue-not-supported" on List.
+		nextPageToken = ""
+	}
+	response := &fastpathv2.ListSandboxesResponse{Items: make([]*fastpathv2.SandboxSummary, 0, len(list.Items)), NextPageToken: nextPageToken}
 	for index := range list.Items {
 		response.Items = append(response.Items, &fastpathv2.SandboxSummary{Identity: protoIdentity(&list.Items[index]), Generation: list.Items[index].Generation})
 	}
