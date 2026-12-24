@@ -1420,3 +1420,312 @@ func TestStoreRecoverAlreadyHeldRewritesPausedLeaseToRunning(t *testing.T) {
 		assert.Equal(t, LeaseStateRunning, roRec.State, "Recover on already-held ROX handle must restore durable Running lease")
 	})
 }
+
+func newTestStoreWithLocker(t *testing.T, mountPath, nodeName string, locker Locker) *Store {
+	t.Helper()
+	store, err := NewStore(StoreConfig{
+		DriverKind: "test-fsimage",
+		MountPath:  mountPath,
+		NodeName:   nodeName,
+		Locker:     locker,
+		Provision: ProvisionOptions{
+			FormatExt4: func(_ context.Context, path string, sizeBytes int64) error {
+				writeSyntheticExt4(t, path, sizeBytes, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+				return nil
+			},
+		},
+	})
+	require.NoError(t, err)
+	return store
+}
+
+func TestROXFanoutUsesSharedControlLockAcrossPrepareAndMarkMounted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		locker Locker
+	}{
+		{name: "ofd", locker: NewOFDLocker()},
+		{name: "flock", locker: NewFlockLocker()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mountPath := t.TempDir()
+			storeA := newTestStoreWithLocker(t, mountPath, "node-a", tc.locker)
+			defer func() { require.NoError(t, storeA.Close()) }()
+			storeB := newTestStoreWithLocker(t, mountPath, "node-b", tc.locker)
+			defer func() { require.NoError(t, storeB.Close()) }()
+
+			baseCtx := context.Background()
+			seeder := testIdentity("rox-fanout-seeder")
+			seeded, err := storeA.Prepare(baseCtx, seeder, volumecontract.VolumeRequest{
+				ClaimName:         "rox-fanout-128",
+				SizeBytes:         4 << 20,
+				CreateIfNotExists: true,
+			})
+			require.NoError(t, err)
+			require.NoError(t, storeA.MarkMounted(baseCtx, seeder, "rox-fanout-128"))
+			require.NoError(t, storeA.Release(baseCtx, seeder, "rox-fanout-128", volumecontract.ReleaseOptions{}))
+
+			// Hold an external LockShared on leases/.ctl.lock for the entire
+			// 128-way fanout. Any LockExclusive acquisition on .ctl.lock in ROX
+			// Prepare or MarkMounted would stall until ctx timeout.
+			ctlPath := storeA.Layout().ClaimLeaseCtlLockPath("default", "rox-fanout-128")
+			externalSharedCtl, err := tc.locker.TryLock(ctlPath, LockShared)
+			require.NoError(t, err)
+			defer func() { _ = externalSharedCtl.Unlock() }()
+
+			const fanout = 128
+			ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+			defer cancel()
+
+			readers := make([]fastletapi.SandboxIdentity, fanout)
+			stores := []*Store{storeA, storeB}
+			start := make(chan struct{})
+			errs := make(chan error, fanout)
+			var wg sync.WaitGroup
+			for i := range fanout {
+				owner := testIdentity(fmt.Sprintf("rox-reader-%03d", i))
+				owner.FastletPodUID = fmt.Sprintf("pod-%d", i%len(stores))
+				readers[i] = owner
+				targetStore := stores[i%len(stores)]
+				wg.Add(1)
+				go func(st *Store, id fastletapi.SandboxIdentity) {
+					defer wg.Done()
+					<-start
+					prep, prepErr := st.Prepare(ctx, id, volumecontract.VolumeRequest{
+						ClaimName: "rox-fanout-128",
+						ReadOnly:  true,
+					})
+					if prepErr != nil {
+						errs <- prepErr
+						return
+					}
+					if prep.FSUUID != seeded.FSUUID {
+						errs <- fmt.Errorf("unexpected fsUuid %q, want %q", prep.FSUUID, seeded.FSUUID)
+						return
+					}
+					errs <- st.MarkMounted(ctx, id, "rox-fanout-128")
+				}(targetStore, owner)
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+
+			for opErr := range errs {
+				require.NoError(t, opErr)
+			}
+
+			// Drop the external shared hold and verify all 128 readers persisted
+			// valid leases and can release concurrently across both stores.
+			require.NoError(t, externalSharedCtl.Unlock())
+
+			inv, err := ReadLeaseInventory(storeA.Layout().ClaimLeasesDir("default", "rox-fanout-128"))
+			require.NoError(t, err)
+			assert.Nil(t, inv.RW)
+			assert.Len(t, inv.RO, fanout)
+
+			relErrs := make(chan error, fanout)
+			for i := range fanout {
+				wg.Add(1)
+				go func(st *Store, id fastletapi.SandboxIdentity) {
+					defer wg.Done()
+					relErrs <- st.Release(baseCtx, id, "rox-fanout-128", volumecontract.ReleaseOptions{})
+				}(stores[i%len(stores)], readers[i])
+			}
+			wg.Wait()
+			close(relErrs)
+			for relErr := range relErrs {
+				require.NoError(t, relErr)
+			}
+
+			invAfter, err := ReadLeaseInventory(storeA.Layout().ClaimLeasesDir("default", "rox-fanout-128"))
+			require.NoError(t, err)
+			assert.True(t, invAfter.Empty())
+		})
+	}
+}
+
+func TestROXLifecycleDoesNotScanUnrelatedROLeasePayloads(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	seeder := testIdentity("o1-seeder")
+	_, err := store.Prepare(ctx, seeder, volumecontract.VolumeRequest{
+		ClaimName:         "o1-rox-claim",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, seeder, "o1-rox-claim", volumecontract.ReleaseOptions{}))
+
+	// Plant a malformed unrelated ro-*.json file. Any full ReadLeaseInventory
+	// scan would fail trying to unmarshal this unrelated reader's file, whereas
+	// O(1) point lookups only read rw.json and ro-<owner.SandboxUID>.json.
+	unrelatedLease := store.Layout().ClaimROLeasePath("default", "o1-rox-claim", "unrelated-reader")
+	require.NoError(t, os.WriteFile(unrelatedLease, []byte("{corrupt-json"), filePerm))
+
+	reader := testIdentity("o1-target-reader")
+	prep, err := store.Prepare(ctx, reader, volumecontract.VolumeRequest{
+		ClaimName: "o1-rox-claim",
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.MarkMounted(ctx, reader, "o1-rox-claim"))
+
+	paused, err := store.SyncPause(ctx, reader, "o1-rox-claim")
+	require.NoError(t, err)
+	// Idempotent SyncPause retry (reconstructCompletedPauseUnderCtlLock) must also stay O(1).
+	pausedRetry, err := store.SyncPause(ctx, reader, "o1-rox-claim")
+	require.NoError(t, err)
+	assert.Equal(t, paused, pausedRetry)
+
+	resumedOwner := reader
+	resumedOwner.InstanceGeneration = 2
+	resumedOwner.AssignmentAttempt = 2
+	resumedOwner.RuntimeInstanceID = "rt-o1-g2"
+	resumed, err := store.PrepareResume(ctx, resumedOwner, paused)
+	require.NoError(t, err)
+	assert.Equal(t, prep.FSUUID, resumed.FSUUID)
+
+	// Simulate in-place restart recovery (admitReattachLease) and already-held Recover.
+	storeRestarted := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeRestarted.Close()) }()
+	require.NoError(t, store.Close())
+
+	persisted := volumecontract.PersistedVolumeAttachment{
+		ClaimName:   resumed.ClaimName,
+		HostSource:  resumed.HostSource,
+		Kind:        resumed.Kind,
+		FSUUID:      resumed.FSUUID,
+		ReadOnly:    true,
+		CacheType:   resumed.CacheType,
+		VolumeEpoch: resumed.VolumeEpoch,
+	}
+	_, err = storeRestarted.Recover(ctx, resumedOwner, persisted)
+	require.NoError(t, err)
+	_, err = storeRestarted.Recover(ctx, resumedOwner, persisted)
+	require.NoError(t, err)
+
+	require.NoError(t, storeRestarted.Release(ctx, resumedOwner, "o1-rox-claim", volumecontract.ReleaseOptions{}))
+	assert.NoFileExists(t, storeRestarted.Layout().ClaimROLeasePath("default", "o1-rox-claim", resumedOwner.SandboxUID))
+}
+
+func TestConcurrentSameUIDCrossStoreROXPrepareFencesLoser(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	locker := NewFlockLocker()
+	storeA := newTestStoreWithLocker(t, mountPath, "node-a", locker)
+	defer func() { require.NoError(t, storeA.Close()) }()
+	storeB := newTestStoreWithLocker(t, mountPath, "node-b", locker)
+	defer func() { require.NoError(t, storeB.Close()) }()
+
+	seeder := testIdentity("same-uid-seed")
+	_, err := storeA.Prepare(ctx, seeder, volumecontract.VolumeRequest{
+		ClaimName:         "same-uid-rox",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, storeA.Release(ctx, seeder, "same-uid-rox", volumecontract.ReleaseOptions{}))
+
+	for round := range 16 {
+		uid := fmt.Sprintf("contested-rox-uid-%02d", round)
+		attemptA := fastletapi.SandboxIdentity{
+			Namespace:          "default",
+			Name:               "sb-" + uid,
+			SandboxUID:         uid,
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+			RuntimeInstanceID:  "rt-a",
+			FastletPodUID:      "pod-a",
+		}
+		attemptB := attemptA
+		attemptB.AssignmentAttempt = 2
+		attemptB.RuntimeInstanceID = "rt-b"
+		attemptB.FastletPodUID = "pod-b"
+
+		start := make(chan struct{})
+		var errA, errB error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errA = storeA.Prepare(ctx, attemptA, volumecontract.VolumeRequest{
+				ClaimName: "same-uid-rox",
+				ReadOnly:  true,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errB = storeB.Prepare(ctx, attemptB, volumecontract.VolumeRequest{
+				ClaimName: "same-uid-rox",
+				ReadOnly:  true,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		switch {
+		case errA == nil:
+			require.ErrorIs(t, errB, volumecontract.ErrVolumeIdentityFenced)
+			require.NoError(t, storeA.MarkMounted(ctx, attemptA, "same-uid-rox"))
+			require.NoError(t, storeA.Release(ctx, attemptA, "same-uid-rox", volumecontract.ReleaseOptions{}))
+		case errB == nil:
+			require.ErrorIs(t, errA, volumecontract.ErrVolumeIdentityFenced)
+			require.NoError(t, storeB.MarkMounted(ctx, attemptB, "same-uid-rox"))
+			require.NoError(t, storeB.Release(ctx, attemptB, "same-uid-rox", volumecontract.ReleaseOptions{}))
+		default:
+			t.Fatalf("round %d: expected one winner, got errA=%v errB=%v", round, errA, errB)
+		}
+	}
+}
+
+func TestConcurrentROXCreateIfNotExistsProvisionsSingleClaim(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	locker := NewFlockLocker()
+	storeA := newTestStoreWithLocker(t, mountPath, "node-a", locker)
+	defer func() { require.NoError(t, storeA.Close()) }()
+	storeB := newTestStoreWithLocker(t, mountPath, "node-b", locker)
+	defer func() { require.NoError(t, storeB.Close()) }()
+
+	const workers = 32
+	stores := []*Store{storeA, storeB}
+	owners := make([]fastletapi.SandboxIdentity, workers)
+	uuids := make([]string, workers)
+	errs := make([]error, workers)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		owners[i] = testIdentity(fmt.Sprintf("rox-create-%02d", i))
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			prep, err := stores[idx%len(stores)].Prepare(ctx, owners[idx], volumecontract.VolumeRequest{
+				ClaimName:         "rox-lazy-create",
+				SizeBytes:         4 << 20,
+				ReadOnly:          true,
+				CreateIfNotExists: true,
+			})
+			errs[idx] = err
+			uuids[idx] = prep.FSUUID
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		require.NoError(t, errs[i])
+		assert.NotEmpty(t, uuids[i])
+		assert.Equal(t, uuids[0], uuids[i], "all concurrent ROX creators/readers must observe one authoritative fsUuid")
+	}
+
+	for i := range workers {
+		require.NoError(t, stores[i%len(stores)].Release(ctx, owners[i], "rox-lazy-create", volumecontract.ReleaseOptions{}))
+	}
+}

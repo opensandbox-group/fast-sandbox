@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -101,13 +101,92 @@ func ReadLease(path string) (LeaseRecord, error) {
 	return rec, nil
 }
 
-func WriteLease(path string, rec LeaseRecord) error {
+func marshalLease(rec LeaseRecord) ([]byte, error) {
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal lease: %w", err)
+		return nil, fmt.Errorf("marshal lease: %w", err)
 	}
-	data = append(data, '\n')
+	return append(data, '\n'), nil
+}
+
+func WriteLease(path string, rec LeaseRecord) error {
+	data, err := marshalLease(rec)
+	if err != nil {
+		return err
+	}
 	return writeFileAtomic(path, data, filePerm)
+}
+
+func WriteLeaseExclusive(path string, rec LeaseRecord) error {
+	data, err := marshalLease(rec)
+	if err != nil {
+		return err
+	}
+	return writeFileExclusive(path, data, filePerm)
+}
+
+// readOptionalLeaseFile reads a single lease file when it exists as a
+// non-directory entry, matching ReadLeaseInventory's treatment of missing
+// files and directories without scanning unrelated lease files.
+func readOptionalLeaseFile(path string) (LeaseRecord, bool, error) {
+	f, err := openNoFollow(path, os.O_RDONLY, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return LeaseRecord{}, false, nil
+		}
+		return LeaseRecord{}, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return LeaseRecord{}, false, err
+	}
+	if info.IsDir() {
+		return LeaseRecord{}, false, nil
+	}
+	if !info.Mode().IsRegular() {
+		return LeaseRecord{}, false, fmt.Errorf("%q is not a regular file", path)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return LeaseRecord{}, false, err
+	}
+	var rec LeaseRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return LeaseRecord{}, false, fmt.Errorf("unmarshal lease %q: %w", path, err)
+	}
+	return rec, true, nil
+}
+
+// countROLeaseFiles counts non-directory ro-*.json entries in leasesDir without
+// opening individual lease files. When excludeSandboxUID is non-empty, that
+// sandbox's own ro-<uid>.json entry is excluded.
+func countROLeaseFiles(leasesDir, excludeSandboxUID string) (int, error) {
+	entries, err := os.ReadDir(leasesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	excluded := ""
+	if excludeSandboxUID != "" {
+		excluded = roLeaseFileName(excludeSandboxUID)
+	}
+	count := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == excluded {
+			continue
+		}
+		if _, ok := parseROLeaseFileName(name); ok {
+			count++
+		}
+	}
+	return count, nil
 }
 
 type LeaseInventory struct {
@@ -133,19 +212,19 @@ func ReadLeaseInventory(leasesDir string) (LeaseInventory, error) {
 		}
 		name := entry.Name()
 		fullPath := filepath.Join(leasesDir, name)
-		switch {
-		case name == "rw.json":
+		if name == rwLeaseFileName {
 			rec, err := ReadLease(fullPath)
 			if err != nil {
 				return LeaseInventory{}, err
 			}
 			inv.RW = &rec
-		case strings.HasPrefix(name, "ro-") && strings.HasSuffix(name, ".json"):
+			continue
+		}
+		if uid, ok := parseROLeaseFileName(name); ok {
 			rec, err := ReadLease(fullPath)
 			if err != nil {
 				return LeaseInventory{}, err
 			}
-			uid := strings.TrimSuffix(strings.TrimPrefix(name, "ro-"), ".json")
 			if rec.SandboxUID != "" {
 				uid = rec.SandboxUID
 			}
