@@ -196,6 +196,20 @@ class SDKTest(unittest.TestCase):
             route.url("/reports/Week #2%20notes.txt", {"view": "full page"}),
         )
 
+    def test_route_url_preserves_only_valid_percent_escapes(self):
+        route = self.client.get("sandbox-a").resolve_component("execd")
+        for path, expected in (
+            ("/reports/100% done.txt", "/reports/100%25%20done.txt"),
+            ("/reports/50%_off.txt", "/reports/50%25_off.txt"),
+            ("/a%2Fb%2fc?%", "/a%2Fb%2fc%3F%25"),
+            ("/%2G/%2", "/%252G/%252"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    f"{route.endpoint}{expected}?view=full",
+                    route.url(path, {"view": "full"}),
+                )
+
     def test_raw_port_does_not_claim_component_readiness(self):
         route = self.client.resolve_endpoint("sandbox-a", 8080)
         self.assertEqual(8080, route.resolved_port)

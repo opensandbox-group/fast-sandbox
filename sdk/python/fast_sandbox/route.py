@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -24,6 +25,7 @@ class ResolvedRoute:
         if not path.startswith("/"):
             raise ValueError("Infra Component path must be absolute")
         parsed = urlsplit(self.endpoint)
+        path = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", path)
         route_path = parsed.path.rstrip("/") + quote(path, safe="/%:@!$&'()*+,;=")
         return urlunsplit(
             (parsed.scheme, parsed.netloc, route_path, urlencode(query or {}), "")
