@@ -102,12 +102,29 @@ func ReadLease(path string) (LeaseRecord, error) {
 }
 
 func WriteLease(path string, rec LeaseRecord) error {
+	data, err := marshalLease(rec)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, filePerm)
+}
+
+// CreateLease writes a new lease and fails with os.ErrExist if path already
+// holds one.
+func CreateLease(path string, rec LeaseRecord) error {
+	data, err := marshalLease(rec)
+	if err != nil {
+		return err
+	}
+	return createFileAtomic(path, data, filePerm)
+}
+
+func marshalLease(rec LeaseRecord) ([]byte, error) {
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal lease: %w", err)
+		return nil, fmt.Errorf("marshal lease: %w", err)
 	}
-	data = append(data, '\n')
-	return writeFileAtomic(path, data, filePerm)
+	return append(data, '\n'), nil
 }
 
 type LeaseInventory struct {

@@ -155,7 +155,23 @@ func ParseTier(tier string) (int64, error) {
 	return n * mult, nil
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return publishFile(path, data, perm, os.Rename)
+}
+
+// createFileAtomic is writeFileAtomic for a file that must not exist yet: it
+// fails with os.ErrExist instead of replacing one written by another node.
+func createFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return publishFile(path, data, perm, func(tmpPath, path string) error {
+		if err := os.Link(tmpPath, path); err != nil {
+			return err
+		}
+		_ = os.Remove(tmpPath)
+		return nil
+	})
+}
+
+func publishFile(path string, data []byte, perm os.FileMode, publish func(tmpPath, path string) error) (retErr error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err
@@ -183,7 +199,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) 
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := publish(tmpPath, path); err != nil {
 		return err
 	}
 	return syncDir(dir)

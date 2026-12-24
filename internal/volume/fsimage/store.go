@@ -245,7 +245,7 @@ func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentit
 		return volumecontract.PreparedVolume{}, false, err
 	}
 
-	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists)
+	claimLock, ctlLock, err := s.acquirePrepareLocks(ctx, owner.Namespace, req)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, false, err
 	}
@@ -349,12 +349,41 @@ func (s *Store) prepareAlreadyHeld(owner fastletapi.SandboxIdentity, req volumec
 	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), nil
 }
 
+// acquirePrepareLocks lets readers of an existing claim attach in parallel by
+// sharing leases/.ctl.lock: each of them writes only its own lease. Everything
+// else takes it exclusively. That includes a reader that has to provision the
+// claim, because <claimDir>/lock does not keep other readers out.
+func (s *Store) acquirePrepareLocks(ctx context.Context, namespace string, req volumecontract.VolumeRequest) (LockHandle, LockHandle, error) {
+	if req.ReadOnly {
+		claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, namespace, req.ClaimName, true, req.CreateIfNotExists, LockShared)
+		if err != nil {
+			return nil, nil, err
+		}
+		provisioned, err := s.claimProvisioned(namespace, req.ClaimName)
+		if err == nil && provisioned {
+			return claimLock, ctlLock, nil
+		}
+		if err := errors.Join(err, ctlLock.Unlock(), claimLock.Unlock()); err != nil {
+			return nil, nil, err
+		}
+	}
+	return s.acquireClaimAndControlLocks(ctx, namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists, LockExclusive)
+}
+
+func (s *Store) claimProvisioned(namespace, claimName string) (bool, error) {
+	diskExists, err := s.regularFileExists(s.layout.ClaimDiskPath(namespace, claimName))
+	if err != nil || !diskExists {
+		return false, err
+	}
+	return s.regularFileExists(s.layout.ClaimMetaPath(namespace, claimName))
+}
+
 // acquireClaimAndControlLocks acquires <claimDir>/lock and leases/.ctl.lock and
 // re-verifies under ctlLock that claimLock still refers to the live lock inode.
 // If a concurrent Release autoDelete renamed claimDir in between, both locks
 // are released, any recreated empty directory is cleaned up, and the sequence
 // retries cleanly.
-func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, claimName string, readOnly, allowCreate bool) (LockHandle, LockHandle, error) {
+func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, claimName string, readOnly, allowCreate bool, ctlMode LockMode) (LockHandle, LockHandle, error) {
 	lockPath := s.layout.ClaimLockPath(namespace, claimName)
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(namespace, claimName)
 	diskPath := s.layout.ClaimDiskPath(namespace, claimName)
@@ -373,7 +402,7 @@ func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, clai
 			return nil, nil, err
 		}
 
-		ctlLock, err := s.lockControlForClaim(ctx, claimLock, lockPath, ctlLockPath)
+		ctlLock, err := s.lockControlForClaim(ctx, claimLock, lockPath, ctlLockPath, ctlMode)
 		if err == nil {
 			return claimLock, ctlLock, nil
 		}
@@ -387,7 +416,7 @@ func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, clai
 	return nil, nil, fmt.Errorf("%w: claim %s/%s changed concurrently during lock acquisition", volumecontract.ErrVolumeInUse, namespace, claimName)
 }
 
-func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, lockPath, ctlLockPath string) (LockHandle, error) {
+func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, lockPath, ctlLockPath string, ctlMode LockMode) (LockHandle, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -402,7 +431,7 @@ func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, l
 			return nil, errClaimLockStale
 		}
 
-		ctlLock, err := s.locker.TryLock(ctlLockPath, LockExclusive)
+		ctlLock, err := s.locker.TryLock(ctlLockPath, ctlMode)
 		if err == nil {
 			sameAfter, checkErr := s.sameLockFile(claimLock, lockPath)
 			if checkErr != nil {
@@ -683,29 +712,29 @@ func stagedDiskMatchesUUID(path, wantUUID string) bool {
 }
 
 func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, cacheType string, meta ClaimMeta, existed bool, now time.Time) (ClaimMeta, error) {
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName))
-	if err != nil {
-		return ClaimMeta{}, err
-	}
-	ownerFence := fenceFromIdentity(owner)
-
 	if req.ReadOnly {
 		if meta.NeedsRecovery {
 			return ClaimMeta{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
 		}
-		if inv.RW != nil {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has active/paused RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, inv.RW.SandboxUID)
+		rw, hasRW, err := s.findLease(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName))
+		if err != nil {
+			return ClaimMeta{}, err
 		}
-		if existingRO, ok := inv.RO[owner.SandboxUID]; ok && fenceFromLease(existingRO) != ownerFence {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s ROX lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, req.ClaimName)
+		if hasRW {
+			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has active/paused RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, rw.SandboxUID)
 		}
 		rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
-		if err := WriteLease(s.layout.ClaimROLeasePath(owner.Namespace, req.ClaimName, owner.SandboxUID), rec); err != nil {
+		if err := s.claimROLease(owner.Namespace, req.ClaimName, rec); err != nil {
 			return ClaimMeta{}, err
 		}
 		return meta, nil
 	}
 
+	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName))
+	if err != nil {
+		return ClaimMeta{}, err
+	}
+	ownerFence := fenceFromIdentity(owner)
 	if len(inv.RO) > 0 {
 		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has %d active/paused ROX lease(s)", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, len(inv.RO))
 	}
@@ -730,6 +759,25 @@ func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumeco
 	return meta, nil
 }
 
+// claimROLease writes the ROX lease of one sandbox. Two generations of the
+// sandbox may get here at once under a shared ctlLock, so a missing lease is
+// created without replacing one that appeared in the meantime.
+func (s *Store) claimROLease(namespace, claimName string, rec LeaseRecord) error {
+	path := s.layout.ClaimROLeasePath(namespace, claimName, rec.SandboxUID)
+	err := CreateLease(path, rec)
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	existing, err := ReadLease(path)
+	if err != nil {
+		return err
+	}
+	if fenceFromLease(existing) != fenceFromLease(rec) {
+		return fmt.Errorf("%w: claim %s/%s ROX lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, namespace, claimName)
+	}
+	return WriteLease(path, rec)
+}
+
 func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) error {
 	if err := s.checkOpen(); err != nil {
 		return err
@@ -748,7 +796,12 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	}
 
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
-	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, LockExclusive)
+	// Readers change nothing here, so they do not have to wait for each other.
+	ctlMode := LockExclusive
+	if active.readOnly {
+		ctlMode = LockShared
+	}
+	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, ctlMode)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
@@ -766,6 +819,10 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	current, _, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName, false)
 	if err != nil {
 		return err
+	}
+
+	if current.readOnly != active.readOnly {
+		return fmt.Errorf("%w: access mode of %s/%s changed while waiting for its lock", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 	}
 
 	metaPath := s.layout.ClaimMetaPath(owner.Namespace, claimName)
@@ -937,22 +994,16 @@ func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletap
 	if current.fence != ownerFence {
 		return nil, false, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+	leasePath, access := s.layout.ClaimRWLeasePath(owner.Namespace, claimName), "RWO"
+	if current.readOnly {
+		leasePath, access = s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID), "ROX"
+	}
+	rec, found, err := s.findLease(leasePath)
 	if err != nil {
 		return nil, false, err
 	}
-	var rec LeaseRecord
-	if current.readOnly {
-		roRec, exists := inv.RO[owner.SandboxUID]
-		if !exists {
-			return nil, false, fmt.Errorf("%w: ROX lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
-		}
-		rec = roRec
-	} else {
-		if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
-			return nil, false, fmt.Errorf("%w: RWO lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
-		}
-		rec = *inv.RW
+	if !found || rec.SandboxUID != owner.SandboxUID {
+		return nil, false, fmt.Errorf("%w: %s lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, access, owner.Namespace, claimName)
 	}
 	if fenceFromLease(rec) != ownerFence {
 		return nil, false, fmt.Errorf("%w: claim %s/%s lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
@@ -1009,7 +1060,7 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 		}
 	}
 
-	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false)
+	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false, LockExclusive)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
@@ -1643,6 +1694,16 @@ func (s *Store) readMeta(path string) (ClaimMeta, error) {
 func (s *Store) readLeaseInventory(leasesDir string) (LeaseInventory, error) {
 	s.refreshDir(leasesDir)
 	return ReadLeaseInventory(leasesDir)
+}
+
+// findLease reads the lease at path and reports whether there is one.
+func (s *Store) findLease(path string) (LeaseRecord, bool, error) {
+	s.refreshDir(filepath.Dir(path))
+	rec, err := ReadLease(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return LeaseRecord{}, false, nil
+	}
+	return rec, err == nil, err
 }
 
 func (s *Store) tryLockExisting(path string, mode LockMode) (LockHandle, error) {
