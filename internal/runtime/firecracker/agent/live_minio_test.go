@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,6 +59,51 @@ func liveS3Client(endpoint, accessKey, secretKey, bucket string) *s3Client {
 		http:       &http.Client{Timeout: 10 * time.Minute},
 		retryDelay: 100 * time.Millisecond,
 	}
+}
+
+func TestLiveMultipartLostCompletionResponse(t *testing.T) {
+	endpoint, accessKey, secretKey, bucket, _, _ := liveMinioEnv(t)
+	client := liveS3Client(endpoint, accessKey, secretKey, bucket)
+	client.writeAccessKey, client.writeSecretKey = accessKey, secretKey
+	key := "tests/multipart-" + uuid.NewString()
+	address, err := client.objectURL(key)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		request, err := http.NewRequest(http.MethodDelete, address, nil)
+		require.NoError(t, err)
+		client.signWrite(request, emptyPayloadHash)
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.Equal(t, http.StatusNoContent, response.StatusCode)
+	})
+
+	var lostResponse bool
+	client.putHTTP = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		response, err := http.DefaultTransport.RoundTrip(request)
+		if err != nil || request.Method != http.MethodPost || !request.URL.Query().Has("uploadId") || lostResponse {
+			return response, err
+		}
+		body, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "CompleteMultipartUploadResult") {
+			return nil, fmt.Errorf("multipart completion failed: %s", body)
+		}
+		lostResponse = true
+		return nil, io.ErrUnexpectedEOF
+	})}
+	payload := strings.Repeat("a", 6<<20)
+	require.NoError(t, client.putMultipart(t.Context(), key, strings.NewReader(payload), int64(len(payload)), 5<<20))
+	require.True(t, lostResponse)
+	body, err := client.get(t.Context(), key)
+	require.NoError(t, err)
+	defer body.Close()
+	actual, err := io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, payload, string(actual))
 }
 
 // TestLivePresignedGETAgainstMinIO proves the presigned URL is accepted by a

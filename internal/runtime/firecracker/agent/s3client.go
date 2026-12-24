@@ -428,8 +428,7 @@ func awsQueryEscape(value string) string {
 }
 
 // sign applies AWS Signature Version 4 to the request (service s3,
-// path-style). The payload hash is the empty-string digest: GETs carry no
-// body.
+// path-style). GET and HEAD requests carry no body.
 func (c *s3Client) sign(request *http.Request) {
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
@@ -448,7 +447,7 @@ func (c *s3Client) sign(request *http.Request) {
 		"x-amz-date:" + amzDate + "\n"
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
 	canonicalRequest := strings.Join([]string{
-		http.MethodGet,
+		request.Method,
 		canonicalURI,
 		request.URL.RawQuery,
 		canonicalHeaders,
@@ -490,6 +489,10 @@ func (c *s3Client) signWrite(request *http.Request, payloadHash string) {
 		"x-amz-content-sha256:" + payloadHash + "\n" +
 		"x-amz-date:" + amzDate + "\n"
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	if token := request.Header.Get(multipartTokenHeader); token != "" {
+		canonicalHeaders += "x-amz-meta-fast-sandbox-upload:" + token + "\n"
+		signedHeaders += ";x-amz-meta-fast-sandbox-upload"
+	}
 	canonicalRequest := strings.Join([]string{
 		request.Method,
 		canonicalURI,

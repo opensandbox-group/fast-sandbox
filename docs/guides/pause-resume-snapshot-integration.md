@@ -50,6 +50,8 @@ the task (`UNIMPLEMENTED` on the snapshot trigger, a `SnapshotUnsupported`
 
 Native S3 checkpoints use multipart upload for individual files above 5 GB. The runtime agent writes the manifest after all referenced files have been committed. Grant the write credential `s3:AbortMultipartUpload` alongside `s3:PutObject` and configure lifecycle cleanup for incomplete multipart uploads left by a node or process failure.
 
+If the completion response is lost, the agent uses the read credential to check the completed object's metadata and size before reporting success. That credential needs `s3:GetObject` on checkpoint objects as well as template objects.
+
 ## Surface one: FastPath gRPC (recommended)
 
 ### Pause

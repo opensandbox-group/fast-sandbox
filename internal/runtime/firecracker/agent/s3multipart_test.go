@@ -229,6 +229,79 @@ func TestS3MultipartRetriesStalledPart(t *testing.T) {
 	})
 }
 
+func TestS3MultipartRecoversLostCompletionResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		objectToken string
+		objectSize  int64
+		headStatus  int
+		wantSuccess bool
+	}{
+		{name: "matching upload", objectToken: "match", objectSize: 3, headStatus: http.StatusOK, wantSuccess: true},
+		{name: "older object", objectToken: "old-upload", objectSize: 3, headStatus: http.StatusOK},
+		{name: "wrong size", objectToken: "match", objectSize: 2, headStatus: http.StatusOK},
+		{name: "unreadable object", headStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := testS3Client(t, &fakeStore{bucket: testBucket, prefix: testPrefix})
+			client.writeAccessKey, client.writeSecretKey = "writer", "secret"
+			var token string
+			var completes, heads, aborts int
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					defer r.Body.Close()
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+					token = r.Header.Get(multipartTokenHeader)
+					require.NotEmpty(t, token)
+					require.Contains(t, r.Header.Get("Authorization"), "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-fast-sandbox-upload")
+					return fakeS3Reply(http.StatusOK, "<InitiateMultipartUploadResult><UploadId>123</UploadId></InitiateMultipartUploadResult>"), nil
+				case r.Method == http.MethodPut:
+					response := fakeS3Reply(http.StatusOK, "")
+					response.Header.Set("ETag", `"etag"`)
+					return response, nil
+				case r.Method == http.MethodPost:
+					completes++
+					if completes == 1 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return fakeS3Reply(http.StatusNotFound, "NoSuchUpload"), nil
+				case r.Method == http.MethodHead:
+					heads++
+					require.Empty(t, r.URL.RawQuery)
+					response := fakeS3Reply(tc.headStatus, "")
+					value := tc.objectToken
+					if value == "match" {
+						value = token
+					}
+					response.Header.Set(multipartTokenHeader, value)
+					response.ContentLength = tc.objectSize
+					return response, nil
+				case r.Method == http.MethodDelete:
+					aborts++
+					return fakeS3Reply(http.StatusNotFound, "NoSuchUpload"), nil
+				default:
+					t.Fatalf("unexpected request %s %s", r.Method, r.URL)
+					return nil, nil
+				}
+			})
+			client.putHTTP = &http.Client{Transport: transport}
+			client.http = &http.Client{Transport: transport}
+			err := client.putMultipart(t.Context(), "object", strings.NewReader("abc"), 3, 3)
+			require.Equal(t, 2, completes)
+			require.Equal(t, 1, heads)
+			if tc.wantSuccess {
+				require.NoError(t, err)
+				require.Zero(t, aborts)
+			} else {
+				require.ErrorContains(t, err, "complete multipart upload")
+				require.Equal(t, 1, aborts)
+			}
+		})
+	}
+}
+
 func TestS3MultipartRejectsNonPositiveSizes(t *testing.T) {
 	client := testS3Client(t, &fakeStore{bucket: testBucket, prefix: testPrefix})
 	client.writeAccessKey, client.writeSecretKey = "writer", "secret"
