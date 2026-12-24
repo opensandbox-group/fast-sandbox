@@ -209,7 +209,10 @@ func (o *Orchestrator) CreateSnapshot(ctx context.Context, snapshot *apiv1alpha2
 			callErr = fmt.Errorf("%w: %w", ErrUnknownFastletOutcome, callErr)
 		}
 	}
-	return response.Snapshot, callErr
+	if response != nil {
+		return response.Snapshot, callErr
+	}
+	return nil, callErr
 }
 
 // refreshFastletObservation performs one best-effort synchronous heartbeat

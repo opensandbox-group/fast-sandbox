@@ -110,7 +110,10 @@ func (o *Orchestrator) CreateCheckpoint(ctx context.Context, sandbox *apiv1alpha
 			callErr = fmt.Errorf("%w: %w", ErrUnknownFastletOutcome, callErr)
 		}
 	}
-	return response.Snapshot, callErr
+	if response != nil {
+		return response.Snapshot, callErr
+	}
+	return nil, callErr
 }
 
 // checkpointTarget resolves the Fastlet that owns a pause checkpoint task.
