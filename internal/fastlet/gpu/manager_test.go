@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -202,4 +203,25 @@ func TestCorruptOrMissingJournalAfterAcquireFailsClosed(t *testing.T) {
 			require.False(t, m.Available())
 		})
 	}
+}
+
+func TestRetryEINTR(t *testing.T) {
+	calls := 0
+	err := retryEINTR(func() error {
+		calls++
+		if calls < 3 {
+			return unix.EINTR
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, calls)
+
+	calls = 0
+	err = retryEINTR(func() error {
+		calls++
+		return unix.EWOULDBLOCK
+	})
+	require.ErrorIs(t, err, unix.EWOULDBLOCK)
+	require.Equal(t, 1, calls)
 }

@@ -151,6 +151,54 @@ func TestVerifySandboxProcessesAbsentFollowsV1PidsRootSymlink(t *testing.T) {
 	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
 }
 
+func TestVerifySandboxProcessesAbsentV1SymlinkIsolation(t *testing.T) {
+	setupHierarchy := func(t *testing.T, root, name string) string {
+		t.Helper()
+		dir := filepath.Join(root, name, "kubepods", "burstable", "pod"+testPodUID, "fast-sandbox", sandboxCgroupName("sandbox-a"))
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, name, "cgroup.procs"), nil, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pids.current"), []byte("1\n"), 0o600))
+		return dir
+	}
+
+	t.Run("prefers real dir over escaping symlink", func(t *testing.T) {
+		root, outside := t.TempDir(), t.TempDir()
+		setupHierarchy(t, root, "cpu,pids")
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "cgroup.procs"), nil, 0o600))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "pids")))
+		require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
+	})
+
+	for _, relative := range []bool{false, true} {
+		name := "fails closed on absolute escaping symlink"
+		if relative {
+			name = "fails closed on relative escaping symlink"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			root, outside := filepath.Join(parent, "host-cgroup"), filepath.Join(parent, "outside-pids")
+			require.NoError(t, os.MkdirAll(root, 0o755))
+			require.NoError(t, os.MkdirAll(outside, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(outside, "cgroup.procs"), nil, 0o600))
+			target := outside
+			if relative {
+				target = filepath.Join("..", "outside-pids")
+			}
+			require.NoError(t, os.Symlink(target, filepath.Join(root, "pids")))
+			require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "escapes root")
+		})
+	}
+
+	t.Run("follows valid in-root symlink", func(t *testing.T) {
+		root := t.TempDir()
+		sandboxDir := setupHierarchy(t, root, "custom_hierarchy")
+		require.NoError(t, os.Symlink("custom_hierarchy", filepath.Join(root, "pids")))
+		require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
+		require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, "pids.current"), []byte("0\n"), 0o600))
+		require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+	})
+}
+
 func TestVerifyCgroupEmptyDistinguishesMissingDirFromMissingControlFile(t *testing.T) {
 	for _, unified := range []bool{true, false} {
 		dir := filepath.Join(t.TempDir(), "sandbox.scope")

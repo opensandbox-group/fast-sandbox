@@ -1,9 +1,11 @@
 package containerd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,11 +14,14 @@ import (
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -45,7 +50,7 @@ func emptyGPUCgroup(t *testing.T) string {
 
 func TestGPUInjectionUsesOnlyReservedCDIDevice(t *testing.T) {
 	directory := t.TempDir()
-	document := map[string]any{"cdiVersion": "0.5.0", "kind": "nvidia.com/gpu", "devices": []any{
+	document := map[string]any{"cdiVersion": "0.7.0", "kind": "nvidia.com/gpu", "devices": []any{
 		map[string]any{"name": testGPUUUID, "containerEdits": map[string]any{"env": []string{"ASSIGNED_GPU=one"}, "deviceNodes": []any{map[string]any{"path": "/dev/test-gpu", "hostPath": "/dev/null"}}}},
 		map[string]any{"name": "not-assigned", "containerEdits": map[string]any{"env": []string{"UNASSIGNED_GPU=visible"}}},
 	}}
@@ -532,6 +537,212 @@ func TestGPUNewTaskTimeoutRetainsLeaseUntilCgroupDrains(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{gpu.ResourceName + "=" + testGPUUUID}, alloc.Devices)
 }
+
+func TestGPUSpecOptsIsolationAndSandboxInitOrdering(t *testing.T) {
+	dir := t.TempDir()
+	doc, err := json.Marshal(map[string]any{"cdiVersion": "0.7.0", "kind": "nvidia.com/gpu", "devices": []any{
+		map[string]any{"name": testGPUUUID, "containerEdits": map[string]any{
+			"env":            []string{"ASSIGNED_GPU=one"},
+			"additionalGids": []uint32{44, 107},
+			"deviceNodes":    []any{map[string]any{"path": "/dev/test-gpu", "hostPath": "/dev/null"}},
+		}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nvidia.json"), doc, 0600))
+	require.NoError(t, cdilib.Configure(cdilib.WithSpecDirs(dir), cdilib.WithAutoRefresh(false)))
+	t.Cleanup(func() {
+		require.NoError(t, cdilib.Configure(cdilib.WithSpecDirs(cdilib.DefaultSpecDirs...), cdilib.WithAutoRefresh(true)))
+	})
+
+	imgCfg, err := json.Marshal(ocispec.Image{Config: ocispec.ImageConfig{
+		Entrypoint: []string{"/bin/true"},
+		Env:        []string{"NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_DRIVER_CAPABILITIES=compute,utility", "IMG_KEEP=yes"},
+	}})
+	require.NoError(t, err)
+	driver := newTestContainerdRuntime()
+	cfg := &fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Env: map[string]string{"NVIDIA_VISIBLE_DEVICES": "all", "USER_ENV": "ok"}}}
+	opts, _, err := driver.prepareSpecOpts(t.Context(), cfg, fastletapi.RuntimeAllocation{}, &fakeContainerdImage{config: imgCfg})
+	require.NoError(t, err)
+	applied := &oci.Spec{Linux: &specs.Linux{}}
+	for _, opt := range opts {
+		require.NoError(t, opt(t.Context(), nil, nil, applied))
+	}
+	require.Contains(t, applied.Process.Env, "IMG_KEEP=yes")
+	require.Contains(t, applied.Process.Env, "USER_ENV=ok")
+	require.Contains(t, applied.Process.Env, "NVIDIA_VISIBLE_DEVICES=void")
+	require.NotContains(t, applied.Process.Env, "NVIDIA_VISIBLE_DEVICES=all")
+	require.NotContains(t, applied.Process.Env, "NVIDIA_DRIVER_CAPABILITIES=compute,utility")
+
+	spec := &oci.Spec{Process: &specs.Process{
+		Args: []string{"/usr/bin/python", "app.py"},
+		Env:  []string{"NVIDIA_VISIBLE_DEVICES=all", "USER_CONFIG=kept", "NVIDIA_DRIVER_CAPABILITIES=all", "NVIDIA_VISIBLE_DEVICES=0"},
+		User: specs.User{UID: 1000, GID: 1001, AdditionalGids: []uint32{20}},
+	}}
+	for _, opt := range []oci.SpecOpts{
+		withNVIDIAEnvBaseline(),
+		gpuSpecOpt(&fastletapi.GPUAllocation{Devices: []string{gpu.ResourceName + "=" + testGPUUUID}}),
+		withSandboxInit(),
+	} {
+		require.NoError(t, opt(t.Context(), nil, nil, spec))
+	}
+	require.Equal(t, uint32(1000), *spec.Linux.Devices[0].UID)
+	require.Equal(t, uint32(1001), *spec.Linux.Devices[0].GID)
+	require.Equal(t, []string{"/.fast/bin/sandbox-init", "--config", "/.fast/run/infra.json", "--user-uid", "1000", "--user-gid", "1001", "--user-additional-gids", "20,44,107", "--", "/usr/bin/python", "app.py"}, spec.Process.Args)
+	require.Zero(t, spec.Process.User.UID)
+	require.Zero(t, spec.Process.User.GID)
+	require.Equal(t, []string{"USER_CONFIG=kept", "NVIDIA_VISIBLE_DEVICES=void", "ASSIGNED_GPU=one"}, spec.Process.Env)
+}
+
+func newForeignGPUTestPair(t *testing.T, store containers.Store) (*BackendRuntime, *gpu.Manager, fastletapi.SandboxIdentity) {
+	t.Helper()
+	journal := t.TempDir()
+	driverB := newTestContainerdRuntime()
+	driverB.fastletPodUID, driverB.ownerAnchorRoot, driverB.gpuCgroupRoot = "pod-b", t.TempDir(), emptyGPUCgroup(t)
+	mgrA, err := gpu.New(journal, []string{testGPUUUID}, 1, "pod-a", driverB.containerdNamespace(), driverB.gpuRuntimeEndpoint())
+	require.NoError(t, err)
+	driverB.gpuManager, err = gpu.New(journal, []string{otherGPUUUID}, 1, "pod-b", driverB.containerdNamespace(), driverB.gpuRuntimeEndpoint())
+	require.NoError(t, err)
+	driverB.client, err = containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
+		containerd.WithContainerStore(store), containerd.WithTaskClient(&orphanGPUTaskClient{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{driverB.snapshotter(): &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { closeTestGPURuntime(t, driverB) })
+	id := fastletapi.SandboxIdentity{
+		SandboxUID: "sandbox-a", Namespace: "default", Name: "sb-a",
+		FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-2", InstanceGeneration: 2, AssignmentAttempt: 1, RouteGeneration: 1,
+	}
+	return driverB, mgrA, id
+}
+
+func TestGPUForeignLeaseGenerationFencingAndRecovery(t *testing.T) {
+	t.Run("stale delete ignores newer foreign lease and rejects reclaim or same-gen", func(t *testing.T) {
+		store := &singleGPUContainerStore{}
+		driverB, mgrA, newer := newForeignGPUTestPair(t, store)
+		t.Cleanup(func() { require.NoError(t, mgrA.Close()) })
+		store.container = containers.Container{ID: newer.SandboxUID, Labels: map[string]string{
+			"fast-sandbox.io/managed": "true", "fast-sandbox.io/sandbox-uid": newer.SandboxUID,
+			"fast-sandbox.io/sandbox-namespace": newer.Namespace, "fast-sandbox.io/sandbox-name": newer.Name,
+			"fast-sandbox.io/fastlet-uid": newer.FastletPodUID, "fast-sandbox.io/runtime-instance-id": newer.RuntimeInstanceID,
+			"fast-sandbox.io/instance-generation": "2", "fast-sandbox.io/assignment-attempt": "1",
+			"fast-sandbox.io/gpu-devices": `["` + gpu.ResourceName + "=" + testGPUUUID + `"]`,
+		}}
+		_, err := mgrA.Acquire(newer)
+		require.NoError(t, err)
+		older := newer
+		older.FastletPodUID, older.RuntimeInstanceID, older.InstanceGeneration = "pod-b", "runtime-1", 1
+		require.NoError(t, driverB.anchorStore().save(&ownerAnchor{Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive, Identity: older}))
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		anchor, err := driverB.anchorStore().load(older.SandboxUID)
+		require.NoError(t, err)
+		require.Nil(t, anchor)
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		require.False(t, store.deleted)
+		require.ErrorIs(t, driverB.reclaimStaleGPULease(t.Context(), older), ErrIdentityMismatch)
+		sameGen := newer
+		sameGen.FastletPodUID, sameGen.RuntimeInstanceID = "pod-b", "runtime-other"
+		require.ErrorIs(t, driverB.DeleteSandbox(t.Context(), sameGen), ErrIdentityMismatch)
+		lease, found, err := mgrA.Lookup(newer.SandboxUID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, newer, lease.Owner)
+	})
+
+	t.Run("disjoint dead foreign lease with creating anchor unblocks after owner exits", func(t *testing.T) {
+		driverB, mgrA, replacement := newForeignGPUTestPair(t, &missingGPUContainerStore{})
+		older := replacement
+		older.FastletPodUID, older.RuntimeInstanceID, older.InstanceGeneration = "pod-a", "runtime-1", 1
+		replacement.FastletPodUID = "pod-b"
+		_, err := mgrA.Acquire(older)
+		require.NoError(t, err)
+		require.NoError(t, driverB.anchorStore().save(&ownerAnchor{Version: ownerAnchorVersion, Phase: ownerAnchorPhaseCreating, Identity: replacement}))
+		require.ErrorContains(t, driverB.recoverRuntimeResources(t.Context(), nil), "active Fastlet owner")
+		anchor, err := driverB.anchorStore().load(replacement.SandboxUID)
+		require.NoError(t, err)
+		require.NotNil(t, anchor)
+		require.NoError(t, mgrA.Close())
+		require.NoError(t, driverB.recoverRuntimeResources(t.Context(), nil))
+		anchor, err = driverB.anchorStore().load(replacement.SandboxUID)
+		require.NoError(t, err)
+		require.Nil(t, anchor)
+		alloc, err := driverB.gpuManager.Acquire(replacement)
+		require.NoError(t, err)
+		require.Equal(t, []string{gpu.ResourceName + "=" + otherGPUUUID}, alloc.Devices)
+	})
+
+	t.Run("stale local anchor converges over live newer foreign lease and container", func(t *testing.T) {
+		store := &singleGPUContainerStore{}
+		driverB, mgrA, newer := newForeignGPUTestPair(t, store)
+		t.Cleanup(func() { require.NoError(t, mgrA.Close()) })
+		store.container = containers.Container{ID: newer.SandboxUID, Labels: map[string]string{
+			"fast-sandbox.io/managed": "true", "fast-sandbox.io/sandbox-uid": newer.SandboxUID,
+			"fast-sandbox.io/sandbox-namespace": newer.Namespace, "fast-sandbox.io/sandbox-name": newer.Name,
+			"fast-sandbox.io/fastlet-uid": newer.FastletPodUID, "fast-sandbox.io/runtime-instance-id": newer.RuntimeInstanceID,
+			"fast-sandbox.io/instance-generation": "2", "fast-sandbox.io/assignment-attempt": "1",
+			"fast-sandbox.io/gpu-devices": `["` + gpu.ResourceName + "=" + testGPUUUID + `"]`,
+		}}
+		_, err := mgrA.Acquire(newer)
+		require.NoError(t, err)
+		older := newer
+		older.FastletPodUID, older.RuntimeInstanceID, older.InstanceGeneration = "pod-b", "runtime-1", 1
+		require.NoError(t, driverB.anchorStore().save(&ownerAnchor{Version: ownerAnchorVersion, Phase: ownerAnchorPhaseCreating, Identity: older}))
+		require.NoError(t, driverB.recoverRuntimeResources(t.Context(), nil))
+		anchor, err := driverB.anchorStore().load(older.SandboxUID)
+		require.NoError(t, err)
+		require.Nil(t, anchor)
+		lease, found, err := mgrA.Lookup(newer.SandboxUID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, newer, lease.Owner)
+	})
+}
+
+type singleGPUContainerStore struct {
+	containers.Store
+	container containers.Container
+	deleted   bool
+}
+
+func (s *singleGPUContainerStore) Get(_ context.Context, id string) (containers.Container, error) {
+	if id == s.container.ID {
+		return s.container, nil
+	}
+	return containers.Container{}, errdefs.ErrNotFound
+}
+
+func (s *singleGPUContainerStore) Delete(context.Context, string) error {
+	s.deleted = true
+	return fmt.Errorf("foreign GPU container must not be deleted")
+}
+
+type fakeContainerdImage struct {
+	containerd.Image
+	config []byte
+}
+
+func (f *fakeContainerdImage) Config(context.Context) (ocispec.Descriptor, error) {
+	return ocispec.Descriptor{MediaType: images.MediaTypeDockerSchema2Config, Size: int64(len(f.config))}, nil
+}
+func (f *fakeContainerdImage) ContentStore() content.Store { return fakeContentStore{data: f.config} }
+
+type fakeContentStore struct {
+	content.Store
+	data []byte
+}
+
+func (s fakeContentStore) ReaderAt(context.Context, ocispec.Descriptor) (content.ReaderAt, error) {
+	return fakeContentReaderAt{Reader: bytes.NewReader(s.data), size: int64(len(s.data))}, nil
+}
+
+type fakeContentReaderAt struct {
+	*bytes.Reader
+	size int64
+}
+
+func (r fakeContentReaderAt) Close() error { return nil }
+func (r fakeContentReaderAt) Size() int64  { return r.size }
+
+var _ io.ReaderAt = fakeContentReaderAt{}
 
 type fakeCloser struct{ closed bool }
 

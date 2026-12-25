@@ -274,27 +274,12 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 	}
 	defer release()
 
-	lease, hasGPULease, err := r.lookupGPULease(identity.SandboxUID)
+	hasGPULease, err := r.reconcileGPULeaseForDelete(ctx, identity)
 	if err != nil {
 		return err
 	}
-	if hasGPULease && lease.Owner.FastletPodUID != r.fastletPodUID {
-		// A failed Create can retry cleanup before it can retry admission.
-		// Reconcile the old lease without ever deleting the foreign runtime,
-		// then continue so any local anchor or slot for this UID also converges.
-		if err := r.releaseGPULease(ctx, lease); err != nil {
-			return err
-		}
-		hasGPULease = false
-	}
-	if hasGPULease && !lease.MatchesOwner(identity) {
-		if err := r.reclaimEarlierLocalGPULease(ctx, lease, identity); err != nil {
-			return err
-		}
-		hasGPULease = false
-	}
 
-	current, currentIsGPU, err := r.lookupOwnedIdentity(ctx, identity.SandboxUID)
+	current, currentIsGPU, err := r.lookupOwnedIdentity(ctx, identity)
 	if err != nil {
 		return err
 	}
@@ -461,19 +446,19 @@ func (r *BackendRuntime) validatePodScope(identity fastletapi.SandboxIdentity) e
 // anchor. A nil identity with a nil error means nothing is owned under this
 // UID and the delete is idempotent. Any unreadable evidence fails closed.
 // The caller holds the Sandbox UID lifecycle lock.
-func (r *BackendRuntime) lookupOwnedIdentity(ctx context.Context, sandboxUID string) (owned *fastletapi.SandboxIdentity, isGPU bool, err error) {
+func (r *BackendRuntime) lookupOwnedIdentity(ctx context.Context, requested fastletapi.SandboxIdentity) (owned *fastletapi.SandboxIdentity, isGPU bool, err error) {
 	if r.client == nil {
 		return nil, false, ErrRuntimeNotInitialized
 	}
-	live, err := r.loadSandboxMetadata(ctx, sandboxUID)
+	live, err := r.loadSandboxMetadata(ctx, requested.SandboxUID)
 	if err != nil {
 		return nil, false, err
 	}
-	if live != nil {
+	if live != nil && !r.isNewerForeignGPUContainer(live, requested) {
 		identity := live.Config.Identity
 		return &identity, live.Allocation.GPU != nil, nil
 	}
-	anchor, err := r.anchorStore().load(sandboxUID)
+	anchor, err := r.anchorStore().load(requested.SandboxUID)
 	if err != nil {
 		return nil, false, err
 	}

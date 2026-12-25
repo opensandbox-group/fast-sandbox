@@ -1511,7 +1511,7 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 			return nil, fmt.Errorf("%s is a platform-owned sidecar name", container.Name)
 		}
 	}
-	if err := validatePlatformOwnedStorage(podSpec); err != nil {
+	if err := validatePlatformOwnedStorage(podSpec, pool.Spec.SandboxResources.GPUs > 0); err != nil {
 		return nil, err
 	}
 	if err := mergeNodeSelector(podSpec, profile.Deployment.NodeSelector); err != nil {
@@ -1957,7 +1957,8 @@ func componentLogVolumes() []corev1.Volume {
 	}
 }
 
-func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
+func validatePlatformOwnedStorage(podSpec *corev1.PodSpec, hasGPU bool) error {
+	var gpuPaths map[string]string
 	reservedVolumes := map[string]string{
 		tmpVolumeName:                 tmpDir,
 		infraToolsVolumeName:          infraHostPath,
@@ -1972,6 +1973,12 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 		componentlog.LogVolumeName:    componentlog.LogDirectory,
 		fastletAuthTokenVolumeName:    fastletAuthTokenMountPath,
 	}
+	if hasGPU {
+		gpuPaths = reservedGPUStoragePaths()
+		for name, path := range gpuPaths {
+			reservedVolumes[name] = path
+		}
+	}
 	for _, volume := range podSpec.Volumes {
 		if _, reserved := reservedVolumes[volume.Name]; reserved {
 			return fmt.Errorf("%s is a platform-owned volume name", volume.Name)
@@ -1979,8 +1986,9 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 	}
 	for _, container := range append(append([]corev1.Container(nil), podSpec.InitContainers...), podSpec.Containers...) {
 		for _, mount := range container.VolumeMounts {
+			cleanMountPath := filepath.Clean(mount.MountPath)
 			for name, path := range reservedVolumes {
-				if mount.Name == name || mount.MountPath == path {
+				if mount.Name == name || cleanMountPath == filepath.Clean(path) {
 					return fmt.Errorf("container %q uses volume name %s or mount path %s reserved by the platform", container.Name, name, path)
 				}
 			}
@@ -1988,8 +1996,14 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 			// subPath mount of any template volume can shadow an individual file
 			// inside it, and containerd applies the parent directory before the
 			// subpath. Reject everything at or under the directory.
-			if strings.HasPrefix(filepath.Clean(mount.MountPath)+"/", fastletAuthTokenMountPath+"/") {
+			if strings.HasPrefix(cleanMountPath+"/", fastletAuthTokenMountPath+"/") {
 				return fmt.Errorf("container %q mounts %q inside the projected credential directory %s", container.Name, mount.MountPath, fastletAuthTokenMountPath)
+			}
+			for _, gpuPath := range gpuPaths {
+				cleanGPUPath := filepath.Clean(gpuPath)
+				if strings.HasPrefix(cleanMountPath+"/", cleanGPUPath+"/") {
+					return fmt.Errorf("container %q mounts %q inside platform-owned GPU directory %s", container.Name, mount.MountPath, cleanGPUPath)
+				}
 			}
 		}
 	}
@@ -2770,16 +2784,18 @@ func mergeRuntimeHostPaths(podSpec *corev1.PodSpec, container *corev1.Container,
 
 		mountFound := false
 		for _, mount := range container.VolumeMounts {
+			cleanMountPath := filepath.Clean(mount.MountPath)
+			cleanReqPath := filepath.Clean(requirement.MountPath)
 			if mount.Name == requirement.Name {
 				mountFound = true
 				// Reject subPath/subPathExpr so a template cannot redirect a shared
 				// node hostPath (such as runtime sockets or GPU lease state) into an isolated subdirectory.
-				if mount.MountPath != requirement.MountPath || mount.ReadOnly != requirement.ReadOnly ||
+				if cleanMountPath != cleanReqPath || mount.ReadOnly != requirement.ReadOnly ||
 					mount.SubPath != "" || mount.SubPathExpr != "" ||
 					mountPropagation(mount.MountPropagation) != requirement.MountPropagation {
 					return fmt.Errorf("fastletTemplate mount %q conflicts with runtime mount %q", requirement.Name, requirement.MountPath)
 				}
-			} else if mount.MountPath == requirement.MountPath {
+			} else if cleanMountPath == cleanReqPath {
 				return fmt.Errorf("fastletTemplate mount path %q is reserved by runtime volume %q", requirement.MountPath, requirement.Name)
 			}
 		}
