@@ -154,12 +154,26 @@ func (r *BackendRuntime) lookupGPULease(sandboxID string) (gpu.Lease, bool, erro
 	return r.gpuManager.Lookup(sandboxID)
 }
 
+func sameSandboxName(a, b fastletapi.SandboxIdentity) bool {
+	return a.SandboxUID == b.SandboxUID && a.Namespace == b.Namespace && a.Name == b.Name
+}
+
+func (r *BackendRuntime) isNewerForeignGPUContainer(live *SandboxMetadata, requested fastletapi.SandboxIdentity) bool {
+	return r.gpuManager != nil && live != nil && live.Allocation.GPU != nil &&
+		live.Config.Identity.FastletPodUID != r.fastletPodUID &&
+		sameSandboxName(requested, live.Config.Identity) &&
+		earlierRuntimeAttempt(requested, live.Config.Identity)
+}
+
 func (r *BackendRuntime) reclaimStaleGPULease(ctx context.Context, owner fastletapi.SandboxIdentity) error {
 	lease, found, err := r.lookupGPULease(owner.SandboxUID)
 	if err != nil || !found || lease.MatchesOwner(owner) {
 		return err
 	}
 	if lease.Owner.FastletPodUID != r.fastletPodUID {
+		if !sameSandboxName(lease.Owner, owner) || !earlierRuntimeAttempt(lease.Owner, owner) {
+			return fmt.Errorf("%w: GPU lease belongs to another Fastlet runtime instance", ErrIdentityMismatch)
+		}
 		return r.releaseGPULease(ctx, lease)
 	}
 	return r.reclaimEarlierLocalGPULease(ctx, lease, owner)
@@ -168,11 +182,44 @@ func (r *BackendRuntime) reclaimStaleGPULease(ctx context.Context, owner fastlet
 // Only fence-reclaim strictly earlier generations or attempts for the same Sandbox.
 func (r *BackendRuntime) reclaimEarlierLocalGPULease(ctx context.Context, lease gpu.Lease, owner fastletapi.SandboxIdentity) error {
 	previous := lease.Owner
-	if !earlierRuntimeAttempt(previous, owner) || previous.FastletPodUID != owner.FastletPodUID || previous.Namespace != owner.Namespace || previous.Name != owner.Name {
+	if !earlierRuntimeAttempt(previous, owner) || previous.FastletPodUID != owner.FastletPodUID || !sameSandboxName(previous, owner) {
 		return errors.New("GPU lease belongs to a different runtime instance")
 	}
 	// Verify the old runtime independently of the new attempt's identity.
 	return r.releaseGPULease(ctx, lease)
+}
+
+// reconcileForeignGPULease handles a lease owned by another Fastlet Pod:
+// reclaim strictly older attempts, ignore strictly newer attempts, and fail
+// closed on same-generation or unrelated collisions.
+func (r *BackendRuntime) reconcileForeignGPULease(ctx context.Context, lease gpu.Lease, local *fastletapi.SandboxIdentity) error {
+	if local != nil && sameSandboxName(lease.Owner, *local) {
+		if earlierRuntimeAttempt(lease.Owner, *local) {
+			return r.releaseGPULease(ctx, lease)
+		}
+		if earlierRuntimeAttempt(*local, lease.Owner) {
+			return nil
+		}
+	}
+	err := fmt.Errorf("%w: GPU lease for %s belongs to another Fastlet %s", ErrIdentityMismatch, lease.Owner.SandboxUID, lease.Owner.FastletPodUID)
+	if local != nil {
+		logIdentityRejection(ctx, err, "rejected Sandbox GPU lease operation: lease belongs to another Fastlet attempt", *local, lease.Owner)
+	}
+	return err
+}
+
+func (r *BackendRuntime) reconcileGPULeaseForDelete(ctx context.Context, identity fastletapi.SandboxIdentity) (bool, error) {
+	lease, hasGPULease, err := r.lookupGPULease(identity.SandboxUID)
+	if err != nil || !hasGPULease {
+		return hasGPULease, err
+	}
+	if lease.Owner.FastletPodUID != r.fastletPodUID {
+		return false, r.reconcileForeignGPULease(ctx, lease, &identity)
+	}
+	if !lease.MatchesOwner(identity) {
+		return false, r.reclaimEarlierLocalGPULease(ctx, lease, identity)
+	}
+	return true, nil
 }
 
 func (r *BackendRuntime) releaseFailedCreateGPU(ctx context.Context, owner fastletapi.SandboxIdentity, allocation *fastletapi.GPUAllocation) error {

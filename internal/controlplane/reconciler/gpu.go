@@ -19,6 +19,15 @@ import (
 
 const nvidiaGPU corev1.ResourceName = "nvidia.com/gpu"
 
+func reservedGPUStoragePaths() map[string]string {
+	return map[string]string{
+		"gpu-pod-resources": runtimecatalog.GPUPodResourcesMountPath,
+		"gpu-cdi-etc":       cdi.DefaultStaticDir,
+		"gpu-cdi-run":       cdi.DefaultDynamicDir,
+		"gpu-leases":        runtimecatalog.GPUStateRoot,
+	}
+}
+
 func gpuFastletReady(pod *corev1.Pod, info placement.FastletInfo, now time.Time) bool {
 	return pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil &&
 		podConditionTrue(pod.Status.Conditions, corev1.PodReady) && !placement.PodDrainRequested(pod) &&
@@ -82,9 +91,9 @@ func applyGPUResources(pool *apiv1alpha2.SandboxPool, plan runtimeenv.ResolvedRu
 	return mergeRuntimeHostPaths(pod, owner, requirements)
 }
 
-// validateActiveGPUAllocation blocks live per-Pod GPU count changes while
-// child Fastlet Pods exist, because each GPU Fastlet reserves a fixed device
-// count while slot scheduling derives capacity from the current Pool spec.
+// validateActiveGPUAllocation blocks live per-Pod GPU count and slot-factor
+// changes while child Fastlet Pods exist, because each GPU Fastlet reserves a
+// fixed device count while slot scheduling derives capacity from the current Pool spec.
 func validateActiveGPUAllocation(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) error {
 	wanted := int64(pool.Spec.SandboxResources.GPUs) * int64(pool.Spec.MaxSandboxesPerPod)
 	for i := range pods {
@@ -92,14 +101,67 @@ func validateActiveGPUAllocation(pool *apiv1alpha2.SandboxPool, pods []corev1.Po
 		if !metav1.IsControlledBy(pod, pool) || len(pod.Spec.Containers) == 0 {
 			continue
 		}
-		qty := pod.Spec.Containers[0].Resources.Requests[nvidiaGPU]
-		existing := qty.Value()
+		var existing int64
+		for j := range pod.Spec.Containers {
+			qty := pod.Spec.Containers[j].Resources.Requests[nvidiaGPU]
+			existing += qty.Value()
+		}
 		if existing != wanted && (existing > 0 || wanted > 0) {
 			return fmt.Errorf(
 				"cannot change per-Pod GPU allocation from %d to %d while Fastlet Pods are active; revert the Pool spec, scale to zero first, or create a new Pool",
 				existing, wanted,
 			)
 		}
+		if existing > 0 && wanted > 0 {
+			if raw, ok := containerEnvValue(fastletContainerForPod(pool, pod).Env, "FASTLET_CAPACITY"); ok {
+				capVal, err := strconv.ParseInt(raw, 10, 64)
+				if err == nil && capVal == int64(pool.Spec.MaxSandboxesPerPod) {
+					continue
+				}
+				if err == nil && capVal > 0 && existing%capVal == 0 {
+					return fmt.Errorf("cannot change GPU allocation from gpus=%d/maxSandboxesPerPod=%d to gpus=%d/maxSandboxesPerPod=%d while Fastlet Pods are active; revert the Pool spec, scale to zero first, or create a new Pool",
+						existing/capVal, capVal, pool.Spec.SandboxResources.GPUs, pool.Spec.MaxSandboxesPerPod)
+				}
+				return fmt.Errorf("cannot change maxSandboxesPerPod from %q to %d on an active GPU Pool; revert the Pool spec, scale to zero first, or create a new Pool",
+					raw, pool.Spec.MaxSandboxesPerPod)
+			}
+		}
 	}
 	return nil
+}
+
+func fastletContainerForPod(pool *apiv1alpha2.SandboxPool, pod *corev1.Pod) *corev1.Container {
+	var byTemplate, byCap *corev1.Container
+	templateName := ""
+	if len(pool.Spec.FastletTemplate.Spec.Containers) > 0 {
+		templateName = pool.Spec.FastletTemplate.Spec.Containers[0].Name
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if name, ok := containerEnvValue(c.Env, "FAST_SANDBOX_GPU_CONTAINER_NAME"); ok && name != "" && name == c.Name {
+			return c
+		}
+		if byTemplate == nil && templateName != "" && c.Name == templateName {
+			byTemplate = c
+		}
+		if _, ok := containerEnvValue(c.Env, "FASTLET_CAPACITY"); byCap == nil && ok {
+			byCap = c
+		}
+	}
+	if byTemplate != nil {
+		return byTemplate
+	}
+	if byCap != nil {
+		return byCap
+	}
+	return &pod.Spec.Containers[0]
+}
+
+func containerEnvValue(env []corev1.EnvVar, name string) (string, bool) {
+	for _, item := range env {
+		if item.Name == name {
+			return item.Value, true
+		}
+	}
+	return "", false
 }

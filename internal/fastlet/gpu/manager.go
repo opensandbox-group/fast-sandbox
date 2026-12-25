@@ -124,12 +124,27 @@ func New(root string, ids []string, perSandbox int, podUID, namespace, endpoint 
 	return m, nil
 }
 
+func flockFile(fd, how int) error {
+	return retryEINTR(func() error {
+		return unix.Flock(fd, how)
+	})
+}
+
+func retryEINTR(fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 func lockGPU(root, id string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(root, id+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := flockFile(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lock.Close()
 		return nil, fmt.Errorf("GPU %s still has an active Fastlet owner: %w", id, err)
 	}
@@ -146,7 +161,7 @@ func (m *Manager) lockAndReadJournal() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+	if err = flockFile(int(f.Fd()), unix.LOCK_EX); err != nil {
 		_ = f.Close()
 		return nil, err
 	}

@@ -58,6 +58,15 @@ func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID s
 	if err != nil {
 		return nil, err
 	}
+	var localIdentity fastletapi.SandboxIdentity
+	if anchor != nil {
+		localIdentity = anchor.Identity
+	} else if hasSlot {
+		localIdentity = identityFromOwner(slot.Owner, r.fastletPodUID)
+	}
+	if localIdentity.SandboxUID != "" && r.isNewerForeignGPUContainer(live, localIdentity) {
+		live = nil
+	}
 	switch {
 	case live != nil:
 		if anchor == nil || !sameAnchorAttempt(anchor.Identity, live.Config.Identity) {
@@ -101,20 +110,12 @@ func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID s
 // failing step does not hide another; the anchor, when present, is removed
 // only when every step is confirmed, keeping the teardown retryable.
 func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardown) error {
-	if err := r.deleteContainerdSandbox(ctx, scope.sandboxID); err != nil {
+	if err := r.teardownContainerd(ctx, scope); err != nil {
 		return err
 	}
 	var cleanupErrs []error
-	if lease, hasGPULease, err := r.lookupGPULease(scope.sandboxID); err != nil {
-		cleanupErrs = append(cleanupErrs, fmt.Errorf("lookup GPU lease: %w", err))
-	} else if hasGPULease {
-		if lease.Owner.FastletPodUID != r.fastletPodUID {
-			cleanupErrs = append(cleanupErrs, errors.New("cannot release a GPU lease owned by another Fastlet"))
-		} else if scope.anchor != nil && !lease.MatchesOwner(scope.anchor.Identity) {
-			cleanupErrs = append(cleanupErrs, errors.New("GPU lease belongs to a different runtime instance"))
-		} else if err := r.releaseGPULease(ctx, lease); err != nil {
-			cleanupErrs = append(cleanupErrs, fmt.Errorf("release GPU lease: %w", err))
-		}
+	if err := r.reconcileGPULeaseForTeardown(ctx, scope); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
 	}
 	if r.infraMgr != nil {
 		if scope.anchor != nil {
@@ -142,6 +143,50 @@ func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandb
 			"instanceGeneration", scope.anchor.Identity.InstanceGeneration,
 			"assignmentAttempt", scope.anchor.Identity.AssignmentAttempt,
 			"slotID", scope.anchor.Allocation.Network.SlotID)
+	}
+	return nil
+}
+
+func (r *BackendRuntime) teardownContainerd(ctx context.Context, scope *sandboxTeardown) error {
+	if r.gpuManager != nil && scope.anchor != nil {
+		live, err := r.loadSandboxMetadata(ctx, scope.sandboxID)
+		if err != nil {
+			return err
+		}
+		// A newer attempt on another Fastlet now owns this container ID in the
+		// shared namespace; only converge this Pod's local cgroup and bookkeeping.
+		if r.isNewerForeignGPUContainer(live, scope.anchor.Identity) {
+			if r.podCgroup != nil {
+				if err := r.podCgroup.RemoveSandboxGroups(podcgroup.HostRoot, scope.sandboxID); err != nil {
+					return fmt.Errorf("remove Sandbox cgroup: %w", err)
+				}
+			}
+			return nil
+		}
+	}
+	return r.deleteContainerdSandbox(ctx, scope.sandboxID)
+}
+
+func (r *BackendRuntime) reconcileGPULeaseForTeardown(ctx context.Context, scope *sandboxTeardown) error {
+	lease, hasGPULease, err := r.lookupGPULease(scope.sandboxID)
+	if err != nil {
+		return fmt.Errorf("lookup GPU lease: %w", err)
+	}
+	if !hasGPULease {
+		return nil
+	}
+	if lease.Owner.FastletPodUID != r.fastletPodUID {
+		var local *fastletapi.SandboxIdentity
+		if scope.anchor != nil {
+			local = &scope.anchor.Identity
+		}
+		return r.reconcileForeignGPULease(ctx, lease, local)
+	}
+	if scope.anchor != nil && !lease.MatchesOwner(scope.anchor.Identity) {
+		return errors.New("GPU lease belongs to a different runtime instance")
+	}
+	if err := r.releaseGPULease(ctx, lease); err != nil {
+		return fmt.Errorf("release GPU lease: %w", err)
 	}
 	return nil
 }

@@ -441,6 +441,11 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 	if err := r.convergeRetainedAnchorLocked(ctx, identity.SandboxUID); err != nil {
 		return nil, err
 	}
+	if r.gpuManager != nil {
+		if err := r.reclaimStaleGPULease(ctx, identity); err != nil {
+			return nil, err
+		}
+	}
 	// The Creating anchor precedes slot acquisition: acquiring a slot is the
 	// first external side effect, and a crash after it must still record the
 	// owner of the bound slot.
@@ -450,9 +455,6 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 
 	var allocation fastletapi.RuntimeAllocation
 	if r.gpuManager != nil {
-		if err := r.reclaimStaleGPULease(ctx, identity); err != nil {
-			return nil, errors.Join(err, r.removeOwnerAnchorBestEffort(identity.SandboxUID))
-		}
 		gpuAllocation, err := r.gpuManager.Acquire(identity)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("reserve GPU: %w", err), r.removeOwnerAnchorBestEffort(identity.SandboxUID))
@@ -643,6 +645,7 @@ func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi
 	specOpts := []oci.SpecOpts{
 		oci.WithImageConfig(image),
 		oci.WithEnv(envMapToSlice(spec.Env)),
+		withNVIDIAEnvBaseline(),
 	}
 	if len(originalArgs) > 0 {
 		specOpts = append(specOpts, oci.WithProcessArgs(originalArgs...))
@@ -677,17 +680,40 @@ func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi
 	if len(mounts) > 0 {
 		specOpts = append(specOpts, oci.WithMounts(mounts))
 	}
+	if allocation.GPU != nil {
+		// Apply CDI edits before withSandboxInit zeroes spec.Process.User so device
+		// nodes inherit the image UID/GID and CDI AdditionalGIDs flow to the child.
+		specOpts = append(specOpts, gpuSpecOpt(allocation.GPU))
+	}
 	if infraInstance != nil && infraInstance.WrapperRequired {
 		specOpts = append(specOpts, withSandboxInit())
 	}
 
 	networkNamespace := specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: network.NamespacePath}
 	specOpts = append(specOpts, oci.WithLinuxNamespace(networkNamespace))
-	if allocation.GPU != nil {
-		specOpts = append(specOpts, gpuSpecOpt(allocation.GPU))
-	}
 
 	return specOpts, infraInstance, nil
+}
+
+// withNVIDIAEnvBaseline clears legacy nvidia-container-runtime env controls so
+// CUDA images and tenant env vars cannot expose host GPUs; GPU Sandboxes
+// receive only their leased devices via CDI.
+func withNVIDIAEnvBaseline() oci.SpecOpts {
+	return func(_ context.Context, _ oci.Client, _ *containers.Container, spec *oci.Spec) error {
+		if spec.Process == nil {
+			spec.Process = &specs.Process{}
+		}
+		filtered := make([]string, 0, len(spec.Process.Env)+1)
+		for _, entry := range spec.Process.Env {
+			key, _, _ := strings.Cut(entry, "=")
+			if key == "NVIDIA_VISIBLE_DEVICES" || key == "NVIDIA_DRIVER_CAPABILITIES" {
+				continue
+			}
+			filtered = append(filtered, entry)
+		}
+		spec.Process.Env = append(filtered, "NVIDIA_VISIBLE_DEVICES=void")
+		return nil
+	}
 }
 
 func (r *BackendRuntime) sandboxCgroupSpecOpt(sandboxID string) (oci.SpecOpts, error) {

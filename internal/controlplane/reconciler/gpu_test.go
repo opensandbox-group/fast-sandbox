@@ -224,6 +224,18 @@ func TestGPUPoolRejectsPerPodAllocationChangeWhileActive(t *testing.T) {
 		return pod
 	}
 
+	newSidecarPod := func(pool *apiv1alpha2.SandboxPool, gpus, capacity string, prependSidecar bool) corev1.Pod {
+		pod := newControlledPod(pool, gpus, true)
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{
+			{Name: "FAST_SANDBOX_GPU_CONTAINER_NAME", Value: "fastlet"},
+			{Name: "FASTLET_CAPACITY", Value: capacity},
+		}
+		if prependSidecar {
+			pod.Spec.Containers = append([]corev1.Container{{Name: "injected-sidecar"}}, pod.Spec.Containers...)
+		}
+		return pod
+	}
+
 	t.Run("validateActiveGPUAllocation", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
@@ -269,6 +281,29 @@ func TestGPUPoolRejectsPerPodAllocationChangeWhileActive(t *testing.T) {
 				name: "GPU pool with empty or uncontrolled pods allowed",
 				pool: newPool(1, 2),
 				pods: func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newControlledPod(p, "1", false)} },
+			},
+			{
+				name:    "factor swap blocked",
+				pool:    newPool(2, 2),
+				pods:    func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newSidecarPod(p, "4", "4", false)} },
+				wantErr: "gpus=1/maxSandboxesPerPod=4 to gpus=2/maxSandboxesPerPod=2",
+			},
+			{
+				name: "prepended sidecar unchanged allowed",
+				pool: newPool(1, 2),
+				pods: func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newSidecarPod(p, "2", "2", true)} },
+			},
+			{
+				name:    "prepended sidecar factor swap blocked",
+				pool:    newPool(2, 1),
+				pods:    func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newSidecarPod(p, "2", "2", true)} },
+				wantErr: "gpus=1/maxSandboxesPerPod=2 to gpus=2/maxSandboxesPerPod=1",
+			},
+			{
+				name:    "prepended sidecar allocation change blocked",
+				pool:    newPool(1, 3),
+				pods:    func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newSidecarPod(p, "2", "2", true)} },
+				wantErr: "from 2 to 3",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -368,4 +403,67 @@ func TestGPUPoolRejectsPerPodAllocationChangeWhileActive(t *testing.T) {
 		require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
 		require.Empty(t, pods.Items)
 	})
+}
+
+func TestGPUReservedStorageRejectedInTemplate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	catalog := runtimecatalog.Builtin()
+	r := &SandboxPoolReconciler{Scheme: scheme, Catalog: catalog}
+	plan, err := runtimeenv.ResolveDefault(catalog, apiv1alpha2.RuntimeContainer)
+	require.NoError(t, err)
+	limits := corev1.ResourceRequirements{Limits: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("128Mi"),
+	}}
+	build := func(gpus int32, spec corev1.PodSpec) error {
+		pool := resourceAwareScalingPool()
+		pool.Spec.Runtime = apiv1alpha2.RuntimeContainer
+		pool.Spec.SandboxResources.GPUs = gpus
+		pool.Spec.FastletTemplate.Spec = spec
+		_, err := r.constructPodWithRuntimePlan(pool, plan)
+		return err
+	}
+
+	require.NoError(t, build(0, corev1.PodSpec{
+		Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		Containers: []corev1.Container{{
+			Name: "fastlet", Image: "fastlet:test",
+			VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/etc/cdi"}},
+		}},
+	}))
+	for name := range reservedGPUStoragePaths() {
+		require.ErrorContains(t, build(1, corev1.PodSpec{
+			Volumes: []corev1.Volume{{Name: name}}, Containers: []corev1.Container{{Name: "fastlet", Image: "fastlet:test"}},
+		}), "platform-owned volume name")
+	}
+	for _, tc := range []struct {
+		name, mountPath, subPath, wantErr string
+		init                              bool
+	}{
+		{name: "sidecar gpu-leases exact", mountPath: "/var/lib/fast-sandbox/gpu", wantErr: "reserved by the platform"},
+		{name: "sidecar gpu-leases trailing slash", mountPath: "/var/lib/fast-sandbox/gpu/", wantErr: "reserved by the platform"},
+		{name: "sidecar gpu-leases subpath", mountPath: "/var/lib/fast-sandbox/gpu/leases.json", subPath: "leases.json", wantErr: "inside platform-owned GPU directory"},
+		{name: "init pod-resources socket", mountPath: "/run/fast-sandbox/pod-resources/kubelet.sock", init: true, wantErr: "inside platform-owned GPU directory"},
+		{name: "sidecar etc cdi file", mountPath: "/etc/cdi/nvidia.yaml", wantErr: "inside platform-owned GPU directory"},
+		{name: "init var run cdi file", mountPath: "/var/run/cdi/custom.yaml", init: true, wantErr: "inside platform-owned GPU directory"},
+		{name: "sibling path allowed", mountPath: "/var/lib/fast-sandbox/gpu-other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := corev1.Container{Name: "extra", Image: "extra:test", Resources: limits, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: tc.mountPath, SubPath: tc.subPath}}}
+			spec := corev1.PodSpec{
+				Volumes:    []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+				Containers: []corev1.Container{{Name: "fastlet", Image: "fastlet:test"}},
+			}
+			if tc.init {
+				spec.InitContainers = []corev1.Container{extra}
+			} else {
+				spec.Containers = append(spec.Containers, extra)
+			}
+			if tc.wantErr == "" {
+				require.NoError(t, build(1, spec))
+			} else {
+				require.ErrorContains(t, build(1, spec), tc.wantErr)
+			}
+		})
+	}
 }
