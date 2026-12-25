@@ -91,11 +91,13 @@ func defaultVolumeEnv() volumeEnv {
 }
 
 type volumeHandle struct {
-	fd        int
-	devPath   string
-	readOnly  bool
-	frozen    bool
-	fromTier2 bool
+	fd           int
+	devPath      string
+	fsUUID       string
+	readOnly     bool
+	frozen       bool
+	fromTier2    bool
+	busyDetached bool
 }
 
 type volumeState struct {
@@ -277,6 +279,7 @@ func (v *volumeState) commitOpenedVolumes(opened map[string]*volumeHandle) {
 		for k, prev := range v.fds {
 			if k == id || filepath.Base(prev.devPath) == devBase {
 				h.frozen = h.frozen || prev.frozen
+				h.busyDetached = h.busyDetached || prev.busyDetached
 				_ = v.env.closeFD(prev.fd)
 				delete(v.fds, k)
 			}
@@ -392,7 +395,7 @@ func (v *volumeState) trackExistingVolume(vol VolumeSpec, devPath, canonicalMoun
 	if err != nil {
 		return fmt.Errorf("reopen existing volume %s: %w", vol.FSUUID, err)
 	}
-	opened[vol.FSUUID] = &volumeHandle{fd: fd, devPath: devPath, readOnly: vol.ReadOnly, fromTier2: true}
+	opened[vol.FSUUID] = &volumeHandle{fd: fd, devPath: devPath, fsUUID: vol.FSUUID, readOnly: vol.ReadOnly, fromTier2: true}
 	return nil
 }
 
@@ -465,7 +468,7 @@ func (v *volumeState) detachStagedVolumes(staged []*stagedVolume, rollbackMounts
 		}
 		rollbackMounts[st.stagingIdx] = ""
 		_ = os.Remove(st.stagingDir)
-		opened[st.vol.FSUUID] = &volumeHandle{fd: sbFD, devPath: st.devPath, readOnly: st.vol.ReadOnly}
+		opened[st.vol.FSUUID] = &volumeHandle{fd: sbFD, devPath: st.devPath, fsUUID: st.vol.FSUUID, readOnly: st.vol.ReadOnly}
 	}
 	return nil
 }

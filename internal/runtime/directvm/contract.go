@@ -230,9 +230,18 @@ type InstanceRecord struct {
 	// strictly before guest vCPUs resumed, or only holds ROX volumes, so any
 	// cleanup retry (DeleteSandbox, startup recovery, or terminal cleanup)
 	// re-pauses acquired volume leases instead of calling Release.
-	RollbackCheckpointVolumes bool   `json:"rollbackCheckpointVolumes,omitempty"`
-	FailureMessage            string `json:"failureMessage,omitempty"`
-	ResourcesReleased         bool   `json:"resourcesReleased,omitempty"`
+	RollbackCheckpointVolumes bool `json:"rollbackCheckpointVolumes,omitempty"`
+	// RWORecoveryAll durably records that pre-stop volume quiesce failed or
+	// could not attribute a busy-detached writable mount, requiring every
+	// attached RWO volume to be released with NeedsRecovery=true across
+	// teardown retries or Fastlet restarts.
+	RWORecoveryAll bool `json:"rwoRecoveryAll,omitempty"`
+	// RWORecoveryClaims durably records sorted RWO claim names whose guest
+	// mounts fell back to FIFREEZE + MNT_DETACH before VMM.Stop, preserving
+	// the per-volume recovery fence across teardown retries.
+	RWORecoveryClaims []string `json:"rwoRecoveryClaims,omitempty"`
+	FailureMessage    string   `json:"failureMessage,omitempty"`
+	ResourcesReleased bool     `json:"resourcesReleased,omitempty"`
 }
 
 // VolumeAttachment pairs a storage-backend-neutral PreparedVolume with its
@@ -358,10 +367,18 @@ type VMMVolumeValidator interface {
 	ValidateVolumeBoot(boot BootParameters, volumes []fastletapi.SandboxVolumeSpec) error
 }
 
+// VolumeQuiesceResult reports writable volume recovery requirements from
+// pre-stop guest unmount quiesce when one or more RWO mounts hit EBUSY and
+// fall back to FIFREEZE + MNT_DETACH without a clean ext4 unmount.
+type VolumeQuiesceResult struct {
+	NeedsRecoveryFSUUIDs []string
+	AllRWONeedRecovery   bool
+}
+
 // VMMVolumeQuiescer is the optional engine extension that flushes and unmounts
 // attached RWO volumes inside the guest over guest-control prior to VMM.Stop.
 type VMMVolumeQuiescer interface {
-	QuiesceVolumesForStop(ctx context.Context, vm VMRef, boot BootParameters, volumes []volumecontract.PersistedVolumeAttachment) error
+	QuiesceVolumesForStop(ctx context.Context, vm VMRef, boot BootParameters, volumes []volumecontract.PersistedVolumeAttachment) (VolumeQuiesceResult, error)
 }
 
 // NetworkManager is the narrow network slot contract satisfied by

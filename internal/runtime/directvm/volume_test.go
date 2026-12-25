@@ -152,6 +152,7 @@ type volumeAwareVMM struct {
 
 	volMu              sync.Mutex
 	validateErr        error
+	quiesceRes         directvm.VolumeQuiesceResult
 	quiesceErr         error
 	lastStartSpec      directvm.VMStartSpec
 	lastRestoreSpec    directvm.VMStartSpec
@@ -179,13 +180,14 @@ func (v *volumeAwareVMM) ValidateVolumeBoot(_ directvm.BootParameters, _ []fastl
 	return v.validateErr
 }
 
-func (v *volumeAwareVMM) QuiesceVolumesForStop(_ context.Context, _ directvm.VMRef, _ directvm.BootParameters, _ []volumecontract.PersistedVolumeAttachment) error {
+func (v *volumeAwareVMM) QuiesceVolumesForStop(_ context.Context, _ directvm.VMRef, _ directvm.BootParameters, _ []volumecontract.PersistedVolumeAttachment) (directvm.VolumeQuiesceResult, error) {
 	v.events.add("vmm.QuiesceVolumesForStop")
 	v.volMu.Lock()
 	v.quiesceInvocations++
+	res := v.quiesceRes
 	err := v.quiesceErr
 	v.volMu.Unlock()
-	return err
+	return res, err
 }
 
 func sampleVolumeSpec(claimName string, readOnly, deleteOnTermination bool) fastletapi.SandboxVolumeSpec {
@@ -374,6 +376,256 @@ func TestCoordinatorVolumeDeleteQuiesceTimeoutSetsNeedsRecovery(t *testing.T) {
 	// Now ROX attach succeeds cleanly.
 	_, err = h.coord.EnsureSandbox(context.Background(), inRO)
 	require.NoError(t, err)
+}
+
+func TestCoordinatorVolumeDeleteBusyDetachSetsPerVolumeNeedsRecovery(t *testing.T) {
+	t.Run("selective_per_volume_recovery_blocks_busy_rox_and_spares_clean_rwo", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		// Seed ws-ro first so it can be attached ReadOnly alongside two RWO claims.
+		seedID := makeIdentity("sb-seed-ro", 1, 1)
+		seedIn := makeEnsureInput(seedID, "tpl:pci")
+		seedIn.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-ro", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), seedIn)
+		require.NoError(t, err)
+		require.NoError(t, h.coord.DeleteSandbox(context.Background(), seedID))
+
+		id1 := makeIdentity("sb-multi-rwo", 1, 1)
+		in1 := makeEnsureInput(id1, "tpl:pci")
+		in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{
+			sampleVolumeSpec("ws-clean", false, false),
+			sampleVolumeSpec("ws-busy", false, false),
+			sampleVolumeSpec("ws-ro", true, false),
+		}
+		_, err = h.coord.EnsureSandbox(context.Background(), in1)
+		require.NoError(t, err)
+
+		rec, ok := h.store.get(id1.SandboxUID)
+		require.True(t, ok)
+		var busyUUID string
+		for _, att := range rec.Volumes {
+			if att.ClaimName == "ws-busy" {
+				busyUUID = att.FSUUID
+			}
+		}
+		require.NotEmpty(t, busyUUID)
+
+		// Guest unmount returned nil (no RPC error), but ws-busy fell back to FIFREEZE + MNT_DETACH.
+		volDriver.mu.Lock()
+		volDriver.releaseCalls = nil
+		volDriver.mu.Unlock()
+		volVMM.volMu.Lock()
+		volVMM.quiesceRes = directvm.VolumeQuiesceResult{NeedsRecoveryFSUUIDs: []string{busyUUID}}
+		volVMM.volMu.Unlock()
+
+		require.NoError(t, h.coord.DeleteSandbox(context.Background(), id1))
+
+		gotByClaim := make(map[string]volumecontract.ReleaseOptions)
+		volDriver.mu.Lock()
+		for _, call := range volDriver.releaseCalls {
+			gotByClaim[call.claimName] = call.opts
+		}
+		volDriver.mu.Unlock()
+		require.Len(t, gotByClaim, 3)
+		assert.True(t, gotByClaim["ws-busy"].NeedsRecovery, "busy-detached RWO claim must set NeedsRecovery=true")
+		assert.False(t, gotByClaim["ws-clean"].NeedsRecovery, "cleanly unmounted sibling RWO claim must keep NeedsRecovery=false")
+		assert.False(t, gotByClaim["ws-ro"].NeedsRecovery, "ROX claim must never set NeedsRecovery=true")
+
+		// Clean sibling RWO claim admits ROX immediately.
+		idROClean := makeIdentity("sb-rox-clean", 1, 1)
+		inROClean := makeEnsureInput(idROClean, "tpl:pci")
+		inROClean.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-clean", true, false)}
+		_, err = h.coord.EnsureSandbox(context.Background(), inROClean)
+		require.NoError(t, err)
+
+		// Busy-detached RWO claim blocks ROX with ErrVolumeRecoveryRequired until RWO recovery mounts it.
+		idROBusy := makeIdentity("sb-rox-busy", 1, 1)
+		inROBusy := makeEnsureInput(idROBusy, "tpl:pci")
+		inROBusy.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-busy", true, false)}
+		_, err = h.coord.EnsureSandbox(context.Background(), inROBusy)
+		require.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+
+		// Next RWO mount on ws-busy receives Prepared.NeedsRecovery=true and clears it via MarkMounted.
+		volVMM.volMu.Lock()
+		volVMM.quiesceRes = directvm.VolumeQuiesceResult{}
+		volVMM.volMu.Unlock()
+		idRepair := makeIdentity("sb-rwo-repair", 1, 1)
+		inRepair := makeEnsureInput(idRepair, "tpl:pci")
+		inRepair.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-busy", false, false)}
+		_, err = h.coord.EnsureSandbox(context.Background(), inRepair)
+		require.NoError(t, err)
+		volVMM.volMu.Lock()
+		assert.True(t, volVMM.lastStartSpec.Volumes[0].Prepared.NeedsRecovery)
+		volVMM.volMu.Unlock()
+		require.NoError(t, h.coord.DeleteSandbox(context.Background(), idRepair))
+
+		_, err = h.coord.EnsureSandbox(context.Background(), inROBusy)
+		require.NoError(t, err)
+	})
+
+	for _, tc := range []struct {
+		name string
+		res  directvm.VolumeQuiesceResult
+	}{
+		{name: "all_rwo_fallback_flag", res: directvm.VolumeQuiesceResult{AllRWONeedRecovery: true}},
+		{name: "unmatched_fsuuid_fails_closed", res: directvm.VolumeQuiesceResult{NeedsRecoveryFSUUIDs: []string{"ffffffff-ffff-5fff-8fff-ffffffffffff"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			fakeDriver := drivertest.NewFakeBlockDriver(store)
+			var volDriver *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+
+			h := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriver
+			})
+
+			seedID := makeIdentity("sb-seed-ro", 1, 1)
+			seedIn := makeEnsureInput(seedID, "tpl:pci")
+			seedIn.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-ro", false, false)}
+			_, err := h.coord.EnsureSandbox(context.Background(), seedIn)
+			require.NoError(t, err)
+			require.NoError(t, h.coord.DeleteSandbox(context.Background(), seedID))
+
+			id := makeIdentity("sb-fallback", 1, 1)
+			in := makeEnsureInput(id, "tpl:pci")
+			in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{
+				sampleVolumeSpec("ws-a", false, false),
+				sampleVolumeSpec("ws-b", false, false),
+				sampleVolumeSpec("ws-ro", true, false),
+			}
+			_, err = h.coord.EnsureSandbox(context.Background(), in)
+			require.NoError(t, err)
+
+			volDriver.mu.Lock()
+			volDriver.releaseCalls = nil
+			volDriver.mu.Unlock()
+			volVMM.volMu.Lock()
+			volVMM.quiesceRes = tc.res
+			volVMM.volMu.Unlock()
+
+			require.NoError(t, h.coord.DeleteSandbox(context.Background(), id))
+
+			gotByClaim := make(map[string]volumecontract.ReleaseOptions)
+			volDriver.mu.Lock()
+			for _, call := range volDriver.releaseCalls {
+				gotByClaim[call.claimName] = call.opts
+			}
+			volDriver.mu.Unlock()
+			require.Len(t, gotByClaim, 3)
+			assert.True(t, gotByClaim["ws-a"].NeedsRecovery)
+			assert.True(t, gotByClaim["ws-b"].NeedsRecovery)
+			assert.False(t, gotByClaim["ws-ro"].NeedsRecovery)
+		})
+	}
+
+	t.Run("vmm_stop_failure_persists_recovery_disposition_across_retry", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			cfg.Store.(*fakeInstanceStore).jsonRoundTrip = true
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		seedID := makeIdentity("sb-seed-ro", 1, 1)
+		seedIn := makeEnsureInput(seedID, "tpl:pci")
+		seedIn.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-ro", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), seedIn)
+		require.NoError(t, err)
+		require.NoError(t, h.coord.DeleteSandbox(context.Background(), seedID))
+
+		id := makeIdentity("sb-stop-retry", 1, 1)
+		in := makeEnsureInput(id, "tpl:pci")
+		in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{
+			sampleVolumeSpec("ws-clean", false, false),
+			sampleVolumeSpec("ws-busy", false, false),
+			sampleVolumeSpec("ws-ro", true, false),
+		}
+		_, err = h.coord.EnsureSandbox(context.Background(), in)
+		require.NoError(t, err)
+
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		var busyUUID string
+		for _, att := range rec.Volumes {
+			if att.ClaimName == "ws-busy" {
+				busyUUID = att.FSUUID
+			}
+		}
+		require.NotEmpty(t, busyUUID)
+
+		// Attempt 1: guest reports ws-busy lazy-detached, then VMM.Stop fails while VM stays alive.
+		volDriver.mu.Lock()
+		volDriver.releaseCalls = nil
+		volDriver.mu.Unlock()
+		volVMM.volMu.Lock()
+		volVMM.quiesceRes = directvm.VolumeQuiesceResult{NeedsRecoveryFSUUIDs: []string{busyUUID}}
+		volVMM.volMu.Unlock()
+		volVMM.mu.Lock()
+		volVMM.stopErr = errors.New("transient VMM stop error")
+		volVMM.mu.Unlock()
+
+		h.events.reset()
+		err = h.coord.DeleteSandbox(context.Background(), id)
+		require.ErrorIs(t, err, directvm.ErrExitUnconfirmed)
+
+		// Recovery disposition must have been committed strictly before VMM.Stop.
+		ev1 := h.events.snapshot()
+		idxQuiesce := indexOfEvent(ev1, "vmm.QuiesceVolumesForStop")
+		idxCommit := indexOfEvent(ev1, "store.Commit:Running")
+		idxStop := indexOfEvent(ev1, "vmm.Stop")
+		require.True(t, idxQuiesce >= 0 && idxQuiesce < idxCommit && idxCommit < idxStop,
+			"expected QuiesceVolumesForStop -> store.Commit -> VMM.Stop ordering: %v", ev1)
+
+		persisted, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		assert.False(t, persisted.RWORecoveryAll)
+		assert.Equal(t, []string{"ws-busy"}, persisted.RWORecoveryClaims)
+
+		// Attempt 2: even if a restarted guest helper reports no dirty mounts on retry,
+		// persisted RWORecoveryClaims preserves NeedsRecovery=true on ws-busy.
+		volVMM.volMu.Lock()
+		volVMM.quiesceRes = directvm.VolumeQuiesceResult{}
+		volVMM.volMu.Unlock()
+		volVMM.mu.Lock()
+		volVMM.stopErr = nil
+		volVMM.mu.Unlock()
+
+		require.NoError(t, h.coord.DeleteSandbox(context.Background(), id))
+
+		gotByClaim := make(map[string]volumecontract.ReleaseOptions)
+		volDriver.mu.Lock()
+		for _, call := range volDriver.releaseCalls {
+			gotByClaim[call.claimName] = call.opts
+		}
+		volDriver.mu.Unlock()
+		require.Len(t, gotByClaim, 3)
+		assert.True(t, gotByClaim["ws-busy"].NeedsRecovery, "persisted busy RWO fence must survive VMM.Stop retry")
+		assert.False(t, gotByClaim["ws-clean"].NeedsRecovery)
+		assert.False(t, gotByClaim["ws-ro"].NeedsRecovery)
+	})
 }
 
 func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {

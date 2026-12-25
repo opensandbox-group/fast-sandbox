@@ -11,6 +11,6 @@ type volumeState struct{}
 func newVolumeState() *volumeState                         { return &volumeState{} }
 func (*volumeState) close()                                {}
 func (*volumeState) mountVolumes([]VolumeSpec, bool) error { return errVolumesUnsupported }
-func (*volumeState) quiesceVolumes(VolumeQuiesceAction, int64, string) error {
-	return errVolumesUnsupported
+func (*volumeState) quiesceVolumes(VolumeQuiesceAction, int64, string) (VolumeQuiesceResult, error) {
+	return VolumeQuiesceResult{}, errVolumesUnsupported
 }
