@@ -9,6 +9,8 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	actionapi "fast-sandbox/internal/protocol/action"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // newVaultTransferManager wires a manager declaring the egress handler with
@@ -107,9 +109,9 @@ func TestVaultTransferFailsForUnregisteredSandbox(t *testing.T) {
 	require.Empty(t, stateCalls(caller))
 }
 
-// A Handler without the vaultTransfer capability (older build predating the
-// vault operations, or vault persistence not configured) must not fail the
-// checkpoint: the transfer is skipped and the pause proceeds without a vault.
+// A Handler without the vaultTransfer capability skips ExportVault (pause
+// proceeds without a vault) while failing closed on ImportVault when an
+// artifact carries vault.json (OSEP-0040).
 func TestVaultTransferSkipsWhenHandlerNotVaultCapable(t *testing.T) {
 	manager, caller := newVaultTransferManager(t)
 	caller.mu.Lock()
@@ -117,8 +119,144 @@ func TestVaultTransferSkipsWhenHandlerNotVaultCapable(t *testing.T) {
 	caller.mu.Unlock()
 
 	require.NoError(t, manager.ExportVault(context.Background(), "a", "/tmp/vault.json"))
-	require.NoError(t, manager.ImportVault(context.Background(), "a", "/tmp/vault.json"))
+	err := manager.ImportVault(context.Background(), "a", "/tmp/vault.json")
+	require.ErrorContains(t, err, "vaultTransfer=false")
 	require.Empty(t, stateCalls(caller))
+}
+
+func TestVaultImportFailsClosedWhenHandlerDisabledOrUndeclared(t *testing.T) {
+	t.Run("vault handler disabled", func(t *testing.T) {
+		caller := &fakeCaller{instanceID: "handler-1", vaultTransfer: true, templateStateExport: true}
+		manager, err := NewManager([]apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, caller)
+		require.NoError(t, err)
+		manager.probe(context.Background())
+
+		err = manager.ImportVault(context.Background(), "a", "/tmp/vault.json")
+		require.ErrorContains(t, err, "not configured or declared")
+		err = manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json")
+		require.ErrorContains(t, err, "not configured or declared")
+		// Policy import keeps existing skip behavior when no vault handler is configured.
+		require.NoError(t, manager.ImportPolicy(context.Background(), "a", "/tmp/policy.json"))
+		require.Empty(t, stateCalls(caller))
+	})
+
+	t.Run("vault handler undeclared on pool", func(t *testing.T) {
+		caller := &fakeCaller{instanceID: "handler-1", vaultTransfer: true, templateStateExport: true}
+		manager, err := NewManager([]apiv1alpha2.ActionHandler{{Name: "audit", TargetHTTPPort: 18081}}, caller)
+		require.NoError(t, err)
+		manager.SetVaultHandler("egress")
+		manager.probe(context.Background())
+
+		err = manager.ImportVault(context.Background(), "a", "/tmp/vault.json")
+		require.ErrorContains(t, err, "not configured or declared")
+		err = manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json")
+		require.ErrorContains(t, err, "not configured or declared")
+		require.Empty(t, stateCalls(caller))
+	})
+
+	t.Run("template vault import rejects missing vaultTransfer capability", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.vaultTransfer = false
+		caller.templateStateExport = true
+		caller.mu.Unlock()
+
+		err := manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json")
+		require.ErrorContains(t, err, "vaultTransfer=false")
+		require.Empty(t, stateCalls(caller))
+	})
+}
+
+func TestStateTransferScopeGatedOnScopedStateTransfer(t *testing.T) {
+	t.Run("legacy handler without scopedStateTransfer omits Scope", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.templateStateExport = true
+		caller.scopedStateTransfer = false
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportVault(context.Background(), "a", "/tmp/cp-exp.json"))
+		require.NoError(t, manager.ImportVault(context.Background(), "a", "/tmp/cp-imp.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/tpl-exp.json"))
+		require.NoError(t, manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/tpl-imp.json"))
+		for _, call := range stateCalls(caller) {
+			require.Empty(t, call.request.Snapshot.Scope)
+		}
+	})
+
+	t.Run("capable handler receives checkpoint and template Scope", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.templateStateExport = true
+		caller.scopedStateTransfer = true
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportVault(context.Background(), "a", "/tmp/cp-exp.json"))
+		require.NoError(t, manager.ImportVault(context.Background(), "a", "/tmp/cp-imp.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/tpl-exp.json"))
+		require.NoError(t, manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/tpl-imp.json"))
+
+		calls := stateCalls(caller)
+		require.Len(t, calls, 4)
+		require.Equal(t, actionapi.SnapshotScopeCheckpoint, calls[0].request.Snapshot.Scope)
+		require.Equal(t, actionapi.SnapshotScopeCheckpoint, calls[1].request.Snapshot.Scope)
+		require.Equal(t, actionapi.SnapshotScopeTemplate, calls[2].request.Snapshot.Scope)
+		require.Equal(t, actionapi.SnapshotScopeTemplate, calls[3].request.Snapshot.Scope)
+	})
+}
+
+func TestStateTransferFallsBackToDurableIdentityWhenActionStateUnregistered(t *testing.T) {
+	caller := &fakeCaller{
+		instanceID:          "handler-1",
+		vaultTransfer:       true,
+		policyTransfer:      true,
+		templateStateExport: true,
+		scopedStateTransfer: true,
+	}
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, caller)
+	require.NoError(t, err)
+	manager.SetVaultHandler("egress")
+	manager.probe(context.Background())
+
+	id := fastletapi.SandboxIdentity{
+		SandboxUID:         "sb-recover-1",
+		Name:               "sandbox-recover",
+		Namespace:          "tenant-a",
+		FastletPodUID:      "pod-1",
+		InstanceGeneration: 3,
+		AssignmentAttempt:  2,
+		RuntimeInstanceID:  "rt-recover-1",
+		RouteGeneration:    4,
+	}
+	netAlloc := fastletapi.NetworkAllocation{
+		IP:          "10.42.0.9",
+		Gateway:     "10.42.0.1",
+		PrivateCIDR: "10.42.0.0/24",
+		HostVeth:    "veth9",
+	}
+	ctx := runtimecontract.WithStateTransferIdentity(context.Background(), runtimecontract.StateTransferIdentity{
+		Identity: id,
+		Network:  netAlloc,
+		Restored: true,
+	})
+
+	require.NoError(t, manager.ImportVault(ctx, id.SandboxUID, "/state/vault.json"))
+	calls := stateCalls(caller)
+	require.Len(t, calls, 1)
+	req := calls[0].request
+	require.Equal(t, actionapi.OperationVaultImport, req.Operation)
+	require.Equal(t, id.SandboxUID, req.Sandbox.UID)
+	require.Equal(t, id.Name, req.Sandbox.Name)
+	require.Equal(t, id.Namespace, req.Sandbox.Namespace)
+	require.Equal(t, id.RuntimeInstanceID, req.Revision.RuntimeInstanceID)
+	require.Equal(t, AttachmentIDForIdentity(id), req.Revision.AttachmentID)
+	require.Equal(t, id.RouteGeneration, req.Revision.RouteGeneration)
+	require.Equal(t, netAlloc.IP, req.Attachment.Network.IP)
+	require.Equal(t, actionapi.SnapshotScopeCheckpoint, req.Snapshot.Scope)
+
+	// Mismatched UID on context still fails closed.
+	err = manager.ImportVault(ctx, "different-uid", "/state/vault.json")
+	require.ErrorContains(t, err, "no registered Action state")
 }
 
 // An unreachable Handler is not a capability answer: the probe failure fails

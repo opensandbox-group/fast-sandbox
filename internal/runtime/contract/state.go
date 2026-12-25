@@ -2,6 +2,8 @@ package contract
 
 import (
 	"context"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // StateKind names the egress-owned state slice a StateMover carries across
@@ -72,4 +74,34 @@ type StateMover interface {
 	// ImportState lands the bundle source file as the subject's state of
 	// kind, re-stamped by the Handler with the restored runtime fence.
 	ImportState(ctx context.Context, sandboxUID string, kind StateKind, bundlePath string) error
+}
+
+// StateTransferIdentity carries durable runtime identity and network metadata
+// on ctx for StateMover invocations that run before the Action Manager's
+// in-memory per-sandbox table is populated (e.g. Fastlet startup Recover()).
+type StateTransferIdentity struct {
+	Identity fastletapi.SandboxIdentity
+	Network  fastletapi.NetworkAllocation
+	Restored bool
+}
+
+type stateTransferIdentityKey struct{}
+
+// WithStateTransferIdentity attaches durable runtime identity to ctx for
+// downstream StateMover transfer envelope construction.
+func WithStateTransferIdentity(ctx context.Context, identity StateTransferIdentity) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, stateTransferIdentityKey{}, identity)
+}
+
+// StateTransferIdentityFromContext returns any durable StateTransferIdentity
+// attached to ctx.
+func StateTransferIdentityFromContext(ctx context.Context) (StateTransferIdentity, bool) {
+	if ctx == nil {
+		return StateTransferIdentity{}, false
+	}
+	id, ok := ctx.Value(stateTransferIdentityKey{}).(StateTransferIdentity)
+	return id, ok && id.Identity.SandboxUID != ""
 }

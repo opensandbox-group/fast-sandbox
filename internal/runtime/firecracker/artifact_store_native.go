@@ -143,13 +143,14 @@ func loadAndValidateNativeManifest(
 		return loadedNativeManifest{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	manifestDigest := artifacts.SHA256Of(payload)
-	if err := validateNativeManifestConstraints(manifest, manifestDigest, config.Desired); err != nil {
+	if err := validateNativeManifestConstraints(manifest, manifestDigest, config); err != nil {
 		return loadedNativeManifest{}, err
 	}
 	return loadedNativeManifest{manifest: manifest, digest: manifestDigest, present: true}, nil
 }
 
-func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDigest string, desired fastletapi.SandboxDesiredSpec) error {
+func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDigest string, config fastletapi.RuntimeSandboxConfig) error {
+	desired := config.Desired
 	if sum := desired.RootfsBootDigest; sum != "" {
 		if manifestDigest != normalizeSHA256Hex(sum) {
 			return fmt.Errorf("%w: native rootfs manifest digest mismatch", ErrInvalidConfig)
@@ -164,6 +165,28 @@ func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDi
 	if desired.Restore != nil && desired.Restore.ArtifactDigest != "" &&
 		manifestDigest != normalizeSHA256Hex(desired.Restore.ArtifactDigest) {
 		return fmt.Errorf("%w: native checkpoint manifest digest mismatch", ErrInvalidConfig)
+	}
+	if err := validateNativeResumeOwner(manifest, config); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Checkpoints are instance-private and cannot be booted as golden templates or
+// resumed by a different sandbox (aligned with validateOCIResumeOwner).
+func validateNativeResumeOwner(manifest artifacts.VMManifest, config fastletapi.RuntimeSandboxConfig) error {
+	var owner *artifacts.CheckpointOwner
+	if manifest.Platform != nil {
+		owner = manifest.Platform.Checkpoint
+	}
+	if config.Desired.Restore != nil && owner == nil {
+		return fmt.Errorf("%w: native resume reference is not a checkpoint", ErrInvalidConfig)
+	}
+	if owner == nil {
+		return nil
+	}
+	if config.Desired.Restore == nil || owner.SandboxUID != config.Identity.SandboxUID || owner.Namespace != config.Identity.Namespace {
+		return fmt.Errorf("%w: native checkpoint belongs to a different sandbox", ErrInvalidConfig)
 	}
 	return nil
 }

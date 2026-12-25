@@ -143,9 +143,14 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	// Step 8: Complete carried platform-state import before committing Running
-	// and before data-plane readiness reconciliation. Import failure degrades
-	// state without failing restore/create.
-	c.completePendingPlatformStateImport(ctx, &record)
+	// and before data-plane readiness reconciliation. StateKindVault failures
+	// fail closed via rollbackPostLaunch so one-shot checkpoints are preserved;
+	// StateKindPolicy retains degrade-to-CRD-binding posture (OSEP-0040).
+	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+		preservePausedAfterLaunch := prepared.Boot.Kind == BootKindCheckpoint && len(res.volumes) > 0 && !hasRWOVolume(record.Volumes)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
+		return nil, err
+	}
 
 	// Step 9: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
@@ -454,7 +459,11 @@ func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing Instanc
 
 	obs, inspectErr := c.vmm.Inspect(ctx, existing.Attempt, bootParamsForRecord(existing))
 	if existing.Phase == InstancePhaseStarting && inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !existing.RecoveryRequired && !existing.BootRecoveryPending && !existing.CaptureFenced {
-		c.completePendingPlatformStateImport(ctx, &existing)
+		if err := c.completePendingPlatformStateImport(ctx, &existing); err != nil {
+			preservePausedAfterLaunch := existing.Prepared != nil && existing.Prepared.Boot.Kind == BootKindCheckpoint && len(existing.Volumes) > 0 && !hasRWOVolume(existing.Volumes)
+			c.rollbackPostLaunch(ctx, existing, false, true, false, preservePausedAfterLaunch)
+			return nil, err
+		}
 		existing.Phase = InstancePhaseRunning
 		existing.PID = obs.PID
 		if existing.UserProcessStartedAt.IsZero() {

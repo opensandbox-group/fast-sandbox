@@ -4376,3 +4376,95 @@ func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
 		assert.Equal(t, []string{"GOMAXPROCS=" + strconv.Itoa(fsbVMMaxProcs(runtime.GOMAXPROCS(0)))}, found)
 	})
 }
+
+func TestNativeCheckpointOwnerValidationAlignedWithOCI(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+
+	const (
+		ckptRef = "native-ckpt-owner"
+		tplRef  = "native-tpl-non-ckpt"
+	)
+	ckptOwner := &artifacts.CheckpointOwner{SandboxUID: "sb-owner", Namespace: "tenant-a"}
+	ckptDoc := testBootManifestDoc(t, false, ckptOwner)
+	_, ckptDigest := seedNativeCacheEntry(t, h.stateRoot, ckptRef, ckptDoc, false, true)
+
+	tplDoc := testBootManifestDoc(t, false, nil)
+	_, tplDigest := seedNativeCacheEntry(t, h.stateRoot, tplRef, tplDoc, false, true)
+
+	t.Run("matching owner resumes cleanly", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		loaded, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.NoError(t, err)
+		assert.True(t, loaded.present)
+		assert.Equal(t, ckptDigest, loaded.digest)
+	})
+
+	t.Run("rejects mismatched SandboxUID", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-other", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects mismatched Namespace", func(t *testing.T) {
+		id := artifactTestIdentity("sb-owner", 2, 1)
+		id.Namespace = "tenant-b"
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects booting checkpoint manifest without Desired.Restore", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 1, 1),
+			Desired:  fastletapi.SandboxDesiredSpec{Image: ckptRef},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects restoring non-checkpoint template manifest", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/templates/tpl/manifest.json",
+					ArtifactDigest: tplDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, tplRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "not a checkpoint")
+	})
+}

@@ -2,8 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -283,11 +281,7 @@ func (m *SandboxManager) promoteDataPlaneReadyActions(metadata *SandboxMetadata)
 // actionAttachmentID is deliberately opaque outside Fastlet. It changes when
 // the concrete runtime, assignment, or published route is replaced.
 func actionAttachmentID(metadata *SandboxMetadata) string {
-	identity := metadata.Config.Identity
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%s",
-		identity.FastletPodUID, identity.AssignmentAttempt, identity.InstanceGeneration,
-		identity.RouteGeneration, identity.RuntimeInstanceID)))
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return fastletaction.AttachmentIDForIdentity(metadata.Config.Identity)
 }
 
 // actionStateChanged projects the Action Manager's lock-free snapshot into the
