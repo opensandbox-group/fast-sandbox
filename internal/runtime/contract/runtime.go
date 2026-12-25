@@ -51,6 +51,14 @@ type ArtifactCache interface {
 	PullImage(ctx context.Context, image string) error
 }
 
+// WarmImageCancelPolicy is an optional ArtifactCache extension indicating
+// whether cancelling the PullImage context for a given reference safely cancels
+// only that warm preheat attempt without disturbing shared node-side delivery
+// or pin operations. Runtimes that omit this interface default to direct cancel.
+type WarmImageCancelPolicy interface {
+	SupportsWarmPullCancel(image string) bool
+}
+
 // ImageDeliveryStatus reports the delivery state of an image that is not
 // (yet) present in the local cache.
 type ImageDeliveryStatus string

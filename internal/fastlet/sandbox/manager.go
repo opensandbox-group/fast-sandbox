@@ -101,10 +101,10 @@ type SandboxManager struct {
 	tombstones       map[string]fastletapi.SandboxIdentity
 	diagnostics      map[string][]fastletapi.SandboxDiagnosticEvent
 	diagnosticOrder  []string
+	cacheEpoch       string
 	cacheTracker     *fastletcache.Tracker
 	cacheProtection  *fastletcache.ProtectionIndex
-	warmImages       []string
-	warmImageStates  map[string]fastletapi.WarmImageState
+	warmReconciler   *warmImageReconciler
 	routePublisher   RoutePublisher
 	dataPlaneWorkers map[string]dataPlaneWorker
 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
@@ -206,11 +206,14 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		cacheSource = backend.Capabilities.Cache
 	}
 	protection := fastletcache.NewProtectionIndex(config.Clock.Now)
-	warmImageStates := make(map[string]fastletapi.WarmImageState, len(config.WarmImages))
-	for _, image := range config.WarmImages {
-		protection.Protect(image, fastletcache.ProtectWarm)
-		warmImageStates[image] = fastletapi.WarmImageState{Image: image, State: "Pulling"}
-	}
+	warmReconciler := newWarmImageReconciler(
+		config.FastletPodUID,
+		config.CacheEpoch,
+		backend.Capabilities.Cache,
+		protection,
+		config.Clock,
+		config.WarmImages,
+	)
 	if config.InfraManager != nil {
 		if config.InfraRevision != "" && config.InfraManager.Revision() != config.InfraRevision {
 			return nil, fmt.Errorf("infra revision %s does not match manager revision %s", config.InfraRevision, config.InfraManager.Revision())
@@ -230,12 +233,13 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		fastletPodUID: config.FastletPodUID,
 		clock:         config.Clock,
 		recovering:    config.RecoverOnStart, runtimeReady: !config.RecoverOnStart,
-		routeReady:      config.RoutePublisher == nil || !config.RecoverOnStart,
-		tombstones:      make(map[string]fastletapi.SandboxIdentity),
-		diagnostics:     make(map[string][]fastletapi.SandboxDiagnosticEvent),
-		cacheTracker:    fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
-		cacheProtection: protection, warmImages: append([]string(nil), config.WarmImages...),
-		warmImageStates:        warmImageStates,
+		routeReady:             config.RoutePublisher == nil || !config.RecoverOnStart,
+		tombstones:             make(map[string]fastletapi.SandboxIdentity),
+		diagnostics:            make(map[string][]fastletapi.SandboxDiagnosticEvent),
+		cacheEpoch:             config.CacheEpoch,
+		cacheTracker:           fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
+		cacheProtection:        protection,
+		warmReconciler:         warmReconciler,
 		readinessChanged:       make(chan struct{}),
 		routePublisher:         config.RoutePublisher,
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
@@ -257,74 +261,8 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 	return manager, nil
 }
 
-func (m *SandboxManager) WarmCache(ctx context.Context) error {
-	if len(m.warmImages) == 0 {
-		return nil
-	}
-	cache := m.caps.Cache
-	if cache == nil {
-		return ErrUnsupportedRuntime
-	}
-	semaphore := make(chan struct{}, 2)
-	var group sync.WaitGroup
-	var mu sync.Mutex
-	var result error
-	for _, state := range m.WarmImageStates() {
-		// Keep completed prewarms out of later passes to avoid resolving their tags again.
-		if state.State == "Cached" {
-			continue
-		}
-		image := state.Image
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
-			case <-ctx.Done():
-				mu.Lock()
-				result = errors.Join(result, ctx.Err())
-				mu.Unlock()
-				return
-			}
-			if err := cache.PullImage(ctx, image); err != nil {
-				recordWarmImagePull(err)
-				m.setWarmImageState(image, "Failed", err.Error())
-				mu.Lock()
-				result = errors.Join(result, fmt.Errorf("warm image %s: %w", image, err))
-				mu.Unlock()
-			} else {
-				recordWarmImagePull(nil)
-				m.setWarmImageState(image, "Cached", "")
-			}
-		}()
-	}
-	group.Wait()
-	return result
-}
-
-func (m *SandboxManager) setWarmImageState(image, state, message string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(message) > 512 {
-		message = message[:512]
-	}
-	m.warmImageStates[image] = fastletapi.WarmImageState{Image: image, State: state, Message: message}
-}
-
-func (m *SandboxManager) WarmImageStates() []fastletapi.WarmImageState {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	result := make([]fastletapi.WarmImageState, 0, len(m.warmImages))
-	for _, image := range m.warmImages {
-		state, found := m.warmImageStates[image]
-		if !found {
-			state = fastletapi.WarmImageState{Image: image, State: "Pulling"}
-		}
-		result = append(result, state)
-	}
-	return result
-}
+// WarmCache, RunWarmImageLoop, SyncWarmImages, WarmImageStates, and
+// WarmImagesSnapshot are implemented in warm_images.go.
 
 // PrepareInfra resolves and verifies the selected profile independently from
 // ordinary warmImages. Kubernetes Pod readiness may become true before this
@@ -1138,6 +1076,10 @@ func (m *SandboxManager) FastletPodUID() string {
 // unwind concurrently. The runtime driver lifecycle is owned by the process
 // assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
+	var warmWorkers []chan struct{}
+	if m.warmReconciler != nil {
+		warmWorkers = m.warmReconciler.cancelAllInFlight()
+	}
 	publishingWorkers := m.cancelPublishingTasksForShutdown()
 	reaperWorkers := m.activeReaperDoneChannels()
 	waitShutdown := func(kind string, channels []chan struct{}, timeout time.Duration) {
@@ -1159,6 +1101,9 @@ func (m *SandboxManager) Close() error {
 		}()
 		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
 		wg.Wait()
+	}
+	if len(warmWorkers) > 0 {
+		waitShutdown("warm-image", warmWorkers, reapShutdownGraceTimeout)
 	}
 	return nil
 }
