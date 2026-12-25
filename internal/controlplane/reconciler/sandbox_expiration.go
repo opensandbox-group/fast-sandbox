@@ -249,27 +249,37 @@ func (r *SandboxReconciler) deferExpirationCleanup(ctx context.Context, orchestr
 }
 
 func (r *SandboxReconciler) reconcileExpiredCleanup(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	pending, _, err := r.reconcileExpiredCleanupWithLoss(ctx, orchestrator, sandbox, true)
+	return pending, err
+}
+
+func (r *SandboxReconciler) reconcileExpiredCleanupWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, currentAssignmentDone bool) (bool, bool, error) {
 	value := sandbox.Annotations[annotationExpirationCleanup]
 	if value == "" {
-		return false, nil
+		return false, false, nil
 	}
 	var pending []expirationClaim
 	if err := json.Unmarshal([]byte(value), &pending); err != nil {
-		return true, err
+		return true, false, err
 	}
 	if len(pending) == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	claim := &pending[0]
 	target, err := expirationTarget(sandbox, claim)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
+	podLost := false
 	if claim.Assignment != "" {
-		done, err := r.ensureAssignedRuntimeDeleted(ctx, orchestrator, target)
+		done, lost, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, target, false)
 		if err != nil || !done {
-			return true, err
+			return true, false, err
 		}
+		podLost = lost
+	}
+	if len(sandbox.Spec.Volumes) > 0 && podLost && !currentAssignmentDone {
+		return true, true, nil
 	}
 	if isPublishingCheckpoint(claim.Checkpoint) {
 		cancelSupersededPublishingUpload(ctx, orchestrator, target, claim.Checkpoint)
@@ -301,7 +311,7 @@ func (r *SandboxReconciler) reconcileExpiredCleanup(ctx context.Context, orchest
 		*sandbox = current
 		return nil
 	})
-	return len(pending) > 1 || err != nil, err
+	return len(pending) > 1 || err != nil, podLost && err == nil, err
 }
 
 func (r *SandboxReconciler) reconcileDeletingExpirationClaim(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {

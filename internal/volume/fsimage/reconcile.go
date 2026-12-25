@@ -30,6 +30,7 @@ func (s *Store) ReconcileClaim(
 	ctx context.Context,
 	req volumecontract.VolumeClaimReconcileRequest,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	if err := s.checkOpen(); err != nil {
 		return volumecontract.VolumeClaimReconcileResult{}, err
@@ -51,7 +52,7 @@ func (s *Store) ReconcileClaim(
 	if isSandboxAlive == nil {
 		return volumecontract.VolumeClaimReconcileResult{}, fmt.Errorf("%w: sandbox liveness checker is required", volumecontract.ErrInvalidVolumeRequest)
 	}
-	return s.reconcileClaim(ctx, req, nil, isSandboxAlive, false)
+	return s.reconcileClaim(ctx, req, nil, isSandboxAlive, isFastletPodAlive, false)
 }
 
 // ReconcileOrphans runs a node-sharded sweep across <mountPath>/claims/. It
@@ -59,7 +60,11 @@ func (s *Store) ReconcileClaim(
 // and foreign-node leases only when unlocked and stale beyond
 // ForeignLeaseStaleAfter (default 15m). It also cleans up expired leftover
 // staged .deleting-* directories.
-func (s *Store) ReconcileOrphans(ctx context.Context, isSandboxAlive volumecontract.SandboxLivenessFunc) error {
+func (s *Store) ReconcileOrphans(
+	ctx context.Context,
+	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
+) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -98,7 +103,7 @@ func (s *Store) ReconcileOrphans(ctx context.Context, isSandboxAlive volumecontr
 		if !nsEntry.IsDir() || strings.HasPrefix(nsEntry.Name(), ".") {
 			continue
 		}
-		if nsErr := s.reconcileNamespaceOrphans(ctx, nsEntry.Name(), now, staleAfter, shouldInspect, isSandboxAlive); nsErr != nil {
+		if nsErr := s.reconcileNamespaceOrphans(ctx, nsEntry.Name(), now, staleAfter, shouldInspect, isSandboxAlive, isFastletPodAlive); nsErr != nil {
 			errs = append(errs, nsErr)
 		}
 	}
@@ -119,6 +124,7 @@ func (s *Store) reconcileNamespaceOrphans(
 	staleAfter time.Duration,
 	shouldInspect func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 ) error {
 	nsDir := s.layout.NamespaceDir(namespace)
 	s.refreshDir(nsDir)
@@ -139,7 +145,7 @@ func (s *Store) reconcileNamespaceOrphans(
 		if !entry.IsDir() {
 			continue
 		}
-		if entryErr := s.reconcileOrphanDirEntry(ctx, namespace, nsDir, entry.Name(), now, staleAfter, shouldInspect, isSandboxAlive); entryErr != nil {
+		if entryErr := s.reconcileOrphanDirEntry(ctx, namespace, nsDir, entry.Name(), now, staleAfter, shouldInspect, isSandboxAlive, isFastletPodAlive); entryErr != nil {
 			errs = append(errs, entryErr)
 		}
 	}
@@ -153,6 +159,7 @@ func (s *Store) reconcileOrphanDirEntry(
 	staleAfter time.Duration,
 	shouldInspect func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 ) error {
 	if strings.HasPrefix(name, ".deleting-") {
 		return s.sweepStaleDeletingDir(filepath.Join(nsDir, name), now, staleAfter)
@@ -173,7 +180,7 @@ func (s *Store) reconcileOrphanDirEntry(
 	_, err = s.reconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
 		Namespace: namespace,
 		ClaimName: name,
-	}, shouldInspect, isSandboxAlive, true)
+	}, shouldInspect, isSandboxAlive, isFastletPodAlive, true)
 	return err
 }
 
@@ -221,6 +228,7 @@ func (s *Store) reconcileClaim(
 	req volumecontract.VolumeClaimReconcileRequest,
 	filter func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 	skipContended bool,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	claimDir := s.layout.ClaimDir(req.Namespace, req.ClaimName)
@@ -238,7 +246,7 @@ func (s *Store) reconcileClaim(
 	claimLock, err := s.tryLockExisting(lockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, ErrLockContended) {
-			return s.reconcileContendedClaim(ctx, req, filter, isSandboxAlive, skipContended)
+			return s.reconcileContendedClaim(ctx, req, filter, isSandboxAlive, isFastletPodAlive, skipContended)
 		}
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
@@ -288,19 +296,23 @@ func (s *Store) reconcileClaim(
 
 // reconcileContendedClaim handles claims whose <claimDir>/lock is currently
 // held by at least one live process:
-//   - Never removes a Running lease or rw.json, and never triggers autoDelete.
+//   - Never removes rw.json and never triggers autoDelete.
 //   - When ExpectedSandboxUID is set and no lease for that UID remains on disk,
 //     returns idempotent success so deleting an already-cleaned Sandbox is never
 //     stalled by a newer sandbox holding the claim lock.
 //   - When a non-blocking shared lock succeeds (proving no live RWO writer
-//     exists, only live ROX readers), safely removes verified-dead Paused
-//     ro-<uid>.json leases under leases/.ctl.lock so live ROX readers never
-//     block deletion of unrelated Paused ROX sandboxes.
+//     exists, only live ROX readers), safely removes verified-dead
+//     ro-<uid>.json leases under leases/.ctl.lock: Paused ROX leases require
+//     isSandboxAlive == false, while Running ROX leases additionally require
+//     isFastletPodAlive == false for the lease's FastletPodUID so a still-live
+//     or terminating Fastlet container cannot have its ROX lease unlinked while
+//     sibling ROX readers hold LOCK_SH.
 func (s *Store) reconcileContendedClaim(
 	ctx context.Context,
 	req volumecontract.VolumeClaimReconcileRequest,
 	filter func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 	skipContended bool,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	lockPath := s.layout.ClaimLockPath(req.Namespace, req.ClaimName)
@@ -337,12 +349,12 @@ func (s *Store) reconcileContendedClaim(
 		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
 	if req.ExpectedSandboxUID != "" {
-		return s.reconcileContendedExpectedUID(ctx, req, inv, hasSharedLock, skipContended, unlockCtl, isSandboxAlive)
+		return s.reconcileContendedExpectedUID(ctx, req, inv, hasSharedLock, skipContended, unlockCtl, isSandboxAlive, isFastletPodAlive)
 	}
 	if !hasSharedLock {
 		return volumecontract.VolumeClaimReconcileResult{}, nil
 	}
-	return s.reconcileContendedPausedROX(ctx, req, inv, filter, isSandboxAlive)
+	return s.reconcileContendedROX(ctx, req, inv, filter, isSandboxAlive, isFastletPodAlive)
 }
 
 func (s *Store) cleanupExpectedStagedDirs(req volumecontract.VolumeClaimReconcileRequest) error {
@@ -352,6 +364,24 @@ func (s *Store) cleanupExpectedStagedDirs(req volumecontract.VolumeClaimReconcil
 	return s.cleanupStagedDeletingDirs(req.Namespace, req.ClaimName, req.ExpectedSandboxUID)
 }
 
+func contendedClaimResult(req volumecontract.VolumeClaimReconcileRequest, skipContended bool) (volumecontract.VolumeClaimReconcileResult, error) {
+	if skipContended {
+		return volumecontract.VolumeClaimReconcileResult{}, nil
+	}
+	return volumecontract.VolumeClaimReconcileResult{}, fmt.Errorf("%w: claim %s/%s lock held", ErrLockContended, req.Namespace, req.ClaimName)
+}
+
+func canReclaimContendedROLease(rec LeaseRecord, isFastletPodAlive volumecontract.FastletPodLivenessFunc) bool {
+	switch rec.State {
+	case LeaseStatePaused:
+		return true
+	case LeaseStateRunning:
+		return isFastletPodAlive != nil && rec.FastletPodUID != ""
+	default:
+		return false
+	}
+}
+
 func (s *Store) reconcileContendedExpectedUID(
 	ctx context.Context,
 	req volumecontract.VolumeClaimReconcileRequest,
@@ -359,24 +389,34 @@ func (s *Store) reconcileContendedExpectedUID(
 	hasSharedLock, skipContended bool,
 	unlockCtl func() error,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	hasExpectedRW := inv.RW != nil && inv.RW.SandboxUID == req.ExpectedSandboxUID
 	expectedRO, hasExpectedRO := inv.RO[req.ExpectedSandboxUID]
 	if !hasExpectedRW && !hasExpectedRO {
 		return volumecontract.VolumeClaimReconcileResult{}, errors.Join(unlockCtl(), s.cleanupExpectedStagedDirs(req))
 	}
-	if hasExpectedRW || !hasSharedLock || expectedRO.State != LeaseStatePaused {
-		if skipContended {
-			return volumecontract.VolumeClaimReconcileResult{}, nil
-		}
-		return volumecontract.VolumeClaimReconcileResult{}, fmt.Errorf("%w: claim %s/%s lock held", ErrLockContended, req.Namespace, req.ClaimName)
+	if hasExpectedRW || !hasSharedLock || !canReclaimContendedROLease(expectedRO, isFastletPodAlive) {
+		return contendedClaimResult(req, skipContended)
 	}
 	alive, checkErr := isSandboxAlive(ctx, req.Namespace, expectedRO.SandboxName, expectedRO.SandboxUID)
 	if checkErr != nil {
 		return volumecontract.VolumeClaimReconcileResult{}, checkErr
 	}
 	if alive {
+		if expectedRO.State == LeaseStateRunning {
+			return contendedClaimResult(req, skipContended)
+		}
 		return volumecontract.VolumeClaimReconcileResult{}, nil
+	}
+	if expectedRO.State == LeaseStateRunning {
+		podAlive, podErr := isFastletPodAlive(ctx, req.Namespace, expectedRO.FastletPodUID)
+		if podErr != nil {
+			return volumecontract.VolumeClaimReconcileResult{}, podErr
+		}
+		if podAlive {
+			return contendedClaimResult(req, skipContended)
+		}
 	}
 	if err := removeIfExists(s.layout.ClaimROLeasePath(req.Namespace, req.ClaimName, expectedRO.SandboxUID)); err != nil {
 		return volumecontract.VolumeClaimReconcileResult{}, err
@@ -384,17 +424,19 @@ func (s *Store) reconcileContendedExpectedUID(
 	return volumecontract.VolumeClaimReconcileResult{ReclaimedLeases: 1}, errors.Join(unlockCtl(), s.cleanupExpectedStagedDirs(req))
 }
 
-func (s *Store) reconcileContendedPausedROX(
+func (s *Store) reconcileContendedROX(
 	ctx context.Context,
 	req volumecontract.VolumeClaimReconcileRequest,
 	inv LeaseInventory,
 	filter func(LeaseRecord) bool,
 	isSandboxAlive volumecontract.SandboxLivenessFunc,
+	isFastletPodAlive volumecontract.FastletPodLivenessFunc,
 ) (volumecontract.VolumeClaimReconcileResult, error) {
 	var res volumecontract.VolumeClaimReconcileResult
 	var checkErrs []error
+	podAliveCache := make(map[string]bool)
 	for uid, rec := range inv.RO {
-		if rec.State != LeaseStatePaused || (filter != nil && !filter(rec)) {
+		if !canReclaimContendedROLease(rec, isFastletPodAlive) || (filter != nil && !filter(rec)) {
 			continue
 		}
 		alive, checkErr := isSandboxAlive(ctx, req.Namespace, rec.SandboxName, rec.SandboxUID)
@@ -404,6 +446,21 @@ func (s *Store) reconcileContendedPausedROX(
 		}
 		if alive {
 			continue
+		}
+		if rec.State == LeaseStateRunning {
+			podAlive, cached := podAliveCache[rec.FastletPodUID]
+			if !cached {
+				var podErr error
+				podAlive, podErr = isFastletPodAlive(ctx, req.Namespace, rec.FastletPodUID)
+				if podErr != nil {
+					checkErrs = append(checkErrs, podErr)
+					continue
+				}
+				podAliveCache[rec.FastletPodUID] = podAlive
+			}
+			if podAlive {
+				continue
+			}
 		}
 		if err := removeIfExists(s.layout.ClaimROLeasePath(req.Namespace, req.ClaimName, uid)); err != nil {
 			checkErrs = append(checkErrs, err)

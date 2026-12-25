@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -115,7 +116,7 @@ func (v *VolumeReconciler) ReconcileVolume(ctx context.Context, req nodecleanup.
 		Namespace:          req.Namespace,
 		ClaimName:          req.ClaimName,
 		ExpectedSandboxUID: req.ExpectedSandboxUID,
-	}, v.isSandboxAlive)
+	}, v.isSandboxAlive, v.isFastletPodAlive)
 	if err != nil {
 		return err
 	}
@@ -140,7 +141,7 @@ func (v *VolumeReconciler) Sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return reconciler.ReconcileOrphans(ctx, v.isSandboxAlive)
+	return reconciler.ReconcileOrphans(ctx, v.isSandboxAlive, v.isFastletPodAlive)
 }
 
 func (v *VolumeReconciler) ensureDriver(ctx context.Context) (volumecontract.VolumeOrphanReconciler, error) {
@@ -296,4 +297,33 @@ func (v *VolumeReconciler) isSandboxAlive(ctx context.Context, namespace, sandbo
 		}
 	}
 	return true, nil
+}
+
+// isFastletPodAlive checks via uncached Pod LIST in namespace whether the
+// Fastlet Pod with fastletPodUID still exists in a non-terminal phase.
+// Terminating Pods that have not yet reached PodSucceeded/PodFailed remain
+// alive so contended ROX reclamation waits until container teardown completes.
+func (v *VolumeReconciler) isFastletPodAlive(ctx context.Context, namespace, fastletPodUID string) (bool, error) {
+	if v.k8sClient == nil {
+		return false, errors.New("Kubernetes client is not configured")
+	}
+	if namespace == "" || fastletPodUID == "" {
+		return false, errors.New("pod namespace and UID are required for Fastlet Pod liveness verification")
+	}
+
+	var pods corev1.PodList
+	if err := v.k8sClient.List(ctx, &pods, client.InNamespace(namespace)); err != nil {
+		return false, fmt.Errorf("list Pods in namespace %s: %w", namespace, err)
+	}
+	for index := range pods.Items {
+		pod := &pods.Items[index]
+		if string(pod.UID) != fastletPodUID {
+			continue
+		}
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			return false, nil
+		}
+		return true, nil
+	}
+	return false, nil
 }

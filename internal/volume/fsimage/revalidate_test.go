@@ -205,7 +205,7 @@ func TestStoreReconcileClaimRevalidatesNegativeDentry(t *testing.T) {
 		ExpectedSandboxUID: "dead-uid",
 	}, func(_ context.Context, _, _, _ string) (bool, error) {
 		return false, nil
-	})
+	}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, res.ReclaimedLeases)
 	_, statErr := os.Stat(layout.ClaimRWLeasePath("default", "reconcile-cross-node"))
@@ -321,7 +321,7 @@ func TestStoreReconcileClaimSkipsLockFileReplacedOnAnotherNode(t *testing.T) {
 	res, err := store.ReconcileClaim(context.Background(), volumecontract.VolumeClaimReconcileRequest{
 		Namespace: "default",
 		ClaimName: "replaced-lock",
-	}, func(context.Context, string, string, string) (bool, error) { return false, nil })
+	}, func(context.Context, string, string, string) (bool, error) { return false, nil }, nil)
 	require.NoError(t, err)
 	assert.Zero(t, res.ReclaimedLeases)
 	assert.FileExists(t, leasePath)

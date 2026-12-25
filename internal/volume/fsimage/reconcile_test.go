@@ -81,7 +81,7 @@ func TestReconcileClaimCrashedRunningRWOMarksNeedsRecoveryUntilRWOMarkMounted(t 
 		assert.Equal(t, "sb-dead", name)
 		assert.Equal(t, "uid-dead", uid)
 		return false, nil
-	})
+	}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, res.ReclaimedLeases)
 	assert.True(t, res.MarkedRecovery)
@@ -154,7 +154,7 @@ func TestReconcileClaimAutoDeleteHonorsCreatedBySandboxUIDAndActiveROX(t *testin
 			ExpectedSandboxUID: "uid-creator",
 		}, func(context.Context, string, string, string) (bool, error) {
 			return false, nil
-		})
+		}, nil)
 		require.NoError(t, err)
 		assert.True(t, res.DeletedClaim)
 		assert.False(t, res.MarkedRecovery, "Paused lease reclamation must not set needsRecovery")
@@ -186,7 +186,7 @@ func TestReconcileClaimAutoDeleteHonorsCreatedBySandboxUIDAndActiveROX(t *testin
 		}, func(context.Context, string, string, string) (bool, error) {
 			t.Fatalf("liveness check must not run for unrelated newer UID")
 			return false, nil
-		})
+		}, nil)
 		require.NoError(t, err)
 		assert.False(t, res.DeletedClaim)
 		assert.Equal(t, 0, res.ReclaimedLeases)
@@ -251,7 +251,7 @@ func TestReconcileClaimAutoDeleteHonorsCreatedBySandboxUIDAndActiveROX(t *testin
 			ExpectedSandboxUID: "uid-creator",
 		}, func(_ context.Context, _, _, uid string) (bool, error) {
 			return uid != "uid-creator", nil
-		})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, 1, res.ReclaimedLeases)
 		assert.False(t, res.DeletedClaim)
@@ -281,7 +281,7 @@ func TestReconcileClaimAutoDeleteHonorsCreatedBySandboxUIDAndActiveROX(t *testin
 			ExpectedSandboxUID: "uid-old",
 		}, func(context.Context, string, string, string) (bool, error) {
 			return false, nil
-		})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, 0, res.ReclaimedLeases)
 	})
@@ -312,7 +312,7 @@ func TestPrepareDropsLockBeforeJanitorHandshakePreventingROXSelfEAGAIN(t *testin
 			// a non-blocking exclusive lock here would fail with ErrLockContended if still held.
 			res, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
 				return false, nil
-			})
+			}, nil)
 			require.NoError(t, recErr)
 			assert.Equal(t, 1, res.ReclaimedLeases)
 			assert.True(t, res.MarkedRecovery)
@@ -349,7 +349,7 @@ func TestPrepareDropsLockBeforeJanitorHandshakePreventingROXSelfEAGAIN(t *testin
 			calls.Add(1)
 			_, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
 				return false, nil
-			})
+			}, nil)
 			return recErr
 		})
 
@@ -384,7 +384,7 @@ func TestPrepareDropsLockBeforeJanitorHandshakePreventingROXSelfEAGAIN(t *testin
 			calls.Add(1)
 			_, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
 				return true, nil
-			})
+			}, nil)
 			return recErr
 		})
 
@@ -448,7 +448,7 @@ func TestReconcileOrphansNodeShardingAndStaleFallback(t *testing.T) {
 	err = janitor.ReconcileOrphans(ctx, func(_ context.Context, _, _, uid string) (bool, error) {
 		checked[uid]++
 		return false, nil
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, checked["uid-local-dead"])
@@ -493,7 +493,7 @@ func TestReconcileClaimFailsClosedOnLivenessError(t *testing.T) {
 		ClaimName: "claim-err",
 	}, func(context.Context, string, string, string) (bool, error) {
 		return false, apiErr
-	})
+	}, nil)
 	require.ErrorIs(t, err, apiErr)
 	assert.Equal(t, 0, res.ReclaimedLeases)
 
@@ -570,7 +570,7 @@ func TestReconcileClaimFailsClosedOnLockVerificationError(t *testing.T) {
 			Namespace:          "tenant-a",
 			ClaimName:          "claim-eio",
 			ExpectedSandboxUID: "uid-dead",
-		}, notAlive)
+		}, notAlive, nil)
 		require.ErrorIs(t, err, syscall.EIO, "an unverified lock must keep cleanup retryable")
 
 		inv, readErr := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-eio"))
@@ -594,7 +594,153 @@ func TestReconcileClaimFailsClosedOnLockVerificationError(t *testing.T) {
 		_, err = newJanitor(t, root).ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
 			Namespace: "tenant-a",
 			ClaimName: "claim-eio",
-		}, notAlive)
+		}, notAlive, nil)
 		require.ErrorIs(t, err, syscall.EIO, "an unverified lock must keep cleanup retryable")
 	})
+}
+
+func TestReconcileClaimContendedRunningROXRequiresDeadSandboxAndAbsentFastletPod(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	seedStore := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+	seedWriter := reconcileTestIdentity("tenant-a", "sb-seed", "uid-seed", 1, 1)
+	_, err := seedStore.Prepare(ctx, seedWriter, volumecontract.VolumeRequest{
+		ClaimName:         "rox-shared",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, seedStore.MarkMounted(ctx, seedWriter, "rox-shared"))
+	require.NoError(t, seedStore.Release(ctx, seedWriter, "rox-shared", volumecontract.ReleaseOptions{}))
+
+	liveStore := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+	liveReader := reconcileTestIdentity("tenant-a", "sb-rox-live", "uid-rox-live", 1, 1)
+	_, err = liveStore.Prepare(ctx, liveReader, volumecontract.VolumeRequest{
+		ClaimName: "rox-shared",
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, liveStore.MarkMounted(ctx, liveReader, "rox-shared"))
+
+	crashedStore := newTestReconcileStore(t, root, "node-b", func() time.Time { return now }, nil)
+	deadReader1 := fastletapi.SandboxIdentity{
+		Namespace:          "tenant-a",
+		Name:               "sb-rox-dead-1",
+		SandboxUID:         "uid-rox-dead-1",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "inst-dead-1",
+		FastletPodUID:      "pod-crashed-b",
+	}
+	deadReader2 := fastletapi.SandboxIdentity{
+		Namespace:          "tenant-a",
+		Name:               "sb-rox-dead-2",
+		SandboxUID:         "uid-rox-dead-2",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "inst-dead-2",
+		FastletPodUID:      "pod-crashed-b",
+	}
+	deadReader3 := fastletapi.SandboxIdentity{
+		Namespace:          "tenant-a",
+		Name:               "sb-rox-dead-3",
+		SandboxUID:         "uid-rox-dead-3",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "inst-dead-3",
+		FastletPodUID:      "pod-crashed-b",
+	}
+	for _, reader := range []fastletapi.SandboxIdentity{deadReader1, deadReader2, deadReader3} {
+		_, err = crashedStore.Prepare(ctx, reader, volumecontract.VolumeRequest{
+			ClaimName: "rox-shared",
+			ReadOnly:  true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, crashedStore.MarkMounted(ctx, reader, "rox-shared"))
+	}
+	// Simulate force-deleted Fastlet Pod on node-b: lock fds close while Running ro-*.json remain.
+	require.NoError(t, crashedStore.Close())
+
+	janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+	reqDead1 := volumecontract.VolumeClaimReconcileRequest{
+		Namespace:          "tenant-a",
+		ClaimName:          "rox-shared",
+		ExpectedSandboxUID: deadReader1.SandboxUID,
+	}
+	isDeadSandbox := func(_ context.Context, _, _, uid string) (bool, error) {
+		return uid == liveReader.SandboxUID, nil
+	}
+
+	// 1. Without FastletPodLivenessFunc, contended Running ROX fails closed with ErrLockContended.
+	_, err = janitor.ReconcileClaim(ctx, reqDead1, isDeadSandbox, nil)
+	require.ErrorIs(t, err, ErrLockContended)
+
+	// 2. While Sandbox liveness still reports alive, fail closed with ErrLockContended.
+	_, err = janitor.ReconcileClaim(ctx, reqDead1,
+		func(context.Context, string, string, string) (bool, error) { return true, nil },
+		func(context.Context, string, string) (bool, error) { return false, nil },
+	)
+	require.ErrorIs(t, err, ErrLockContended)
+
+	// 3. While owning Fastlet Pod is still alive/terminating, fail closed with ErrLockContended.
+	_, err = janitor.ReconcileClaim(ctx, reqDead1, isDeadSandbox,
+		func(_ context.Context, ns, podUID string) (bool, error) {
+			assert.Equal(t, "tenant-a", ns)
+			assert.Equal(t, "pod-crashed-b", podUID)
+			return true, nil
+		},
+	)
+	require.ErrorIs(t, err, ErrLockContended)
+
+	// 4. Pod liveness API error propagates fail-closed.
+	podAPIErr := errors.New("pod list unavailable")
+	_, err = janitor.ReconcileClaim(ctx, reqDead1, isDeadSandbox,
+		func(context.Context, string, string) (bool, error) { return false, podAPIErr },
+	)
+	require.ErrorIs(t, err, podAPIErr)
+
+	// 5. Once Sandbox is dead and owning Fastlet Pod is confirmed absent, ExpectedSandboxUID reclaims ro-uid-rox-dead-1.json while liveReader holds LOCK_SH.
+	res, err := janitor.ReconcileClaim(ctx, reqDead1, isDeadSandbox,
+		func(_ context.Context, ns, podUID string) (bool, error) {
+			return podUID != "pod-crashed-b", nil
+		},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ReclaimedLeases)
+	assert.False(t, res.MarkedRecovery)
+	assert.False(t, res.DeletedClaim)
+
+	// 6. Sweep / un-targeted ReconcileClaim reclaims remaining dead Running ROX leases and caches Pod liveness per FastletPodUID.
+	var podChecks atomic.Int32
+	res, err = janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace: "tenant-a",
+		ClaimName: "rox-shared",
+	}, isDeadSandbox, func(_ context.Context, _, podUID string) (bool, error) {
+		podChecks.Add(1)
+		return podUID != "pod-crashed-b", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.ReclaimedLeases)
+	assert.Equal(t, int32(1), podChecks.Load(), "same FastletPodUID should be checked once per contended sweep")
+
+	inv, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "rox-shared"))
+	require.NoError(t, err)
+	assert.Len(t, inv.RO, 1)
+	assert.Contains(t, inv.RO, liveReader.SandboxUID)
+
+	// After liveReader releases normally, 0 leases remain and an RWO writer attaches cleanly.
+	require.NoError(t, liveStore.Release(ctx, liveReader, "rox-shared", volumecontract.ReleaseOptions{}))
+	inv, err = ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "rox-shared"))
+	require.NoError(t, err)
+	assert.True(t, inv.Empty())
+
+	nextWriter := reconcileTestIdentity("tenant-a", "sb-rwo-next", "uid-rwo-next", 1, 1)
+	preparedRWO, err := seedStore.Prepare(ctx, nextWriter, volumecontract.VolumeRequest{
+		ClaimName: "rox-shared",
+	})
+	require.NoError(t, err)
+	assert.False(t, preparedRWO.NeedsRecovery)
 }
