@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,6 +82,7 @@ func newJanitorVolumeStore(t *testing.T, root, nodeName string, nowFn func() tim
 func newJanitorFakeClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	return ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 }
@@ -228,6 +230,105 @@ func TestVolumeReconcilerLivenessMatrix(t *testing.T) {
 	})
 }
 
+func TestVolumeReconcilerFastletPodLivenessAndContendedROXReclamation(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.NewTime(time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC))
+
+	runningPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-live", Namespace: "tenant-a", UID: "pod-live"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	terminatingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "fastlet-term",
+			Namespace:         "tenant-a",
+			UID:               "pod-term",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"test/hold-terminating"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	failedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-failed", Namespace: "tenant-a", UID: "pod-failed"},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	replacedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-replaced", Namespace: "tenant-a", UID: "pod-replacement"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	k8sClient := newJanitorFakeClient(t, runningPod, terminatingPod, failedPod, replacedPod)
+	root := t.TempDir()
+	base := now.Time
+	janitorStore := newJanitorVolumeStore(t, root, "node-a", func() time.Time { return base.Add(time.Minute) })
+	rec := NewVolumeReconcilerWithDriver(k8sClient, janitorStore, janitorStore.Close)
+
+	alive, err := rec.isFastletPodAlive(ctx, "tenant-a", "pod-live")
+	require.NoError(t, err)
+	assert.True(t, alive)
+
+	alive, err = rec.isFastletPodAlive(ctx, "tenant-a", "pod-term")
+	require.NoError(t, err)
+	assert.True(t, alive, "terminating Pod in PodRunning phase must still be treated as alive until container exit")
+
+	alive, err = rec.isFastletPodAlive(ctx, "tenant-a", "pod-failed")
+	require.NoError(t, err)
+	assert.False(t, alive)
+
+	alive, err = rec.isFastletPodAlive(ctx, "tenant-a", "pod-old-uid")
+	require.NoError(t, err)
+	assert.False(t, alive)
+
+	// Stage shared ROX volume held by fastlet-live while fastlet-term's Sandbox is deleting and unassigned.
+	liveStore := newJanitorVolumeStore(t, root, "node-a", func() time.Time { return base })
+	seedID := fastletapi.SandboxIdentity{
+		Namespace: "tenant-a", Name: "sb-seed", SandboxUID: "uid-seed",
+		InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-seed", FastletPodUID: "pod-live",
+	}
+	_, err = liveStore.Prepare(ctx, seedID, volumecontract.VolumeRequest{
+		ClaimName: "p42-rox-shared", DefaultFSUUID: uuid.NewString(), SizeBytes: 4 << 20, CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, liveStore.Release(ctx, seedID, "p42-rox-shared", volumecontract.ReleaseOptions{}))
+
+	liveROX := fastletapi.SandboxIdentity{
+		Namespace: "tenant-a", Name: "sb-rox-live", SandboxUID: "uid-rox-live",
+		InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-live", FastletPodUID: "pod-live",
+	}
+	_, err = liveStore.Prepare(ctx, liveROX, volumecontract.VolumeRequest{ClaimName: "p42-rox-shared", ReadOnly: true})
+	require.NoError(t, err)
+
+	termStore := newJanitorVolumeStore(t, root, "node-b", func() time.Time { return base })
+	termROX := fastletapi.SandboxIdentity{
+		Namespace: "tenant-a", Name: "sb-rox-term", SandboxUID: "uid-rox-term",
+		InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-term", FastletPodUID: "pod-term",
+	}
+	_, err = termStore.Prepare(ctx, termROX, volumecontract.VolumeRequest{ClaimName: "p42-rox-shared", ReadOnly: true})
+	require.NoError(t, err)
+	require.NoError(t, termStore.Close())
+
+	// While fastlet-term still exists in PodRunning, contended ROX reclamation waits.
+	err = rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{
+		Namespace:          "tenant-a",
+		ClaimName:          "p42-rox-shared",
+		ExpectedSandboxUID: "uid-rox-term",
+	})
+	require.ErrorIs(t, err, fsimage.ErrLockContended)
+	assert.FileExists(t, janitorStore.Layout().ClaimROLeasePath("tenant-a", "p42-rox-shared", "uid-rox-term"))
+
+	// Once fastlet-term finishes terminating and disappears (ctrlfake auto-deletes when finalizer is removed on a deleting object), ReconcileVolume reclaims ro-uid-rox-term.json even while liveStore keeps LOCK_SH.
+	terminatingPod.Finalizers = nil
+	require.NoError(t, k8sClient.Update(ctx, terminatingPod))
+
+	require.NoError(t, rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{
+		Namespace:          "tenant-a",
+		ClaimName:          "p42-rox-shared",
+		ExpectedSandboxUID: "uid-rox-term",
+	}))
+	assert.NoFileExists(t, janitorStore.Layout().ClaimROLeasePath("tenant-a", "p42-rox-shared", "uid-rox-term"))
+	assert.FileExists(t, janitorStore.Layout().ClaimROLeasePath("tenant-a", "p42-rox-shared", "uid-rox-live"))
+}
+
 func TestVolumeReconcilerEndToEndOverControlSocketAndSweep(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -369,11 +470,11 @@ type blockingOrphanDriver struct {
 	calls   atomic.Int32
 }
 
-func (b *blockingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+func (b *blockingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
 	return volumecontract.VolumeClaimReconcileResult{}, nil
 }
 
-func (b *blockingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+func (b *blockingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) error {
 	if b.calls.Add(1) == 1 {
 		close(b.started)
 	}
@@ -536,11 +637,11 @@ func (f *fakeAutoReconcilerDriver) Recover(context.Context, fastletapi.SandboxId
 func (f *fakeAutoReconcilerDriver) Release(context.Context, fastletapi.SandboxIdentity, string, volumecontract.ReleaseOptions) error {
 	return nil
 }
-func (f *fakeAutoReconcilerDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+func (f *fakeAutoReconcilerDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
 	f.calls.Add(1)
 	return volumecontract.VolumeClaimReconcileResult{}, nil
 }
-func (f *fakeAutoReconcilerDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+func (f *fakeAutoReconcilerDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) error {
 	f.calls.Add(1)
 	return nil
 }
