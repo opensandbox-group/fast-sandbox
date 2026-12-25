@@ -1334,12 +1334,26 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 			t.Fatalf("expected only busy RWO %s in NeedsRecoveryVolumes, got %v (allRequired=%t)",
 				uuid2, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired)
 		}
-		if len(h.freezes) != 1 || len(h.openFDs) != 1 || len(h.service.volumes.fds) != 1 || !h.service.volumes.fds[uuid2].frozen {
-			t.Fatalf("expected only busy RWO fd retained frozen, freezes=%v open=%v fds=%+v",
+		if len(h.freezes) != 1 || len(h.openFDs) != 1 || len(h.service.volumes.fds) != 1 || !h.service.volumes.fds[uuid2].frozen || !h.service.volumes.fds[uuid2].busyDetached {
+			t.Fatalf("expected only busy RWO fd retained frozen+busyDetached, freezes=%v open=%v fds=%+v",
 				h.freezes, h.openFDs, h.service.volumes.fds)
 		}
 
-		// 2. Rehydrated busy RWO mount whose fsUuid cannot be resolved falls back to VolumeRecoveryRequired=true.
+		// Retry after VMM.Stop failure when all Tier-2 mounts are already absent from
+		// mountinfo: the busy-detached handle must stay frozen (never thawed) and keep
+		// reporting uuid2 for recovery.
+		h.setMountInfo(t, "10 1 254:0 / / rw - ext4 /dev/vda rw")
+		h.thaws, h.syncs, h.freezes, h.unmounts = nil, nil, nil, nil
+		retryOut := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if retryOut.Error != "" || !slices.Equal(retryOut.NeedsRecoveryVolumes, []string{uuid2}) || retryOut.VolumeRecoveryRequired {
+			t.Fatalf("unmount retry lost dirty UUID after MNT_DETACH: %+v", retryOut)
+		}
+		if len(h.thaws) != 0 || len(h.syncs) != 0 || len(h.openFDs) != 1 || !h.service.volumes.fds[uuid2].frozen {
+			t.Fatalf("unmount retry must not thaw or close lazy-detached handle: thaws=%v syncs=%v open=%v",
+				h.thaws, h.syncs, h.openFDs)
+		}
+
+		// 2. Rehydrated busy RWO mount whose fsUuid cannot be resolved falls back to VolumeRecoveryRequired=true across retries.
 		hNoUUID := newVolHarness(t)
 		hNoUUID.env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
 		hNoUUID.setMountInfo(t, "20 10 254:16 / /mnt/unidentified rw - ext4 /dev/vdb rw,commit=30")
@@ -1353,6 +1367,12 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		outNoUUID := hNoUUID.callQuiesce(VolumeQuiesceUnmount, 0)
 		if outNoUUID.Error != "" || len(outNoUUID.NeedsRecoveryVolumes) != 0 || !outNoUUID.VolumeRecoveryRequired {
 			t.Fatalf("expected VolumeRecoveryRequired fallback when fsUuid is unavailable, got %+v", outNoUUID)
+		}
+		hNoUUID.setMountInfo(t, "10 1 254:0 / / rw - ext4 /dev/vda rw")
+		hNoUUID.thaws = nil
+		retryNoUUID := hNoUUID.callQuiesce(VolumeQuiesceUnmount, 0)
+		if retryNoUUID.Error != "" || len(retryNoUUID.NeedsRecoveryVolumes) != 0 || !retryNoUUID.VolumeRecoveryRequired || len(hNoUUID.thaws) != 0 {
+			t.Fatalf("unmount retry lost VolumeRecoveryRequired fallback or thawed frozen mount: out=%+v thaws=%v", retryNoUUID, hNoUUID.thaws)
 		}
 	})
 

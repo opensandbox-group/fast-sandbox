@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -579,11 +580,12 @@ func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRec
 		}
 	}
 	err := c.teardownRecordWithOptions(cleanupCtx, &record, teardownOptions{
-		alreadyExited:          false,
-		quiesceVolumes:         vmmLaunched,
-		forceRWONeedsRecovery:  forceRWONeedsRecovery,
-		pauseVolumesOnTeardown: pauseVolumesOnTeardown,
-		beforeCleanup:          beforeCleanup,
+		alreadyExited:           false,
+		quiesceVolumes:          vmmLaunched,
+		forceRWONeedsRecovery:   forceRWONeedsRecovery,
+		pauseVolumesOnTeardown:  pauseVolumesOnTeardown,
+		bestEffortPreStopCommit: true,
+		beforeCleanup:           beforeCleanup,
 	})
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
@@ -811,14 +813,15 @@ func (c *Coordinator) ReapSandbox(ctx context.Context, identity fastletapi.Sandb
 //	[beforeCleanup] -> VMM.Cleanup -> Release(infra, cgroup, slot, disk, boot) ->
 //	[Commit ResourcesReleased | Forget]
 type teardownOptions struct {
-	alreadyExited          bool
-	quiesceVolumes         bool
-	forceRWONeedsRecovery  bool
-	skipVolumeRelease      bool
-	pauseVolumesOnTeardown bool
-	beforeCleanup          func(context.Context) error
-	retainTerminal         bool
-	terminalMessage        string
+	alreadyExited           bool
+	quiesceVolumes          bool
+	forceRWONeedsRecovery   bool
+	skipVolumeRelease       bool
+	pauseVolumesOnTeardown  bool
+	bestEffortPreStopCommit bool
+	beforeCleanup           func(context.Context) error
+	retainTerminal          bool
+	terminalMessage         string
 }
 
 func (c *Coordinator) teardownRecord(
@@ -854,12 +857,80 @@ func (d rwoRecoveryDisposition) needsRecovery(claimName string, readOnly bool) b
 	return ok
 }
 
+func persistedRWORecovery(record InstanceRecord) rwoRecoveryDisposition {
+	if record.RWORecoveryAll {
+		return rwoRecoveryDisposition{all: true}
+	}
+	if len(record.RWORecoveryClaims) == 0 {
+		return rwoRecoveryDisposition{}
+	}
+	claims := make(map[string]struct{}, len(record.RWORecoveryClaims))
+	for _, claim := range record.RWORecoveryClaims {
+		if claim != "" {
+			claims[claim] = struct{}{}
+		}
+	}
+	return rwoRecoveryDisposition{claims: claims}
+}
+
+func mergeRWORecovery(a, b rwoRecoveryDisposition) rwoRecoveryDisposition {
+	if a.all || b.all {
+		return rwoRecoveryDisposition{all: true}
+	}
+	if len(a.claims) == 0 && len(b.claims) == 0 {
+		return rwoRecoveryDisposition{}
+	}
+	merged := make(map[string]struct{}, len(a.claims)+len(b.claims))
+	for claim := range a.claims {
+		merged[claim] = struct{}{}
+	}
+	for claim := range b.claims {
+		merged[claim] = struct{}{}
+	}
+	return rwoRecoveryDisposition{claims: merged}
+}
+
+func applyRWORecoveryToRecord(record *InstanceRecord, d rwoRecoveryDisposition) bool {
+	if d.all {
+		changed := !record.RWORecoveryAll || len(record.RWORecoveryClaims) != 0
+		record.RWORecoveryAll = true
+		record.RWORecoveryClaims = nil
+		return changed
+	}
+	if len(d.claims) == 0 {
+		return false
+	}
+	sorted := make([]string, 0, len(d.claims))
+	for claim := range d.claims {
+		sorted = append(sorted, claim)
+	}
+	sort.Strings(sorted)
+	if slices.Equal(record.RWORecoveryClaims, sorted) {
+		return false
+	}
+	record.RWORecoveryClaims = sorted
+	return true
+}
+
 func (c *Coordinator) teardownRecordWithOptions(
 	ctx context.Context,
 	record *InstanceRecord,
 	opts teardownOptions,
 ) error {
-	rwoRecovery := c.quiesceVolumesBeforeTeardown(ctx, *record, opts)
+	rwoRecovery := mergeRWORecovery(
+		persistedRWORecovery(*record),
+		c.quiesceVolumesBeforeTeardown(ctx, *record, opts),
+	)
+	if !opts.skipVolumeRelease && !opts.pauseVolumesOnTeardown {
+		// Persist any newly discovered RWO recovery fence before VMM.Stop so a
+		// failed stop or crashed teardown retry can never erase recovery state
+		// after guest mounts have already been lazy-detached.
+		if applyRWORecoveryToRecord(record, rwoRecovery) && !opts.alreadyExited {
+			if err := c.store.Commit(ctx, *record); err != nil && !opts.bestEffortPreStopCommit {
+				return err
+			}
+		}
+	}
 
 	if !opts.alreadyExited {
 		if err := c.vmm.Stop(ctx, record.Attempt); err != nil {

@@ -139,6 +139,8 @@ func testFullRecord(stateRoot, uid string) directvm.InstanceRecord {
 		RecoveryRequired:           true,
 		BootRecoveryPending:        true,
 		CaptureFenced:              true,
+		RWORecoveryAll:             true,
+		RWORecoveryClaims:          []string{"ws-dirty"},
 		FailureMessage:             "transient fence",
 		ResourcesReleased:          false,
 	}
@@ -205,6 +207,8 @@ func TestFileInstanceStoreValidationAndSyncPolicy(t *testing.T) {
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseReaping}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseTerminalFailed}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, ResourcesReleased: true}))
+	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, RWORecoveryAll: true}))
+	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, RWORecoveryClaims: []string{"ws-dirty"}}))
 }
 
 func TestFileInstanceStoreCRUDAndLosslessRoundTrip(t *testing.T) {

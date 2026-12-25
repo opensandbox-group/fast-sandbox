@@ -91,12 +91,13 @@ func defaultVolumeEnv() volumeEnv {
 }
 
 type volumeHandle struct {
-	fd        int
-	devPath   string
-	fsUUID    string
-	readOnly  bool
-	frozen    bool
-	fromTier2 bool
+	fd           int
+	devPath      string
+	fsUUID       string
+	readOnly     bool
+	frozen       bool
+	fromTier2    bool
+	busyDetached bool
 }
 
 type volumeState struct {
@@ -278,6 +279,7 @@ func (v *volumeState) commitOpenedVolumes(opened map[string]*volumeHandle) {
 		for k, prev := range v.fds {
 			if k == id || filepath.Base(prev.devPath) == devBase {
 				h.frozen = h.frozen || prev.frozen
+				h.busyDetached = h.busyDetached || prev.busyDetached
 				_ = v.env.closeFD(prev.fd)
 				delete(v.fds, k)
 			}

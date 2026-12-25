@@ -415,11 +415,12 @@ func (v *volumeState) unmountVolumes() (VolumeQuiesceResult, error) {
 	res := collectRecoveryResult(frozenBusy, thawFailedDevs, byDev)
 	for k, h := range v.fds {
 		devBase := filepath.Base(h.devPath)
-		// Retain open descriptors for any failed or still-frozen superblock:
-		// closing the last detached mount reference of a frozen superblock
-		// deadlocks in kernel deactivate_super/sync_filesystem, and keeping the
-		// handle preserves thaw capability if host VMM teardown is aborted.
-		if h.fd >= 0 && (failedDevs[devBase] || frozenBusy[devBase] || thawFailedDevs[devBase]) {
+		// Retain open descriptors for any failed, lazy-detached, or still-frozen
+		// superblock: closing the last detached mount reference of a frozen
+		// superblock deadlocks in kernel deactivate_super/sync_filesystem, and
+		// keeping busyDetached handles preserves both freeze state and recovery
+		// reporting across guest unmount retries when host VMM.Stop fails.
+		if h.fd >= 0 && (h.busyDetached || failedDevs[devBase] || frozenBusy[devBase] || thawFailedDevs[devBase]) {
 			if frozenBusy[devBase] || thawFailedDevs[devBase] {
 				h.frozen = true
 			}
@@ -469,29 +470,14 @@ func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, map[string
 		devBase := filepath.Base(h.devPath)
 		byDev[devBase] = h
 		if !h.readOnly {
-			// Best-effort thaw before syncfs for known-frozen handles and
-			// restart-rehydrated handles (whose kernel freeze state is unknown)
-			// so syncfs cannot block indefinitely on a frozen superblock.
-			thawFailed := false
-			if h.frozen || h.fromTier2 {
-				if err := v.env.ioctlInt(h.fd, fsThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
-					errs = append(errs, fmt.Errorf("thaw volume %s before unmount: %w", k, err))
-					thawFailed = true
-					thawFailedDevs[devBase] = true
-				} else {
-					h.frozen = false
-				}
-			}
-			if !thawFailed {
-				if err := v.env.syncFS(h.fd); err != nil {
-					errs = append(errs, fmt.Errorf("syncfs volume %s: %w", k, err))
-				}
+			if err := v.syncOneWritableLocked(k, devBase, h, thawFailedDevs); err != nil {
+				errs = append(errs, err)
 			}
 		}
 		// Release handles reopened directly from Tier-2 after helper restart so they
-		// do not self-trigger EBUSY on clean unmount, except when thaw failed and
-		// detachTier2MountsLocked will skip Unmount(0) on the still-frozen superblock.
-		if h.fromTier2 && !thawFailedDevs[devBase] {
+		// do not self-trigger EBUSY on clean unmount, except when thaw failed or
+		// the mount was already lazy-detached.
+		if h.fromTier2 && !h.busyDetached && !thawFailedDevs[devBase] {
 			_ = v.env.closeFD(h.fd)
 			h.fd = -1
 		}
@@ -499,9 +485,50 @@ func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, map[string
 	return byDev, thawFailedDevs, errs
 }
 
+func (v *volumeState) syncOneWritableLocked(k, devBase string, h *volumeHandle, thawFailedDevs map[string]bool) error {
+	if h.busyDetached {
+		// Keep already lazy-detached writable superblocks frozen across unmount
+		// retries so processes still holding open descriptors on the detached
+		// mount cannot resume mutating ext4. Re-freeze only if an intermediate
+		// thaw explicitly unfroze the retained handle.
+		if !h.frozen && h.fd >= 0 {
+			var syncErr error
+			if err := v.env.syncFS(h.fd); err != nil {
+				syncErr = fmt.Errorf("syncfs volume %s: %w", k, err)
+			}
+			if err := v.env.ioctlInt(h.fd, fsFreeze, 0); err != nil && !errors.Is(err, unix.EBUSY) {
+				thawFailedDevs[devBase] = true
+				return errors.Join(syncErr, fmt.Errorf("re-freeze lazy-detached volume %s: %w", k, err))
+			}
+			h.frozen = true
+			return syncErr
+		}
+		return nil
+	}
+	// Best-effort thaw before syncfs for known-frozen handles and
+	// restart-rehydrated handles (whose kernel freeze state is unknown)
+	// so syncfs cannot block indefinitely on a frozen superblock.
+	if h.frozen || h.fromTier2 {
+		if err := v.env.ioctlInt(h.fd, fsThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+			thawFailedDevs[devBase] = true
+			return fmt.Errorf("thaw volume %s before unmount: %w", k, err)
+		}
+		h.frozen = false
+	}
+	if err := v.env.syncFS(h.fd); err != nil {
+		return fmt.Errorf("syncfs volume %s: %w", k, err)
+	}
+	return nil
+}
+
 func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) (map[string]bool, map[string]bool, []error) {
 	var errs []error
 	frozenBusy := make(map[string]bool)
+	for devBase, h := range byDev {
+		if h != nil && !h.readOnly && h.busyDetached {
+			frozenBusy[devBase] = true
+		}
+	}
 	failedDevs := make(map[string]bool)
 	for _, m := range mounts {
 		target := hostPathUnderRoot(v.env.guestRoot, m.mountPoint)
@@ -510,9 +537,8 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 		// failed or an earlier EBUSY mount froze it): shutting down the last
 		// mount of a frozen superblock deadlocks in kernel sync_filesystem.
 		if thawFailedDevs[devBase] || frozenBusy[devBase] {
-			if dErr := v.env.unmount(target, unix.MNT_DETACH); dErr != nil && !errors.Is(dErr, unix.EINVAL) && !errors.Is(dErr, unix.ENOENT) {
-				failedDevs[devBase] = true
-				errs = append(errs, fmt.Errorf("detach frozen mount %s: %w", m.mountPoint, dErr))
+			if err := v.lazyDetachMountLocked("frozen", m, target, devBase, byDev, failedDevs); err != nil {
+				errs = append(errs, err)
 			}
 			continue
 		}
@@ -538,12 +564,22 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 				}
 			}
 		}
-		if dErr := v.env.unmount(target, unix.MNT_DETACH); dErr != nil && !errors.Is(dErr, unix.EINVAL) && !errors.Is(dErr, unix.ENOENT) {
-			failedDevs[devBase] = true
-			errs = append(errs, fmt.Errorf("detach busy mount %s: %w", m.mountPoint, dErr))
+		if err := v.lazyDetachMountLocked("busy", m, target, devBase, byDev, failedDevs); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return frozenBusy, failedDevs, errs
+}
+
+func (v *volumeState) lazyDetachMountLocked(label string, m mountInfoEntry, target, devBase string, byDev map[string]*volumeHandle, failedDevs map[string]bool) error {
+	if dErr := v.env.unmount(target, unix.MNT_DETACH); dErr != nil && !errors.Is(dErr, unix.EINVAL) && !errors.Is(dErr, unix.ENOENT) {
+		failedDevs[devBase] = true
+		return fmt.Errorf("detach %s mount %s: %w", label, m.mountPoint, dErr)
+	}
+	if h := byDev[devBase]; h != nil && !h.readOnly {
+		h.busyDetached = true
+	}
+	return nil
 }
 
 func (v *volumeState) freezeBusyLocked(byDev map[string]*volumeHandle, devBase string, m mountInfoEntry, target string) (bool, error) {
