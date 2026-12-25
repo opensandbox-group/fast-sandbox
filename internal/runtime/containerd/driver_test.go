@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	runtimeoptions "github.com/containerd/containerd/api/types/runtimeoptions/v1"
+
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
@@ -588,4 +590,23 @@ func TestSnapShotName(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestGetRuntimeOptionsReturnsUntypedNilWhenEmpty(t *testing.T) {
+	driver := newTestContainerdRuntime()
+	var empty any = driver.getRuntimeOptions()
+	if empty != nil {
+		t.Fatalf("expected untyped nil runtime options, got %T", empty)
+	}
+
+	driver.config.ConfigPath = "/etc/kata/config.toml"
+	opts, ok := driver.getRuntimeOptions().(*runtimeoptions.Options)
+	require.True(t, ok)
+	require.Equal(t, "/etc/kata/config.toml", opts.ConfigPath)
+
+	driver.config.OptionsType = "io.containerd.runsc.v1.options"
+	opts, ok = driver.getRuntimeOptions().(*runtimeoptions.Options)
+	require.True(t, ok)
+	require.Equal(t, "io.containerd.runsc.v1.options", opts.TypeUrl)
+	require.Equal(t, "/etc/kata/config.toml", opts.ConfigPath)
 }

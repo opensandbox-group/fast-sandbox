@@ -791,7 +791,7 @@ func sandboxResourceSpecOpts(config *fastletapi.SandboxRuntimeLimits) ([]oci.Spe
 	return opts, nil
 }
 
-func (r *BackendRuntime) getRuntimeOptions() *runtimeoptions.Options {
+func (r *BackendRuntime) getRuntimeOptions() any {
 	// If OptionsType is set, include TypeUrl (required for gVisor)
 	if r.config.OptionsType != "" {
 		return &runtimeoptions.Options{
