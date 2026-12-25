@@ -304,6 +304,10 @@ Data and metrics listeners are separate.
 | `--network-state-root` | `/run/fast-sandbox/network` |
 | `--metrics-address` | `:9092` |
 | `--runtime-environments-file` | `/etc/fast-sandbox/runtime-environments/runtime-environments.yaml` |
+| `--kube-client-qps` | `50` |
+| `--kube-client-burst` | `100` |
+
+`--kube-client-qps` and `--kube-client-burst` must be set together (`0` keeps the `client-go` default).
 
 ## OpenTelemetry
 

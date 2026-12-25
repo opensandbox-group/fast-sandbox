@@ -431,6 +431,87 @@ func TestJanitorRunVolumeSweepSingleFlightAndShutdownJoin(t *testing.T) {
 	assert.True(t, closed.Load())
 }
 
+type blockingScanBackend struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (*blockingScanBackend) Name() ResourceBackend { return BackendLinuxNetwork }
+
+func (b *blockingScanBackend) Scan(context.Context) ([]ResourceIdentity, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	<-b.release
+	return nil, nil
+}
+
+func (*blockingScanBackend) Cleanup(context.Context, ResourceIdentity) error { return nil }
+
+type countingOrphanDriver struct {
+	calls atomic.Int32
+}
+
+func (*countingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+	return volumecontract.VolumeClaimReconcileResult{}, nil
+}
+
+func (c *countingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+	c.calls.Add(1)
+	return nil
+}
+
+func TestJanitorSlowScanDoesNotStarveVolumeSweep(t *testing.T) {
+	scanBackend := &blockingScanBackend{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sweepDriver := &countingOrphanDriver{}
+	volRec := NewVolumeReconcilerWithDriver(newJanitorFakeClient(t), sweepDriver, nil)
+
+	j := NewJanitor(fake.NewSimpleClientset(), nil, "node-a")
+	j.AddBackend(scanBackend)
+	j.ScanInterval = 15 * time.Millisecond
+	j.VolumeReconciler = volRec
+	j.VolumeSweepInterval = 15 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- j.Run(ctx) }()
+
+	select {
+	case <-scanBackend.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial node resource scan to start")
+	}
+
+	// While the initial node-resource scan remains completely stalled past
+	// multiple ScanInterval and VolumeSweepInterval ticks, periodic volume
+	// sweeps must continue firing on schedule and overlapping periodic scans
+	// must not pile up.
+	require.Eventually(t, func() bool {
+		return sweepDriver.calls.Load() >= 4
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(1), scanBackend.calls.Load())
+
+	// Cancel Run while Scan is still in flight; Run must wait for Scan to exit.
+	cancel()
+	select {
+	case err := <-runDone:
+		t.Fatalf("Janitor.Run returned early while node scan was still in flight: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(scanBackend.release)
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Janitor.Run to exit after stalled scan completed")
+	}
+}
+
 type fakeAutoReconcilerDriver struct {
 	kind  volumecontract.DriverKind
 	calls *atomic.Int32
