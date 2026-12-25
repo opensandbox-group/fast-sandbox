@@ -1151,6 +1151,9 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 			sandbox = released
 		}
 		if sandbox.Status.Placement.FastletName != "" {
+			if err := r.ensureVolumeReconcilePendingMarked(ctx, orchestrator, sandbox); err != nil {
+				return ctrl.Result{}, err
+			}
 			if _, err := orchestrator.ClearAssignment(ctx, sandbox, true); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -1174,6 +1177,7 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, sandbox.Status.Runtime.Checkpoint.DeepCopy())
 	}
+	cleanupPending, cleanupErr := r.reconcileExpiredCleanup(ctx, orchestrator, sandbox)
 	claimPending, claimErr := r.reconcileDeletingExpirationClaim(ctx, orchestrator, sandbox)
 	currentDone := false
 	currentPodLost := false
@@ -1184,13 +1188,12 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 	if sandbox.Annotations[assignment.AnnotationAssignment] != "" || (!claimPending && claimErr == nil) {
 		currentDone, currentPodLost, currentErr = r.ensureRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, false)
 	}
-	cleanupPending, cleanupPodLost, cleanupErr := r.reconcileExpiredCleanupWithLoss(ctx, orchestrator, sandbox, currentDone && currentErr == nil)
-	// When runtime absence was confirmed via Fastlet Pod loss rather than live
-	// Fastlet Release, clear the stale assignment/placement first so
-	// needsUnassignedVolumeCleanup and NodeJanitor.isSandboxAlive agree that the
-	// deleting Sandbox's volume leases are orphaned and must be reclaimed before
-	// removing the finalizer.
-	if currentDone && currentErr == nil && len(sandbox.Spec.Volumes) > 0 && (currentPodLost || cleanupPodLost) {
+	// When any generation's runtime absence was confirmed via Fastlet Pod loss
+	// rather than live Fastlet Release, clear the remaining assignment/placement
+	// so needsUnassignedVolumeCleanup and NodeJanitor.isSandboxAlive agree that
+	// the deleting Sandbox's volume leases must be reclaimed before finalizer removal.
+	hasPlacement := sandbox.Annotations[assignment.AnnotationAssignment] != "" || sandbox.Status.Placement.FastletName != ""
+	if currentDone && currentErr == nil && len(sandbox.Spec.Volumes) > 0 && hasPlacement && (currentPodLost || lifecycle.VolumeReconcilePending(sandbox)) {
 		cleared, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false)
 		if clearErr != nil {
 			currentErr = clearErr
@@ -1247,7 +1250,34 @@ func sandboxHadVolumeAdmission(sandbox *apiv1alpha2.Sandbox) bool {
 	return sandbox.Status.Runtime.Generation >= apiv1alpha2.InitialInstanceGeneration ||
 		sandbox.Status.Runtime.Checkpoint != nil ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
-		lifecycle.PausedExpired(sandbox)
+		lifecycle.PausedExpired(sandbox) ||
+		lifecycle.VolumeReconcilePending(sandbox)
+}
+
+func (r *SandboxReconciler) ensureVolumeReconcilePendingMarked(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil || len(sandbox.Spec.Volumes) == 0 || lifecycle.VolumeReconcilePending(sandbox) {
+		return nil
+	}
+	durable := r.durableClient(orchestrator)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != sandbox.UID || len(current.Spec.Volumes) == 0 || lifecycle.VolumeReconcilePending(&current) {
+			return nil
+		}
+		lifecycle.MarkVolumeReconcilePending(&current)
+		if err := durable.Update(ctx, &current); err != nil {
+			return err
+		}
+		if sandbox.Annotations == nil {
+			sandbox.Annotations = make(map[string]string)
+		}
+		sandbox.Annotations[lifecycle.AnnotationVolumeReconcilePending] = current.Annotations[lifecycle.AnnotationVolumeReconcilePending]
+		sandbox.ResourceVersion = current.ResourceVersion
+		return nil
+	})
 }
 
 func (r *SandboxReconciler) projectDeletionInProgress(ctx context.Context, sandbox *apiv1alpha2.Sandbox) {
@@ -1276,13 +1306,15 @@ func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrato
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	podLost := false
 	if claim.Assignment != "" {
-		done, err := r.ensureAssignedRuntimeDeleted(ctx, orchestrator, target)
+		done, lost, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, target, false)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
 		}
+		podLost = lost
 	}
-	if err := r.completeExpiration(ctx, orchestrator, sandbox, claim, encoded); err != nil {
+	if err := r.completeExpiration(ctx, orchestrator, sandbox, claim, encoded, podLost); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -1320,9 +1352,14 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 		return ctrl.Result{}, envErr
 	}
 	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
-		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+		done, podLost, err := r.ensureRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, false)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+		}
+		if podLost {
+			if err := r.ensureVolumeReconcilePendingMarked(ctx, orchestrator, sandbox); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
 		if err != nil {
@@ -1428,6 +1465,9 @@ func (r *SandboxReconciler) ensureRuntimeDeletedWithLoss(ctx context.Context, or
 	}
 	if envelope == nil {
 		if sandbox != nil && sandbox.Status.Placement.FastletName != "" {
+			if len(sandbox.Spec.Volumes) > 0 && lifecycle.VolumeReconcilePending(sandbox) {
+				return true, true, nil
+			}
 			lost, podErr := r.assignedPodLost(ctx, sandbox)
 			if podErr != nil {
 				return false, false, podErr

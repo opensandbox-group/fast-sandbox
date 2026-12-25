@@ -12,12 +12,15 @@ import (
 )
 
 const (
-	AnnotationPause             = "sandbox.fast.io/pause-lifecycle"
-	AnnotationResume            = "sandbox.fast.io/resume-decision"
-	AnnotationExpiration        = "sandbox.fast.io/expiration-claim"
-	AnnotationExpirationCleanup = "sandbox.fast.io/expiration-cleanup"
-	AnnotationPauseGraceApplied = "sandbox.fast.io/pause-grace-applied"
-	AnnotationPausedExpired     = "sandbox.fast.io/paused-expired"
+	AnnotationPause                  = "sandbox.fast.io/pause-lifecycle"
+	AnnotationResume                 = "sandbox.fast.io/resume-decision"
+	AnnotationExpiration             = "sandbox.fast.io/expiration-claim"
+	AnnotationExpirationCleanup      = "sandbox.fast.io/expiration-cleanup"
+	AnnotationPauseGraceApplied      = "sandbox.fast.io/pause-grace-applied"
+	AnnotationPausedExpired          = "sandbox.fast.io/paused-expired"
+	AnnotationVolumeReconcilePending = "sandbox.fast.io/volume-reconcile-pending"
+
+	annotationValueTrue = "true"
 
 	DefaultPausedRetention    = 90 * 24 * time.Hour
 	DefaultMaxPausedRetention = time.Duration(0)
@@ -492,7 +495,7 @@ func ApplyPauseRollback(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg Retenti
 			if sandbox.Annotations == nil {
 				sandbox.Annotations = make(map[string]string)
 			}
-			sandbox.Annotations[AnnotationPauseGraceApplied] = "true"
+			sandbox.Annotations[AnnotationPauseGraceApplied] = annotationValueTrue
 			return sandbox.Spec.ExpireTime.DeepCopy()
 		}
 	}
@@ -591,7 +594,21 @@ func MarkPausedExpired(sandbox *apiv1alpha2.Sandbox) {
 	if sandbox.Annotations == nil {
 		sandbox.Annotations = make(map[string]string)
 	}
-	sandbox.Annotations[AnnotationPausedExpired] = "true"
+	sandbox.Annotations[AnnotationPausedExpired] = annotationValueTrue
+}
+
+func VolumeReconcilePending(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && sandbox.Annotations != nil && sandbox.Annotations[AnnotationVolumeReconcilePending] != ""
+}
+
+func MarkVolumeReconcilePending(sandbox *apiv1alpha2.Sandbox) {
+	if sandbox == nil {
+		return
+	}
+	if sandbox.Annotations == nil {
+		sandbox.Annotations = make(map[string]string)
+	}
+	sandbox.Annotations[AnnotationVolumeReconcilePending] = annotationValueTrue
 }
 
 func Clear(sandbox *apiv1alpha2.Sandbox) {

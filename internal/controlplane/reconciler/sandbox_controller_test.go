@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,9 +24,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/janitor"
@@ -2285,14 +2288,15 @@ func TestDeletingVolumeSandboxWithLostDeferredExpiredCleanupAndLiveCurrentAssign
 	orch := &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient}
 	rec := &SandboxReconciler{Client: k8sClient, Scheme: scheme, Orchestrator: orch}
 
-	// Pass 1: live Fastlet teardown fails transiently -> deferred Pod-lost claim stays queued so Pod-loss knowledge is preserved.
+	// Pass 1: live Fastlet teardown fails transiently -> deferred Pod-lost claim is atomically replaced by durable volume-reconcile-pending marker.
 	_, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
 	require.Error(t, err)
 	var mid apiv1alpha2.Sandbox
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &mid))
-	require.NotEmpty(t, mid.Annotations[annotationExpirationCleanup])
+	require.Empty(t, mid.Annotations[annotationExpirationCleanup])
+	require.True(t, lifecycle.VolumeReconcilePending(&mid))
 
-	// Pass 2: live Fastlet teardown completes -> controller clears assignment, pops deferred claim, reclaims old volume lease, and drops finalizer.
+	// Pass 2: live Fastlet teardown completes -> controller clears assignment, reclaims old volume lease, and drops finalizer.
 	flClient.deleteErr = nil
 	res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
 	require.NoError(t, err)
@@ -2302,6 +2306,273 @@ func TestDeletingVolumeSandboxWithLostDeferredExpiredCleanupAndLiveCurrentAssign
 	require.NoError(t, err)
 	require.True(t, inv.Empty())
 	meta, err := fsimage.ReadMeta(janitorStore.Layout().ClaimMetaPath("tenant-a", "claim-deferred"))
+	require.NoError(t, err)
+	require.True(t, meta.NeedsRecovery)
+}
+
+func TestDeletingVolumeSandboxWithLostDeferredCleanupSurvivesTwoStepClearAssignmentFailures(t *testing.T) {
+	for _, failStep := range []string{"step1-annotation-patch", "step2-status-projection-patch"} {
+		t.Run(failStep, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			crashedStore := newRealVolumeStoreForControllerTest(t, root)
+			janitorStore := newRealVolumeStoreForControllerTest(t, root)
+
+			oldOwner := fastletapi.SandboxIdentity{
+				Namespace: "tenant-a", Name: "sb-fault", SandboxUID: "uid-fault",
+				InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-old", FastletPodUID: "pod-old",
+			}
+			_, err := crashedStore.Prepare(ctx, oldOwner, volumecontract.VolumeRequest{
+				ClaimName: "claim-fault", DefaultFSUUID: uuid.NewString(), SizeBytes: 4 << 20, CreateIfNotExists: true,
+			})
+			require.NoError(t, err)
+			require.NoError(t, crashedStore.Close())
+
+			oldEnv := assignment.AssignmentEnvelope{
+				Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-old", FastletPodUID: "pod-old",
+				NodeName: "node-old", Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "rt-old",
+				RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+			}
+			oldRaw, err := assignment.EncodeAssignment(oldEnv)
+			require.NoError(t, err)
+			pendingRaw, err := json.Marshal([]expirationClaim{{
+				Assignment:        oldRaw,
+				Placement:         oldEnv.StatusPlacement(),
+				RuntimeGeneration: 1,
+				RouteGeneration:   1,
+			}})
+			require.NoError(t, err)
+
+			newEnv := assignment.AssignmentEnvelope{
+				Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-live", FastletPodUID: "pod-live",
+				NodeName: "node-live", Attempt: 2, InstanceGeneration: 2, RouteGeneration: 2, RuntimeInstanceID: "rt-live",
+				RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+			}
+			now := metav1.Now()
+			sb := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "sb-fault",
+					Namespace:         "tenant-a",
+					UID:               "uid-fault",
+					DeletionTimestamp: &now,
+					Finalizers:        []string{FinalizerName},
+					Annotations: map[string]string{
+						annotationExpirationCleanup: string(pendingRaw),
+					},
+				},
+				Spec: apiv1alpha2.SandboxSpec{
+					Image:   "alpine:latest",
+					PoolRef: "pool-a",
+					State:   apiv1alpha2.SandboxStateRunning,
+					Volumes: []apiv1alpha2.SandboxVolumeSpec{{Name: "ws", ClaimName: "claim-fault"}},
+				},
+				Status: apiv1alpha2.SandboxStatus{
+					Placement: newEnv.StatusPlacement(),
+					Runtime:   apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimeCreating, Generation: 2},
+					DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: 2},
+				},
+			}
+			require.NoError(t, assignment.SetAssignmentAnnotation(sb, newEnv))
+
+			livePod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "fastlet-live", Namespace: "tenant-a", UID: "pod-live"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+
+			injectedErr := errors.New("transient apiserver ClearAssignment patch failure")
+			var injectActive atomic.Bool
+			injectActive.Store(true)
+
+			funcs := interceptor.Funcs{}
+			if failStep == "step1-annotation-patch" {
+				funcs.Patch = func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*apiv1alpha2.Sandbox); ok && patch.Type() == types.JSONPatchType && injectActive.CompareAndSwap(true, false) {
+						return injectedErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}
+			} else {
+				funcs.SubResourcePatch = func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if sbObj, ok := obj.(*apiv1alpha2.Sandbox); ok && subResourceName == "status" &&
+						sbObj.Status.Placement.FastletName == "" && injectActive.CompareAndSwap(true, false) {
+						return injectedErr
+					}
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				}
+			}
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+			k8sClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&apiv1alpha2.Sandbox{}).
+				WithObjects(sb, livePod).
+				WithInterceptorFuncs(funcs).
+				Build()
+
+			volJanitor := janitor.NewVolumeReconcilerWithDriver(k8sClient, janitorStore, janitorStore.Close)
+			flLive := placement.FastletInfo{
+				ID: placement.NewFastletID("tenant-a", "fastlet-live"), Namespace: "tenant-a", PoolName: "pool-a",
+				PodName: "fastlet-live", PodUID: "pod-live", PodIP: "10.1.0.10", PodReady: true, RuntimeReady: true,
+				RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+				Capabilities: []string{fastletapi.CapabilityVolumeReconcile},
+			}
+			reg := &volumeControllerRegistry{
+				controllerRegistry: controllerRegistry{fastlets: map[placement.FastletID]placement.FastletInfo{flLive.ID: flLive}},
+				all:                []placement.FastletInfo{flLive},
+			}
+			flClient := &realJanitorForwardingFastlet{
+				controllerFastlet: controllerFastlet{runtimes: map[string]string{"uid-fault": "creating"}},
+				reconciler:        volJanitor,
+			}
+			orch := &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient}
+			rec := &SandboxReconciler{Client: k8sClient, Scheme: scheme, Orchestrator: orch}
+
+			// Pass 1: deferred claim is popped, live Fastlet runtime is deleted, ClearAssignment fails mid-flight -> retain finalizer.
+			res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.ErrorIs(t, err, injectedErr)
+			require.Equal(t, DeletionPollInterval, res.RequeueAfter)
+
+			var mid apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &mid))
+			require.Contains(t, mid.Finalizers, FinalizerName)
+			require.Empty(t, mid.Annotations[annotationExpirationCleanup])
+			require.True(t, lifecycle.VolumeReconcilePending(&mid))
+			if failStep == "step2-status-projection-patch" {
+				require.Empty(t, mid.Annotations[assignment.AnnotationAssignment])
+				require.Equal(t, "fastlet-live", mid.Status.Placement.FastletName)
+			}
+
+			// Pass 2: converges cleanly without losing Pod-loss knowledge or wedging on ErrAssignmentAnnotationMissing.
+			res, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err)
+			require.Zero(t, res.RequeueAfter)
+
+			var gone apiv1alpha2.Sandbox
+			require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &gone)))
+
+			inv, err := fsimage.ReadLeaseInventory(janitorStore.Layout().ClaimLeasesDir("tenant-a", "claim-fault"))
+			require.NoError(t, err)
+			require.True(t, inv.Empty())
+			meta, err := fsimage.ReadMeta(janitorStore.Layout().ClaimMetaPath("tenant-a", "claim-fault"))
+			require.NoError(t, err)
+			require.True(t, meta.NeedsRecovery)
+		})
+	}
+}
+
+func TestNonDeletingAutoRecreatePersistsVolumeReconcilePendingAcrossNewLiveGeneration(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	crashedStore := newRealVolumeStoreForControllerTest(t, root)
+	janitorStore := newRealVolumeStoreForControllerTest(t, root)
+
+	g1Owner := fastletapi.SandboxIdentity{
+		Namespace: "tenant-a", Name: "sb-auto-vol", SandboxUID: "uid-auto-vol",
+		InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-g1", FastletPodUID: "pod-old",
+	}
+	_, err := crashedStore.Prepare(ctx, g1Owner, volumecontract.VolumeRequest{
+		ClaimName: "claim-auto-recreate", DefaultFSUUID: uuid.NewString(), SizeBytes: 4 << 20, CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, crashedStore.Close())
+
+	g1Env := assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-old", FastletPodUID: "pod-old",
+		NodeName: "node-old", Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "rt-g1",
+		RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+	}
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sb-auto-vol",
+			Namespace:  "tenant-a",
+			UID:        "uid-auto-vol",
+			Finalizers: []string{FinalizerName},
+		},
+		Spec: apiv1alpha2.SandboxSpec{
+			Image:                  "alpine:latest",
+			PoolRef:                "pool-a",
+			State:                  apiv1alpha2.SandboxStateRunning,
+			FailurePolicy:          apiv1alpha2.FailurePolicyAutoRecreate,
+			RecoveryTimeoutSeconds: 1,
+			Volumes:                []apiv1alpha2.SandboxVolumeSpec{{Name: "ws", ClaimName: "claim-auto-recreate"}},
+		},
+		Status: readyControllerStatus(g1Env.StatusPlacement()),
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(sb, g1Env))
+
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-live", Namespace: "tenant-a", UID: "pod-live"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb, livePod).Build()
+
+	volJanitor := janitor.NewVolumeReconcilerWithDriver(k8sClient, janitorStore, janitorStore.Close)
+	flLive := placement.FastletInfo{
+		ID: placement.NewFastletID("tenant-a", "fastlet-live"), Namespace: "tenant-a", PoolName: "pool-a",
+		PodName: "fastlet-live", PodUID: "pod-live", PodIP: "10.1.0.10", PodReady: true, RuntimeReady: true,
+		RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+		Capabilities: []string{fastletapi.CapabilityVolumeReconcile},
+	}
+	reg := &volumeControllerRegistry{
+		controllerRegistry: controllerRegistry{fastlets: map[placement.FastletID]placement.FastletInfo{flLive.ID: flLive}},
+		all:                []placement.FastletInfo{flLive},
+	}
+	flClient := &realJanitorForwardingFastlet{
+		controllerFastlet: controllerFastlet{runtimes: map[string]string{}},
+		reconciler:        volJanitor,
+	}
+	orch := &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient}
+	clock := time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC)
+	rec := &SandboxReconciler{
+		Client:       k8sClient,
+		Scheme:       scheme,
+		Orchestrator: orch,
+		Now:          func() time.Time { return clock },
+	}
+
+	// Non-deleting AutoRecreate detects Pod loss, waits recovery deadline, then clears G1 and stamps volume-reconcile-pending.
+	_, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	clock = clock.Add(2 * time.Second)
+	_, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+
+	var afterAuto apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &afterAuto))
+	require.True(t, lifecycle.VolumeReconcilePending(&afterAuto))
+	require.Empty(t, afterAuto.Status.Placement.FastletName)
+	require.Equal(t, int64(2), afterAuto.Status.Runtime.Generation)
+
+	// Simulate G2 assigned onto live fastlet-live before mounting/releasing G1's crashed volume, then user deletes Sandbox.
+	g2Env := assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-live", FastletPodUID: "pod-live",
+		NodeName: "node-live", Attempt: 2, InstanceGeneration: 2, RouteGeneration: 2, RuntimeInstanceID: "rt-g2",
+		RuntimeProfileHash: "fc-profile-v1", ResourceProfileHash: "res-profile-v1", InfraRevision: "infra-v1",
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(&afterAuto, g2Env))
+	require.NoError(t, k8sClient.Update(ctx, &afterAuto))
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &afterAuto))
+	afterAuto.Status.Placement = g2Env.StatusPlacement()
+	afterAuto.Status.Runtime.State = apiv1alpha2.RuntimeCreating
+	afterAuto.Status.DataPlane.RouteGeneration = 2
+	require.NoError(t, k8sClient.Status().Update(ctx, &afterAuto))
+	flClient.runtimes["uid-auto-vol"] = "creating"
+
+	require.NoError(t, k8sClient.Delete(ctx, &afterAuto))
+	res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+
+	inv, err := fsimage.ReadLeaseInventory(janitorStore.Layout().ClaimLeasesDir("tenant-a", "claim-auto-recreate"))
+	require.NoError(t, err)
+	require.True(t, inv.Empty())
+	meta, err := fsimage.ReadMeta(janitorStore.Layout().ClaimMetaPath("tenant-a", "claim-auto-recreate"))
 	require.NoError(t, err)
 	require.True(t, meta.NeedsRecovery)
 }
