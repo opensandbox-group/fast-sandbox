@@ -155,7 +155,8 @@ func TestFullRestoreAndCheckpointResumeWithDegradedImport(t *testing.T) {
 			runtimecontract.StateKindPolicy: "/cache/policy.json",
 		},
 	}
-	h.stateMover.importErr = errors.New("egress handler unavailable")
+	h.stateMover.importErrKind = runtimecontract.StateKindPolicy
+	h.stateMover.importErr = errors.New("egress policy handler unavailable")
 
 	ctx := context.Background()
 	id := makeIdentity("sb-resume", 2, 1)
@@ -166,14 +167,112 @@ func TestFullRestoreAndCheckpointResumeWithDegradedImport(t *testing.T) {
 	}
 
 	sb, err := h.coord.EnsureSandbox(ctx, input)
-	require.NoError(t, err, "degraded platform state import must not fail restore")
+	require.NoError(t, err, "degraded policy state import must not fail restore")
 	require.True(t, sb.Observation.VerifiedRunning())
 	require.Equal(t, 1, h.restoreInfra.calls)
 	require.Equal(t, 0, h.guestInfra.calls, "restore must not run offline disk mutation")
 	require.Equal(t, "10.0.0.2", h.network.appliedGuests[id.SandboxUID])
-	require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, degraded)
+	require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindPolicy}, degraded)
 	require.Contains(t, h.events.snapshot(), "vmm.Restore")
 	require.NotContains(t, h.events.snapshot(), "vmm.Start")
+}
+
+func TestVaultImportFailureAbortsCreateAndRollsBack(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checkpoint vault import failure rolls back VMM, disk, and network slot", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		h.artifacts.bootKind = directvm.BootKindCheckpoint
+		h.artifacts.stateFiles = &directvm.VMStateFiles{
+			StatePath:  "/cache/vmstate",
+			MemoryPath: "/cache/memory",
+			PlatformState: map[runtimecontract.StateKind]string{
+				runtimecontract.StateKindVault:  "/cache/vault.json",
+				runtimecontract.StateKindPolicy: "/cache/policy.json",
+			},
+		}
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("vault decrypt failed: unknown kid")
+
+		ctx := context.Background()
+		id := makeIdentity("sb-vault-fail", 2, 1)
+		input := makeEnsureInput(id, "tpl-full:v1")
+		input.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/tenant-a/sb-vault-fail/manifest.json",
+			ArtifactDigest: "sha256:ckpt-1",
+		}
+
+		_, err := h.coord.EnsureSandbox(ctx, input)
+		require.ErrorContains(t, err, "import vault state")
+		require.ErrorContains(t, err, "unknown kid")
+
+		events := h.events.snapshot()
+		require.Contains(t, events, "vmm.Restore")
+		require.Contains(t, events, "vmm.Stop")
+		require.Contains(t, events, "vmm.Cleanup")
+		require.NotContains(t, events, "store.Commit:Running")
+		_, exists := h.store.get(id.SandboxUID)
+		require.False(t, exists, "rollback must forget failed restore record")
+		_, hasSlot := h.network.Lookup(id.SandboxUID)
+		require.False(t, hasSlot, "rollback must release network slot")
+		require.Contains(t, h.storage.released, attemptKey(id))
+	})
+
+	t.Run("missing StateMover fails closed when artifact carries vault.json", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			cfg.StateMover = nil
+		})
+		h.artifacts.bootKind = directvm.BootKindCheckpoint
+		h.artifacts.stateFiles = &directvm.VMStateFiles{
+			StatePath:  "/cache/vmstate",
+			MemoryPath: "/cache/memory",
+			PlatformState: map[runtimecontract.StateKind]string{
+				runtimecontract.StateKindVault: "/cache/vault.json",
+			},
+		}
+
+		id := makeIdentity("sb-no-mover", 2, 1)
+		input := makeEnsureInput(id, "tpl-full:v1")
+		input.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/tenant-a/sb-no-mover/manifest.json",
+			ArtifactDigest: "sha256:ckpt-1",
+		}
+
+		_, err := h.coord.EnsureSandbox(context.Background(), input)
+		require.ErrorContains(t, err, "no StateMover configured")
+		_, exists := h.store.get(id.SandboxUID)
+		require.False(t, exists)
+		_, hasSlot := h.network.Lookup(id.SandboxUID)
+		require.False(t, hasSlot)
+	})
+
+	t.Run("template vault import failure rolls back fresh clone", func(t *testing.T) {
+		t.Parallel()
+		var tmplMover *fakeTemplateStateMover
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			tmplMover = &fakeTemplateStateMover{
+				fakeStateMover:        cfg.StateMover.(*fakeStateMover),
+				templateImportErrKind: runtimecontract.StateKindVault,
+				templateImportErr:     errors.New("wrong pool keyring"),
+			}
+			cfg.StateMover = tmplMover
+		})
+		h.artifacts.bootKind = directvm.BootKindRootfsOnly
+		h.artifacts.platformState = map[runtimecontract.StateKind]string{
+			runtimecontract.StateKindVault: "/cache/tpl-vault.json",
+		}
+
+		id := makeIdentity("sb-tpl-vault-fail", 1, 1)
+		_, err := h.coord.EnsureSandbox(context.Background(), makeEnsureInput(id, "tpl-rootfs:v1"))
+		require.ErrorContains(t, err, "wrong pool keyring")
+		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault}, tmplMover.templateImported)
+		_, exists := h.store.get(id.SandboxUID)
+		require.False(t, exists)
+		_, hasSlot := h.network.Lookup(id.SandboxUID)
+		require.False(t, hasSlot)
+	})
 }
 
 func TestRestoreRejectsUnqualifiedGuestInfraBeforeStart(t *testing.T) {

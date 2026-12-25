@@ -19,14 +19,49 @@ package action
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 
 	"k8s.io/klog/v2"
 
 	actionapi "fast-sandbox/internal/protocol/action"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+// AttachmentIDForIdentity computes the deterministic opaque attachment fence
+// shared between SandboxManager binding registration and recovery-time
+// StateMover transfers.
+func AttachmentIDForIdentity(identity fastletapi.SandboxIdentity) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%s",
+		identity.FastletPodUID, identity.AssignmentAttempt, identity.InstanceGeneration,
+		identity.RouteGeneration, identity.RuntimeInstanceID)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func attachmentFromTransferIdentity(id runtimecontract.StateTransferIdentity) Attachment {
+	identity := id.Identity
+	network := id.Network
+	return Attachment{
+		ID:                 AttachmentIDForIdentity(identity),
+		FastletPodUID:      identity.FastletPodUID,
+		InstanceGeneration: identity.InstanceGeneration,
+		AssignmentAttempt:  identity.AssignmentAttempt,
+		RuntimeInstanceID:  identity.RuntimeInstanceID,
+		RouteGeneration:    identity.RouteGeneration,
+		SandboxUID:         identity.SandboxUID,
+		SandboxName:        identity.Name,
+		Namespace:          identity.Namespace,
+		Restored:           id.Restored,
+		IP:                 network.IP,
+		Gateway:            network.Gateway,
+		NetNSPath:          network.NamespacePath,
+		PrivateCIDR:        network.PrivateCIDR,
+		HostVeth:           network.HostVeth,
+	}
+}
 
 // vaultTransferEnvVar optionally overrides the name of the Pool-declared
 // Action Handler that serves the egress vault and policy surfaces.
@@ -163,12 +198,19 @@ func (m *Manager) ImportTemplateState(ctx context.Context, sandboxUID string, ki
 // Handler's TemplateStateExport flag (the envelope's Seal=false and the
 // land-for-next-registration import semantics only exist on handlers that
 // declare it) and template exports carry Seal=false.
+//
+// OperationVaultImport fails closed when the vault handler is undeclared or
+// lacks VaultTransfer / TemplateStateExport capability (OSEP-0040).
 func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionapi.Operation, sandboxUID, bundlePath string, seal bool) error {
 	m.mu.RLock()
 	name := m.vaultHandler
 	handler, declared := m.byName[name]
 	m.mu.RUnlock()
 	if name == "" || !declared {
+		if operation == actionapi.OperationVaultImport {
+			return fmt.Errorf("%s template state transfer for Sandbox %s: vault Action Handler %q is not configured or declared on this Pool",
+				operation, sandboxUID, name)
+		}
 		return nil
 	}
 	invocation, err := m.stateInvocation(ctx, operation, name, sandboxUID, bundlePath)
@@ -188,9 +230,16 @@ func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionap
 		return fmt.Errorf("%s template state transfer for Sandbox %s: Action Handler %s does not support seal-free template carry (templateStateExport=false); the template snapshot is refused rather than published without its state — upgrade the egress per opensandbox#2312",
 			operation, sandboxUID, name)
 	}
+	if operation == actionapi.OperationVaultImport && !status.VaultTransfer {
+		return fmt.Errorf("%s template state transfer for Sandbox %s: Action Handler %s does not support vault transfer (vaultTransfer=false)",
+			operation, sandboxUID, name)
+	}
 	if seal {
 		falseValue := false
 		invocation.Snapshot.Seal = &falseValue
+	}
+	if status.ScopedStateTransfer {
+		invocation.Snapshot.Scope = actionapi.SnapshotScopeTemplate
 	}
 	if err := m.caller.Invoke(ctx, handler.TargetHTTPPort, invocation); err != nil {
 		return fmt.Errorf("%s template state transfer for Sandbox %s: %w", operation, sandboxUID, err)
@@ -227,15 +276,19 @@ func stateKindOfOperation(operation actionapi.Operation) string {
 }
 
 // invokeStateTransfer sends one state-transfer invocation on the actions
-// channel. Transfer is disabled (a silent no-op) without a configured
-// handler or when the Pool does not declare it; a Sandbox without a
-// registered Action state cannot be transferred.
+// channel. Exports and policy imports remain silent no-ops without a capable
+// handler, while OperationVaultImport fails closed when the artifact carries
+// vault.json so credentials are never silently dropped (OSEP-0040).
 func (m *Manager) invokeStateTransfer(ctx context.Context, operation actionapi.Operation, sandboxUID, bundlePath string) error {
 	m.mu.RLock()
 	name := m.vaultHandler
 	handler, declared := m.byName[name]
 	m.mu.RUnlock()
 	if name == "" || !declared {
+		if operation == actionapi.OperationVaultImport {
+			return fmt.Errorf("%s state transfer for Sandbox %s: vault Action Handler %q is not configured or declared on this Pool",
+				operation, sandboxUID, name)
+		}
 		// The Pool cannot hold egress state at all: nothing to transfer.
 		return nil
 	}
@@ -244,21 +297,23 @@ func (m *Manager) invokeStateTransfer(ctx context.Context, operation actionapi.O
 		return err
 	}
 	// Capability probe before the invocation, per kind: a Handler without
-	// the kind's transfer (older build predating the operations, or a build
-	// without persistence for the kind configured) must not fail the
-	// checkpoint — skipping is the pre-transfer semantics, and the resumed
-	// subject then keeps the pre-transfer behavior (no vault; the binding
-	// input as the only policy). An unreachable Handler is NOT a capability
-	// answer: the probe failure fails the checkpoint so the egress-local
-	// files survive for the retry.
+	// the kind's transfer skips exports and policy imports, but fails closed
+	// on OperationVaultImport when a checkpoint carries vault.json.
 	status, err := m.caller.Status(ctx, handler.TargetHTTPPort)
 	if err != nil {
 		return fmt.Errorf("%s state transfer capability probe for Sandbox %s: %w", operation, sandboxUID, err)
 	}
 	if !stateTransferCapable(status, operation) {
+		if operation == actionapi.OperationVaultImport {
+			return fmt.Errorf("%s state transfer for Sandbox %s: Action Handler %s does not support vault transfer (vaultTransfer=false)",
+				operation, sandboxUID, name)
+		}
 		klog.Infof("state transfer skipped: Action Handler %s carries no %s state (%s transfer not declared); proceeding without it",
 			name, stateKindOfOperation(operation), operation)
 		return nil
+	}
+	if status.ScopedStateTransfer {
+		invocation.Snapshot.Scope = actionapi.SnapshotScopeCheckpoint
 	}
 	if err := m.caller.Invoke(ctx, handler.TargetHTTPPort, invocation); err != nil {
 		return fmt.Errorf("%s state transfer for Sandbox %s: %w", operation, sandboxUID, err)
@@ -267,28 +322,32 @@ func (m *Manager) invokeStateTransfer(ctx context.Context, operation actionapi.O
 }
 
 // stateInvocation builds the transfer envelope from the Sandbox's currently
-// registered fence: the Handler matches it against the registration, so a
-// stale invocation (replaced runtime, superseded attachment) is rejected
-// instead of touching the wrong subject slice. The fence read takes
-// state.mu like every established reader; the op token serializes against
-// other invocation flows but NOT against the writers (registerDesired
-// mutates both fields under state.mu before the token is acquired and on
-// the RegisterDesired path).
+// registered fence, falling back to durable StateTransferIdentity on ctx when
+// Fastlet startup Recover() runs before RegisterDesired populates m.states.
 func (m *Manager) stateInvocation(ctx context.Context, operation actionapi.Operation, handlerName, sandboxUID, bundlePath string) (actionapi.Request, error) {
 	m.mu.RLock()
 	state := m.states[sandboxUID]
 	m.mu.RUnlock()
-	if state == nil {
+	var (
+		attachment Attachment
+		generation int64
+	)
+	if state != nil {
+		if !state.lockOperations(ctx) {
+			return actionapi.Request{}, ctx.Err()
+		}
+		state.mu.RLock()
+		attachment = state.attachment
+		generation = state.desiredGeneration
+		state.mu.RUnlock()
+		state.unlockOperations()
+	} else if transferID, ok := runtimecontract.StateTransferIdentityFromContext(ctx); ok &&
+		transferID.Identity.SandboxUID == sandboxUID &&
+		transferID.Identity.RuntimeInstanceID != "" {
+		attachment = attachmentFromTransferIdentity(transferID)
+	} else {
 		return actionapi.Request{}, fmt.Errorf("%s state transfer: Sandbox %s has no registered Action state", operation, sandboxUID)
 	}
-	if !state.lockOperations(ctx) {
-		return actionapi.Request{}, ctx.Err()
-	}
-	state.mu.RLock()
-	attachment := state.attachment
-	generation := state.desiredGeneration
-	state.mu.RUnlock()
-	state.unlockOperations()
 	instance, err := m.handlerInstance(handlerName)
 	if err != nil {
 		instance = ""

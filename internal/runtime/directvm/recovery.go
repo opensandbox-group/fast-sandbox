@@ -456,7 +456,9 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 		return recoveredEntry{}, err
 	}
 	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 || (obs.PID > 0 && record.PID != obs.PID) {
-		c.completePendingPlatformStateImport(ctx, &record)
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			return c.failRecoveringPendingImportLocked(ctx, record, obs, slotOwner, hasSlot, err)
+		}
 		record.Phase = InstancePhaseRunning
 		record.PausedForCheckpoint = ""
 		record.PausedVolumes = nil
@@ -475,6 +477,45 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, nil), true),
 		slotOwner: slotOwner,
 		hasSlot:   hasSlot,
+	}, nil
+}
+
+// failRecoveringPendingImportLocked isolates a per-sandbox StateKindVault
+// import failure during Fastlet startup Recover() so sibling sandboxes on the
+// Pod still recover cleanly. The individual VM is torn down and committed as
+// InstancePhaseTerminalFailed (or fenced RecoveryRequired if exit is unconfirmed).
+func (c *Coordinator) failRecoveringPendingImportLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	slotOwner fastletnetwork.Owner,
+	hasSlot bool,
+	importErr error,
+) (recoveredEntry, error) {
+	teardownErr := c.teardownRecord(ctx, &record, false, nil, true, importErr.Error())
+	if teardownErr == nil {
+		return recoveredEntry{
+			sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
+		}, nil
+	}
+	if errors.Is(teardownErr, ErrExitUnconfirmed) {
+		record.RecoveryRequired = true
+		record.FailureMessage = importErr.Error()
+		_ = c.store.Commit(ctx, record)
+		return recoveredEntry{
+			sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, teardownErr), true),
+			slotOwner: slotOwner,
+			hasSlot:   hasSlot,
+		}, nil
+	}
+	stillOwner, stillHasSlot, slotErr := c.verifiedSlotOwner(record)
+	if slotErr != nil {
+		stillOwner, stillHasSlot = slotOwner, hasSlot
+	}
+	return recoveredEntry{
+		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, teardownErr), true),
+		slotOwner: stillOwner,
+		hasSlot:   stillHasSlot,
 	}, nil
 }
 
@@ -706,7 +747,18 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 		if _, err := c.restoreProtectionLocked(ctx, &record, false); err != nil {
 			return err
 		}
-		c.completePendingPlatformStateImport(ctx, &record)
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			teardownErr := c.teardownRecord(ctx, &record, false, nil, true, err.Error())
+			if teardownErr == nil {
+				return nil
+			}
+			if errors.Is(teardownErr, ErrExitUnconfirmed) {
+				record.RecoveryRequired = true
+				record.FailureMessage = err.Error()
+				_ = c.store.Commit(ctx, record)
+			}
+			return teardownErr
+		}
 		record.Phase = InstancePhaseRunning
 		if obs.PID > 0 {
 			record.PID = obs.PID
