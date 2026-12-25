@@ -52,6 +52,14 @@ const (
 	VolumeQuiesceUnmount VolumeQuiesceAction = "unmount"
 )
 
+// VolumeQuiesceResult reports writable volume recovery requirements from
+// quiesce_volumes(unmount) when busy mounts fall back to FIFREEZE + MNT_DETACH
+// instead of completing a clean ext4 unmount.
+type VolumeQuiesceResult struct {
+	NeedsRecoveryVolumes   []string
+	VolumeRecoveryRequired bool
+}
+
 // Request is a single-line JSON record on a stream authenticated as the host.
 // Capabilities discovers the agent epoch; other operations must echo that
 // epoch. Freeze-family methods additionally fence on generation and
@@ -83,6 +91,14 @@ type Response struct {
 	Failure        string `json:"failure,omitempty"`
 	// TimeUnixNano echoes the guest CLOCK_REALTIME reading after settime.
 	TimeUnixNano int64 `json:"timeUnixNano,omitempty"`
+	// NeedsRecoveryVolumes lists canonical lowercase fsUuids of writable volumes
+	// that hit EBUSY during quiesce_volumes(unmount) and fell back to FIFREEZE +
+	// MNT_DETACH without a clean ext4 unmount.
+	NeedsRecoveryVolumes []string `json:"needsRecoveryVolumes,omitempty"`
+	// VolumeRecoveryRequired reports that at least one writable volume fell back
+	// to FIFREEZE + MNT_DETACH without a resolved fsUuid, requiring all attached
+	// RWO volumes to be flagged for recovery.
+	VolumeRecoveryRequired bool `json:"volumeRecoveryRequired,omitempty"`
 }
 
 // Service binds each generation to a unique operation ID.
@@ -181,7 +197,10 @@ func (s *Service) Handle(r Request) Response {
 		return out
 	case methodQuiesceVolumes:
 		s.mu.Unlock()
-		if err := s.handleQuiesceVolumes(r); err != nil {
+		res, err := s.handleQuiesceVolumes(r)
+		out.NeedsRecoveryVolumes = res.NeedsRecoveryVolumes
+		out.VolumeRecoveryRequired = res.VolumeRecoveryRequired
+		if err != nil {
 			return fail(err.Error())
 		}
 		return out
@@ -317,12 +336,12 @@ func (s *Service) handleMountVolumes(r Request) error {
 	return s.volumes.mountVolumes(r.Volumes, r.ExpectEntrypointRestart)
 }
 
-func (s *Service) handleQuiesceVolumes(r Request) error {
+func (s *Service) handleQuiesceVolumes(r Request) (VolumeQuiesceResult, error) {
 	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 {
-		return errors.New("unexpected fields on quiesce_volumes request")
+		return VolumeQuiesceResult{}, errors.New("unexpected fields on quiesce_volumes request")
 	}
 	if r.QuiesceAction == VolumeQuiesceUnmount && r.OperationID != "" {
-		return errors.New("operationId only allowed on freeze/thaw")
+		return VolumeQuiesceResult{}, errors.New("operationId only allowed on freeze/thaw")
 	}
 	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
 }

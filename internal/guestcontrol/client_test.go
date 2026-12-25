@@ -389,4 +389,19 @@ func TestClientVolumeMethodsValidationAndRoundTrip(t *testing.T) {
 	if gotQuiesce.Method != methodQuiesceVolumes || gotQuiesce.QuiesceAction != VolumeQuiesceFreeze || gotQuiesce.LeaseMillis != 5000 {
 		t.Fatalf("unexpected quiesce wire request: %+v", gotQuiesce)
 	}
+
+	unmountSock := scriptedSocket(t, func(conn net.Conn) {
+		r := bufio.NewReader(conn)
+		_, _ = r.ReadString('\n')
+		_, _ = conn.Write([]byte("OK 999\n"))
+		_, _ = r.ReadBytes('\n')
+		_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1","needsRecoveryVolumes":["11111111-2222-5333-8444-555555555555"],"volumeRecoveryRequired":true}` + "\n"))
+	})
+	unmountResp, err := (Client{SocketPath: unmountSock, Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceUnmount, 0)
+	if err != nil {
+		t.Fatalf("QuiesceVolumes(unmount) round trip: %v", err)
+	}
+	if len(unmountResp.NeedsRecoveryVolumes) != 1 || unmountResp.NeedsRecoveryVolumes[0] != "11111111-2222-5333-8444-555555555555" || !unmountResp.VolumeRecoveryRequired {
+		t.Fatalf("unexpected unmount recovery wire response: %+v", unmountResp)
+	}
 }

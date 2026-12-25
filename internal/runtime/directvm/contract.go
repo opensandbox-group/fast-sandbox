@@ -358,10 +358,18 @@ type VMMVolumeValidator interface {
 	ValidateVolumeBoot(boot BootParameters, volumes []fastletapi.SandboxVolumeSpec) error
 }
 
+// VolumeQuiesceResult reports writable volume recovery requirements from
+// pre-stop guest unmount quiesce when one or more RWO mounts hit EBUSY and
+// fall back to FIFREEZE + MNT_DETACH without a clean ext4 unmount.
+type VolumeQuiesceResult struct {
+	NeedsRecoveryFSUUIDs []string
+	AllRWONeedRecovery   bool
+}
+
 // VMMVolumeQuiescer is the optional engine extension that flushes and unmounts
 // attached RWO volumes inside the guest over guest-control prior to VMM.Stop.
 type VMMVolumeQuiescer interface {
-	QuiesceVolumesForStop(ctx context.Context, vm VMRef, boot BootParameters, volumes []volumecontract.PersistedVolumeAttachment) error
+	QuiesceVolumesForStop(ctx context.Context, vm VMRef, boot BootParameters, volumes []volumecontract.PersistedVolumeAttachment) (VolumeQuiesceResult, error)
 }
 
 // NetworkManager is the narrow network slot contract satisfied by

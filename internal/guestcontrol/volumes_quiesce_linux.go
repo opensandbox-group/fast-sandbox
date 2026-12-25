@@ -14,31 +14,31 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) error {
+func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) (VolumeQuiesceResult, error) {
 	v.opMu.Lock()
 	defer v.opMu.Unlock()
 	switch action {
 	case VolumeQuiesceFreeze:
 		lease := defaultVolumeFreezeLease
 		if leaseMillis < 0 || leaseMillis > maxVolumeFreezeLease.Milliseconds() {
-			return errors.New("invalid lease")
+			return VolumeQuiesceResult{}, errors.New("invalid lease")
 		}
 		if leaseMillis > 0 {
 			lease = time.Duration(leaseMillis) * time.Millisecond
 		}
-		return v.freezeVolumes(lease, operationID)
+		return VolumeQuiesceResult{}, v.freezeVolumes(lease, operationID)
 	case VolumeQuiesceThaw:
 		if leaseMillis != 0 {
-			return errors.New("lease only allowed on freeze")
+			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
 		}
-		return v.thawVolumes(operationID)
+		return VolumeQuiesceResult{}, v.thawVolumes(operationID)
 	case VolumeQuiesceUnmount:
 		if leaseMillis != 0 {
-			return errors.New("lease only allowed on freeze")
+			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
 		}
 		return v.unmountVolumes()
 	default:
-		return fmt.Errorf("unsupported quiesceAction %q", action)
+		return VolumeQuiesceResult{}, fmt.Errorf("unsupported quiesceAction %q", action)
 	}
 }
 
@@ -108,19 +108,28 @@ func (v *volumeState) rehydrateMountEntryLocked(
 		}
 	}
 	key := entry.source
-	uuid, uuidErr := v.env.readMountUUID(fd)
-	if errors.Is(uuidErr, unix.ENOTTY) || errors.Is(uuidErr, unix.EOPNOTSUPP) {
-		devNode := filepath.Join(v.env.devDir, devBase)
-		if wantDev, ok := v.env.devMajorMinor(devNode); !ok || entry.majorMinor == wantDev {
-			uuid, uuidErr = readExt4SuperblockUUID(devNode)
-		}
-	}
-	if uuidErr == nil {
+	var fsUUID string
+	if uuid, uuidErr := v.resolveHandleFSUUID(fd, devBase, entry.majorMinor); uuidErr == nil {
+		fsUUID = uuid
 		if _, dup := rehydrated[uuid]; !dup && v.fds[uuid] == nil {
 			key = uuid
 		}
 	}
-	return key, &volumeHandle{fd: fd, devPath: entry.source, readOnly: hasMountOpt(entry.superOpts, "ro"), fromTier2: true}, true, nil
+	return key, &volumeHandle{fd: fd, devPath: entry.source, fsUUID: fsUUID, readOnly: hasMountOpt(entry.superOpts, "ro"), fromTier2: true}, true, nil
+}
+
+func (v *volumeState) resolveHandleFSUUID(fd int, devBase, majorMinor string) (string, error) {
+	uuid, uuidErr := v.env.readMountUUID(fd)
+	if errors.Is(uuidErr, unix.ENOTTY) || errors.Is(uuidErr, unix.EOPNOTSUPP) {
+		devNode := filepath.Join(v.env.devDir, devBase)
+		if wantDev, ok := v.env.devMajorMinor(devNode); !ok || majorMinor == wantDev {
+			uuid, uuidErr = readExt4SuperblockUUID(devNode)
+		}
+	}
+	if uuidErr != nil {
+		return "", uuidErr
+	}
+	return strings.ToLower(strings.TrimSpace(uuid)), nil
 }
 
 func isStrictPathPrefix(prefix, path string) bool {
@@ -380,18 +389,18 @@ func (v *volumeState) thawVolumes(operationID string) error {
 	return errors.Join(errs...)
 }
 
-func (v *volumeState) unmountVolumes() error {
+func (v *volumeState) unmountVolumes() (VolumeQuiesceResult, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
-		return errors.New("guest control service closed")
+		return VolumeQuiesceResult{}, errors.New("guest control service closed")
 	}
 	raw, err := os.ReadFile(v.env.mountInfoPath)
 	if err != nil {
-		return fmt.Errorf("read mountinfo: %w", err)
+		return VolumeQuiesceResult{}, fmt.Errorf("read mountinfo: %w", err)
 	}
 	if _, err := v.rehydrateLocked(); err != nil {
-		return err
+		return VolumeQuiesceResult{}, err
 	}
 	v.cancelFreezeTimerLocked()
 	v.freezeOwner = ""
@@ -403,9 +412,14 @@ func (v *volumeState) unmountVolumes() error {
 	for devBase := range occludedDevs {
 		failedDevs[devBase] = true
 	}
+	res := collectRecoveryResult(frozenBusy, thawFailedDevs, byDev)
 	for k, h := range v.fds {
 		devBase := filepath.Base(h.devPath)
-		if h.fd >= 0 && failedDevs[devBase] {
+		// Retain open descriptors for any failed or still-frozen superblock:
+		// closing the last detached mount reference of a frozen superblock
+		// deadlocks in kernel deactivate_super/sync_filesystem, and keeping the
+		// handle preserves thaw capability if host VMM teardown is aborted.
+		if h.fd >= 0 && (failedDevs[devBase] || frozenBusy[devBase] || thawFailedDevs[devBase]) {
 			if frozenBusy[devBase] || thawFailedDevs[devBase] {
 				h.frozen = true
 			}
@@ -416,7 +430,34 @@ func (v *volumeState) unmountVolumes() error {
 		}
 		delete(v.fds, k)
 	}
-	return errors.Join(errs...)
+	return res, errors.Join(errs...)
+}
+
+func collectRecoveryResult(frozenBusy, thawFailedDevs map[string]bool, byDev map[string]*volumeHandle) VolumeQuiesceResult {
+	var res VolumeQuiesceResult
+	seen := make(map[string]struct{}, len(frozenBusy)+len(thawFailedDevs))
+	recordDirty := func(devBase string) {
+		h := byDev[devBase]
+		if h != nil && h.readOnly {
+			return
+		}
+		if h == nil || h.fsUUID == "" {
+			res.VolumeRecoveryRequired = true
+			return
+		}
+		if _, dup := seen[h.fsUUID]; !dup {
+			seen[h.fsUUID] = struct{}{}
+			res.NeedsRecoveryVolumes = append(res.NeedsRecoveryVolumes, h.fsUUID)
+		}
+	}
+	for devBase := range frozenBusy {
+		recordDirty(devBase)
+	}
+	for devBase := range thawFailedDevs {
+		recordDirty(devBase)
+	}
+	sort.Strings(res.NeedsRecoveryVolumes)
+	return res
 }
 
 func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, map[string]bool, []error) {
@@ -448,8 +489,9 @@ func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, map[string
 			}
 		}
 		// Release handles reopened directly from Tier-2 after helper restart so they
-		// do not self-trigger EBUSY on clean unmount.
-		if h.fromTier2 {
+		// do not self-trigger EBUSY on clean unmount, except when thaw failed and
+		// detachTier2MountsLocked will skip Unmount(0) on the still-frozen superblock.
+		if h.fromTier2 && !thawFailedDevs[devBase] {
 			_ = v.env.closeFD(h.fd)
 			h.fd = -1
 		}
@@ -484,7 +526,7 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 			continue
 		}
 		if !frozenBusy[devBase] {
-			froze, fErr := v.freezeBusyLocked(byDev[devBase], m, target)
+			froze, fErr := v.freezeBusyLocked(byDev, devBase, m, target)
 			if froze {
 				frozenBusy[devBase] = true
 			}
@@ -504,7 +546,8 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 	return frozenBusy, failedDevs, errs
 }
 
-func (v *volumeState) freezeBusyLocked(h *volumeHandle, m mountInfoEntry, target string) (bool, error) {
+func (v *volumeState) freezeBusyLocked(byDev map[string]*volumeHandle, devBase string, m mountInfoEntry, target string) (bool, error) {
+	h := byDev[devBase]
 	isRO := hasMountOpt(m.superOpts, "ro")
 	if h != nil {
 		isRO = h.readOnly
@@ -522,11 +565,42 @@ func (v *volumeState) freezeBusyLocked(h *volumeHandle, m mountInfoEntry, target
 	if err != nil {
 		return false, fmt.Errorf("reopen busy volume %s for freeze: %w", m.mountPoint, err)
 	}
-	defer func() { _ = v.env.closeFD(fd) }()
 	if err := v.env.ioctlInt(fd, fsFreeze, 0); err != nil {
-		return errors.Is(err, unix.EBUSY), fmt.Errorf("freeze busy volume %s: %w", m.source, err)
+		froze := errors.Is(err, unix.EBUSY)
+		if !froze {
+			_ = v.env.closeFD(fd)
+		} else {
+			v.retainBusyFrozenFDLocked(byDev, devBase, m, fd)
+		}
+		return froze, fmt.Errorf("freeze busy volume %s: %w", m.source, err)
 	}
+	v.retainBusyFrozenFDLocked(byDev, devBase, m, fd)
 	return true, nil
+}
+
+func (v *volumeState) retainBusyFrozenFDLocked(byDev map[string]*volumeHandle, devBase string, m mountInfoEntry, fd int) {
+	if h := byDev[devBase]; h != nil {
+		h.fd = fd
+		h.frozen = true
+		h.fromTier2 = false
+		if h.fsUUID == "" {
+			if uuid, err := v.resolveHandleFSUUID(fd, devBase, m.majorMinor); err == nil {
+				h.fsUUID = uuid
+			}
+		}
+		return
+	}
+	var fsUUID string
+	key := m.source
+	if uuid, err := v.resolveHandleFSUUID(fd, devBase, m.majorMinor); err == nil {
+		fsUUID = uuid
+		if v.fds[uuid] == nil {
+			key = uuid
+		}
+	}
+	h := &volumeHandle{fd: fd, devPath: m.source, fsUUID: fsUUID, frozen: true}
+	v.fds[key] = h
+	byDev[devBase] = h
 }
 
 func isStagingMountPoint(mountPoint string) bool {

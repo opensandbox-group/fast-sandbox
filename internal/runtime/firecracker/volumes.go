@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -377,13 +378,13 @@ func quiesceGuestVolumesForVM(
 	client *Client,
 	action guestcontrol.VolumeQuiesceAction,
 	lease time.Duration,
-) error {
+) (guestcontrol.VolumeQuiesceResult, error) {
 	if pid <= 0 || client == nil {
-		return errors.New("guest volume quiesce requires live VMM PID and API client")
+		return guestcontrol.VolumeQuiesceResult{}, errors.New("guest volume quiesce requires live VMM PID and API client")
 	}
 	guest, err := resolveCaptureGuestByPID(ctx, pid, defaultVolumeGuestControl(guestControl), client)
 	if err != nil {
-		return fmt.Errorf("resolve guest control for volume quiesce: %w", err)
+		return guestcontrol.VolumeQuiesceResult{}, fmt.Errorf("resolve guest control for volume quiesce: %w", err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(deadline); remaining > 0 {
@@ -392,17 +393,21 @@ func quiesceGuestVolumesForVM(
 	}
 	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
 	if err != nil {
-		return fmt.Errorf("discover guest control capabilities for volume quiesce: %w", err)
+		return guestcontrol.VolumeQuiesceResult{}, fmt.Errorf("discover guest control capabilities for volume quiesce: %w", err)
 	}
-	if _, err := guest.QuiesceVolumes(
+	resp, err := guest.QuiesceVolumes(
 		ctx,
 		guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch},
 		action,
 		lease,
-	); err != nil {
-		return fmt.Errorf("quiesce guest volumes (%s): %w", action, err)
+	)
+	if err != nil {
+		return guestcontrol.VolumeQuiesceResult{}, fmt.Errorf("quiesce guest volumes (%s): %w", action, err)
 	}
-	return nil
+	return guestcontrol.VolumeQuiesceResult{
+		NeedsRecoveryVolumes:   resp.NeedsRecoveryVolumes,
+		VolumeRecoveryRequired: resp.VolumeRecoveryRequired,
+	}, nil
 }
 
 // QuiesceVolumesForStop runs bounded in-guest quiesce_volumes(unmount) over
@@ -412,7 +417,7 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	vm directvm.VMRef,
 	boot directvm.BootParameters,
 	volumes []volumecontract.PersistedVolumeAttachment,
-) error {
+) (directvm.VolumeQuiesceResult, error) {
 	hasRWO := false
 	for _, vol := range volumes {
 		if !vol.ReadOnly {
@@ -421,14 +426,14 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 		}
 	}
 	if !hasRWO {
-		return nil
+		return directvm.VolumeQuiesceResult{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	sandboxID := vm.Identity.SandboxUID
 	if err := validateSandboxID(sandboxID); err != nil {
-		return err
+		return directvm.VolumeQuiesceResult{}, err
 	}
 
 	quiesceCtx, cancel := context.WithTimeout(ctx, volumeQuiesceUnmountTimeout)
@@ -444,7 +449,7 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	tracked, hasTracked := e.getTracked(sandboxID)
 	endpoint := e.resolveControlEndpoint(vm, dir, persisted, tracked)
 	if endpoint == "" {
-		return fmt.Errorf("resolve VMM control endpoint for sandbox %s volume quiesce: empty endpoint", sandboxID)
+		return directvm.VolumeQuiesceResult{}, fmt.Errorf("resolve VMM control endpoint for sandbox %s volume quiesce: empty endpoint", sandboxID)
 	}
 	pid := e.resolvedPID(persisted, tracked, hasTracked)
 	if pid <= 0 {
@@ -453,14 +458,14 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 		}
 	}
 	if pid <= 0 {
-		return fmt.Errorf("live VMM PID unknown for sandbox %s volume quiesce", sandboxID)
+		return directvm.VolumeQuiesceResult{}, fmt.Errorf("live VMM PID unknown for sandbox %s volume quiesce", sandboxID)
 	}
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
 
 	guestControl := e.resolveGuestControlForRestore(directvm.VMStartSpec{VM: vm, Boot: boot})
-	return e.cfg.QuiesceGuestVolumes(
+	res, err := e.cfg.QuiesceGuestVolumes(
 		quiesceCtx,
 		sandboxID,
 		pid,
@@ -469,6 +474,13 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 		guestcontrol.VolumeQuiesceUnmount,
 		0,
 	)
+	if err != nil {
+		return directvm.VolumeQuiesceResult{}, err
+	}
+	return directvm.VolumeQuiesceResult{
+		NeedsRecoveryFSUUIDs: slices.Clone(res.NeedsRecoveryVolumes),
+		AllRWONeedRecovery:   res.VolumeRecoveryRequired,
+	}, nil
 }
 
 func clonePersistedVolumes(src []volumecontract.PersistedVolumeAttachment) []volumecontract.PersistedVolumeAttachment {
@@ -568,7 +580,7 @@ func (e *VMMEngine) freezeRWVolumesForPause(ctx context.Context, sandboxID strin
 		return err
 	}
 	guestControl := e.resolveGuestControlForState(state)
-	if err := e.cfg.QuiesceGuestVolumes(
+	if _, err := e.cfg.QuiesceGuestVolumes(
 		freezeCtx,
 		sandboxID,
 		pid,
@@ -601,7 +613,7 @@ func (e *VMMEngine) thawRWVolumesForStateBestEffort(ctx context.Context, sandbox
 func (e *VMMEngine) thawRWVolumesBestEffort(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) {
 	thawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), volumeQuiesceThawTimeout)
 	defer cancel()
-	if err := e.cfg.QuiesceGuestVolumes(
+	if _, err := e.cfg.QuiesceGuestVolumes(
 		thawCtx,
 		sandboxID,
 		pid,
@@ -628,7 +640,7 @@ func (e *VMMEngine) thawRestoredCheckpointVolumes(
 	}
 	thawCtx, cancel := context.WithTimeout(ctx, volumeQuiesceThawTimeout)
 	defer cancel()
-	if err := e.cfg.QuiesceGuestVolumes(
+	if _, err := e.cfg.QuiesceGuestVolumes(
 		thawCtx,
 		sandboxID,
 		pid,

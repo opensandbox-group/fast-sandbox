@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"k8s.io/klog/v2"
 
@@ -518,7 +519,7 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 		if err := c.rePauseCheckpointVolumeHandles(cleanupCtx, record.Config.Identity, res.attemptedPausedVolumes); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
-	} else if err := c.releaseVolumes(cleanupCtx, record, false, res.attemptedVolumes); err != nil {
+	} else if err := c.releaseVolumes(cleanupCtx, record, rwoRecoveryDisposition{}, res.attemptedVolumes); err != nil {
 		releaseErrs = append(releaseErrs, err)
 	}
 	if res.infraPrepared && c.infra != nil {
@@ -837,12 +838,28 @@ func (c *Coordinator) teardownRecord(
 	})
 }
 
+type rwoRecoveryDisposition struct {
+	all    bool
+	claims map[string]struct{}
+}
+
+func (d rwoRecoveryDisposition) needsRecovery(claimName string, readOnly bool) bool {
+	if readOnly {
+		return false
+	}
+	if d.all {
+		return true
+	}
+	_, ok := d.claims[claimName]
+	return ok
+}
+
 func (c *Coordinator) teardownRecordWithOptions(
 	ctx context.Context,
 	record *InstanceRecord,
 	opts teardownOptions,
 ) error {
-	rwoNeedsRecovery := c.quiesceVolumesBeforeTeardown(ctx, *record, opts)
+	rwoRecovery := c.quiesceVolumesBeforeTeardown(ctx, *record, opts)
 
 	if !opts.alreadyExited {
 		if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
@@ -876,7 +893,7 @@ func (c *Coordinator) teardownRecordWithOptions(
 	if err := c.vmm.Cleanup(ctx, record.Attempt); err != nil {
 		return err
 	}
-	if err := c.releaseOwnedResources(ctx, *record, rwoNeedsRecovery, opts); err != nil {
+	if err := c.releaseOwnedResources(ctx, *record, rwoRecovery, opts); err != nil {
 		return err
 	}
 
@@ -889,7 +906,7 @@ func (c *Coordinator) teardownRecordWithOptions(
 	return c.store.Forget(ctx, record.Config.Identity)
 }
 
-func (c *Coordinator) releaseOwnedResources(ctx context.Context, record InstanceRecord, rwoNeedsRecovery bool, opts teardownOptions) error {
+func (c *Coordinator) releaseOwnedResources(ctx context.Context, record InstanceRecord, rwoRecovery rwoRecoveryDisposition, opts teardownOptions) error {
 	var releaseErrs []error
 	switch {
 	case opts.skipVolumeRelease:
@@ -900,7 +917,7 @@ func (c *Coordinator) releaseOwnedResources(ctx context.Context, record Instance
 			releaseErrs = append(releaseErrs, err)
 		}
 	default:
-		if err := c.releaseVolumes(ctx, record, rwoNeedsRecovery, record.Config.Desired.Volumes); err != nil {
+		if err := c.releaseVolumes(ctx, record, rwoRecovery, record.Config.Desired.Volumes); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
 	}
@@ -933,7 +950,7 @@ func (c *Coordinator) releaseOwnedResources(ctx context.Context, record Instance
 func (c *Coordinator) releaseVolumes(
 	ctx context.Context,
 	record InstanceRecord,
-	rwoNeedsRecovery bool,
+	rwoRecovery rwoRecoveryDisposition,
 	extraSpecs []fastletapi.SandboxVolumeSpec,
 ) error {
 	deleteOnTerm := make(map[string]bool, len(record.Config.Desired.Volumes))
@@ -983,7 +1000,7 @@ func (c *Coordinator) releaseVolumes(
 	for _, target := range targets {
 		opts := volumecontract.ReleaseOptions{
 			DeleteOnTermination: deleteOnTerm[target.claimName],
-			NeedsRecovery:       rwoNeedsRecovery && !target.readOnly,
+			NeedsRecovery:       rwoRecovery.needsRecovery(target.claimName, target.readOnly),
 		}
 		if err := c.volumeDriver.Release(ctx, record.Config.Identity, target.claimName, opts); err != nil {
 			releaseErrs = append(releaseErrs, err)
@@ -996,30 +1013,77 @@ func (c *Coordinator) quiesceVolumesBeforeTeardown(
 	ctx context.Context,
 	record InstanceRecord,
 	opts teardownOptions,
-) bool {
+) rwoRecoveryDisposition {
 	if len(record.Volumes) == 0 || !hasRWOVolume(record.Volumes) {
-		return false
+		return rwoRecoveryDisposition{}
 	}
 	if opts.forceRWONeedsRecovery {
-		return true
+		return rwoRecoveryDisposition{all: true}
 	}
 	if opts.alreadyExited {
 		// An unexpected exit skipped guest unmount; mark RWO volumes for recovery.
-		return record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseTerminalFailed
+		return rwoRecoveryDisposition{all: record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseTerminalFailed}
 	}
 	if !opts.quiesceVolumes {
-		return false
+		return rwoRecoveryDisposition{}
 	}
 	quiescer, ok := c.vmm.(VMMVolumeQuiescer)
 	if !ok {
-		return record.Phase == InstancePhaseTerminalFailed
+		return rwoRecoveryDisposition{all: record.Phase == InstancePhaseTerminalFailed}
 	}
-	if err := quiescer.QuiesceVolumesForStop(ctx, record.Attempt, bootParamsForRecord(record), record.Volumes); err != nil {
+	res, err := quiescer.QuiesceVolumesForStop(ctx, record.Attempt, bootParamsForRecord(record), record.Volumes)
+	if err != nil {
 		klog.FromContext(ctx).Info("pre-stop guest volume quiesce failed; flagging RWO volumes for recovery",
 			"sandboxUID", record.Config.Identity.SandboxUID, "err", err)
-		return true
+		return rwoRecoveryDisposition{all: true}
 	}
-	return false
+	return resolveQuiesceRecoveryDisposition(ctx, record.Config.Identity.SandboxUID, record.Volumes, res)
+}
+
+func resolveQuiesceRecoveryDisposition(
+	ctx context.Context,
+	sandboxUID string,
+	volumes []volumecontract.PersistedVolumeAttachment,
+	res VolumeQuiesceResult,
+) rwoRecoveryDisposition {
+	if res.AllRWONeedRecovery {
+		klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unattributed busy RWO mount; flagging all RWO volumes for recovery",
+			"sandboxUID", sandboxUID)
+		return rwoRecoveryDisposition{all: true}
+	}
+	if len(res.NeedsRecoveryFSUUIDs) == 0 {
+		return rwoRecoveryDisposition{}
+	}
+	rwoClaimsByUUID := make(map[string][]string, len(volumes))
+	for _, att := range volumes {
+		if att.ReadOnly || att.ClaimName == "" {
+			continue
+		}
+		if uuid := strings.ToLower(strings.TrimSpace(att.FSUUID)); uuid != "" {
+			rwoClaimsByUUID[uuid] = append(rwoClaimsByUUID[uuid], att.ClaimName)
+		}
+	}
+	dirtyClaims := make(map[string]struct{}, len(res.NeedsRecoveryFSUUIDs))
+	for _, rawUUID := range res.NeedsRecoveryFSUUIDs {
+		uuid := strings.ToLower(strings.TrimSpace(rawUUID))
+		claims := rwoClaimsByUUID[uuid]
+		if uuid == "" || len(claims) == 0 {
+			klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unmatched busy RWO fsUuid; flagging all RWO volumes for recovery",
+				"sandboxUID", sandboxUID, "fsUuid", rawUUID)
+			return rwoRecoveryDisposition{all: true}
+		}
+		for _, claim := range claims {
+			dirtyClaims[claim] = struct{}{}
+		}
+	}
+	claimList := make([]string, 0, len(dirtyClaims))
+	for claim := range dirtyClaims {
+		claimList = append(claimList, claim)
+	}
+	sort.Strings(claimList)
+	klog.FromContext(ctx).Info("pre-stop guest volume quiesce lazy-detached busy RWO volume(s); flagging for recovery",
+		"sandboxUID", sandboxUID, "claims", claimList)
+	return rwoRecoveryDisposition{claims: dirtyClaims}
 }
 
 func (c *Coordinator) clearCaptureFenceForTeardownLocked(ctx context.Context, record *InstanceRecord) error {

@@ -673,7 +673,8 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		}
 		return nil
 	}
-	if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" {
+	out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+	if out.Error != "" {
 		t.Fatalf("unmount failed: %s", out.Error)
 	}
 	wantUnmounts := []string{
@@ -682,8 +683,15 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		fmt.Sprintf("%s:%d", busyPath, unix.MNT_DETACH),
 		hostPathUnderRoot(h.env.guestRoot, "/mnt/ro") + ":0",
 	}
-	if !slices.Equal(h.syncs, []int{rwFD}) || !slices.Equal(h.freezes, []int{rwFD}) || !slices.Equal(h.unmounts, wantUnmounts) || len(h.openFDs) != 0 {
-		t.Fatalf("unmount mismatch: syncs=%v freezes=%v unmounts=%v open=%v", h.syncs, h.freezes, h.unmounts, h.openFDs)
+	if !slices.Equal(h.syncs, []int{rwFD}) || !slices.Equal(h.freezes, []int{rwFD}) || !slices.Equal(h.unmounts, wantUnmounts) ||
+		!slices.Equal(out.NeedsRecoveryVolumes, []string{uuidRW}) || out.VolumeRecoveryRequired ||
+		len(h.openFDs) != 1 || h.openFDs[rwFD] == "" || !h.service.volumes.fds[uuidRW].frozen {
+		t.Fatalf("unmount mismatch: syncs=%v freezes=%v unmounts=%v recovery=%v/%t open=%v fds=%+v",
+			h.syncs, h.freezes, h.unmounts, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired, h.openFDs, h.service.volumes.fds)
+	}
+	h.service.Close()
+	if len(h.openFDs) != 0 {
+		t.Fatalf("Service.Close leaked retained frozen volume fd: %v", h.openFDs)
 	}
 }
 
@@ -1187,11 +1195,15 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 			}
 			return nil
 		}
-		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" {
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
 			t.Fatalf("rehydrated unmount failed: %s", out.Error)
 		}
-		if !closedBeforeClean || len(h.thaws) != 1 || len(h.syncs) != 1 || len(h.freezes) != 1 || len(h.openFDs) != 0 {
-			t.Fatalf("rehydration mismatch: closedBeforeClean=%t thaws=%v syncs=%v freezes=%v open=%v", closedBeforeClean, h.thaws, h.syncs, h.freezes, h.openFDs)
+		if !closedBeforeClean || len(h.thaws) != 1 || len(h.syncs) != 1 || len(h.freezes) != 1 ||
+			!slices.Equal(out.NeedsRecoveryVolumes, []string{uuid1}) || out.VolumeRecoveryRequired ||
+			len(h.openFDs) != 1 || !h.service.volumes.fds[uuid1].frozen {
+			t.Fatalf("rehydration mismatch: closedBeforeClean=%t thaws=%v syncs=%v freezes=%v recovery=%v/%t open=%v",
+				closedBeforeClean, h.thaws, h.syncs, h.freezes, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired, h.openFDs)
 		}
 	})
 
@@ -1274,8 +1286,73 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 			fmt.Sprintf("%s:%d", subHost, unix.MNT_DETACH),
 			fmt.Sprintf("%s:%d", rootHost, unix.MNT_DETACH),
 		}
-		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" || len(h.freezes) != 1 || !slices.Equal(h.unmounts, wantUnmounts) {
-			t.Fatalf("sibling detach mismatch: err=%q freezes=%v unmounts=%v want=%v", out.Error, h.freezes, h.unmounts, wantUnmounts)
+		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" || len(h.freezes) != 1 || !slices.Equal(h.unmounts, wantUnmounts) ||
+			!slices.Equal(out.NeedsRecoveryVolumes, []string{uuid1}) || out.VolumeRecoveryRequired {
+			t.Fatalf("sibling detach mismatch: err=%q freezes=%v unmounts=%v want=%v recovery=%v/%t",
+				out.Error, h.freezes, h.unmounts, wantUnmounts, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired)
+		}
+	})
+
+	t.Run("unmount_ebusy_per_volume_recovery_rox_and_unattributed_fallback", func(t *testing.T) {
+		const uuid3 = "77777777-7777-5777-8777-777777777777"
+
+		// 1. Clean RWO (/dev/vdb) + busy RWO (/dev/vdc) + busy ROX (/dev/vdd):
+		// only the busy RWO fsUuid is flagged for recovery and keeps its frozen sbFD.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.addDevice(t, "vdd", ext4SuperMagic, uuid3)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/clean"}}},
+			{FSUUID: uuid2, Mounts: []VolumeMountTarget{{MountPath: "/mnt/busy"}}},
+			{FSUUID: uuid3, ReadOnly: true, Mounts: []VolumeMountTarget{{MountPath: "/mnt/ro", ReadOnly: true}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount multi-volume fixture: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/clean rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:32 / /mnt/busy rw - ext4 /dev/vdc rw,commit=30",
+			"22 10 254:48 / /mnt/ro ro - ext4 /dev/vdd ro,noload",
+		)
+		busyRW := hostPathUnderRoot(h.env.guestRoot, "/mnt/busy")
+		busyRO := hostPathUnderRoot(h.env.guestRoot, "/mnt/ro")
+		h.unmounts, h.freezes, h.syncs = nil, nil, nil
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			h.mu.Unlock()
+			if (target == busyRW || target == busyRO) && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("multi-volume unmount failed: %s", out.Error)
+		}
+		if !slices.Equal(out.NeedsRecoveryVolumes, []string{uuid2}) || out.VolumeRecoveryRequired {
+			t.Fatalf("expected only busy RWO %s in NeedsRecoveryVolumes, got %v (allRequired=%t)",
+				uuid2, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired)
+		}
+		if len(h.freezes) != 1 || len(h.openFDs) != 1 || len(h.service.volumes.fds) != 1 || !h.service.volumes.fds[uuid2].frozen {
+			t.Fatalf("expected only busy RWO fd retained frozen, freezes=%v open=%v fds=%+v",
+				h.freezes, h.openFDs, h.service.volumes.fds)
+		}
+
+		// 2. Rehydrated busy RWO mount whose fsUuid cannot be resolved falls back to VolumeRecoveryRequired=true.
+		hNoUUID := newVolHarness(t)
+		hNoUUID.env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
+		hNoUUID.setMountInfo(t, "20 10 254:16 / /mnt/unidentified rw - ext4 /dev/vdb rw,commit=30")
+		unidHost := hostPathUnderRoot(hNoUUID.env.guestRoot, "/mnt/unidentified")
+		hNoUUID.env.unmount = func(target string, flags int) error {
+			if target == unidHost && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		outNoUUID := hNoUUID.callQuiesce(VolumeQuiesceUnmount, 0)
+		if outNoUUID.Error != "" || len(outNoUUID.NeedsRecoveryVolumes) != 0 || !outNoUUID.VolumeRecoveryRequired {
+			t.Fatalf("expected VolumeRecoveryRequired fallback when fsUuid is unavailable, got %+v", outNoUUID)
 		}
 	})
 
