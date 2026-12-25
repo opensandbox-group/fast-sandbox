@@ -216,6 +216,12 @@ func TestDiscoverV1AcrossControllers(t *testing.T) {
 	for _, controller := range []string{"cpuset,cpu,cpuacct", "memory", "pids"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, controller, relative), 0o755))
 	}
+	cpusetPod := filepath.Join(root, "cpuset,cpu,cpuacct", relative)
+	require.NoError(t, os.WriteFile(filepath.Join(cpusetPod, "cpuset.cpus"), []byte("0-3\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cpusetPod, "cpuset.mems"), []byte("0\n"), 0o644))
+	cpusetShim := filepath.Join(cpusetPod, "fast-sandbox-shims")
+	require.NoError(t, os.MkdirAll(cpusetShim, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cpusetShim, "cpuset.cpus"), nil, 0o644))
 
 	layout, err := Discover(root, testPodUID)
 	require.NoError(t, err)
@@ -226,6 +232,18 @@ func TestDiscoverV1AcrossControllers(t *testing.T) {
 		_, err = os.Stat(filepath.Join(root, controller, relative, "fast-sandbox-shims"))
 		require.NoError(t, err)
 	}
+	cpus, err := os.ReadFile(filepath.Join(cpusetShim, "cpuset.cpus"))
+	require.NoError(t, err)
+	require.Equal(t, "0-3\n", string(cpus))
+	mems, err := os.ReadFile(filepath.Join(cpusetShim, "cpuset.mems"))
+	require.NoError(t, err)
+	require.Equal(t, "0\n", string(mems))
+
+	require.NoError(t, os.WriteFile(filepath.Join(cpusetShim, "cpuset.cpus"), []byte("1\n"), 0o644))
+	require.NoError(t, layout.EnsureShimGroup(root))
+	cpus, err = os.ReadFile(filepath.Join(cpusetShim, "cpuset.cpus"))
+	require.NoError(t, err)
+	require.Equal(t, "1\n", string(cpus))
 }
 
 func TestDiscoverFallbackScansProviderPrefix(t *testing.T) {
