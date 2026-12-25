@@ -155,3 +155,83 @@ func TestResolveEndpointRequiresAggregateReadyWhenActionIsPending(t *testing.T) 
 func sandboxNameReference(namespace, name string) *fastpathv2.SandboxReference {
 	return &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: name}}
 }
+
+func TestResolveEndpointAndSandboxInfoPropagateCallerAnnotations(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	_, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := routeauth.NewIssuer(privateKey, time.Minute, func() time.Time { return now })
+	require.NoError(t, err)
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	envelope := assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a",
+		NodeName: "node-a", Attempt: 1, InstanceGeneration: 1, RouteGeneration: 2,
+		RuntimeInstanceID: "runtime-a", RuntimeProfileHash: "runtime-hash",
+		ResourceProfileHash: "resource-hash", InfraRevision: "infra-hash",
+	}
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sandbox-sec", Namespace: "tenant-a", UID: types.UID("uid-sec"),
+			Annotations: map[string]string{
+				"opensandbox.io/secure-access":            "v1:k",
+				"kubectl.kubernetes.io/last-applied-conf": "ignored",
+			},
+		},
+		Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+		Status: apiv1alpha2.SandboxStatus{
+			Placement: envelope.StatusPlacement(),
+			Runtime:   apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimeReady, Generation: 1},
+			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneReady, RouteGeneration: 2},
+		},
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(sandbox, envelope))
+	pool := &apiv1alpha2.SandboxPool{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "tenant-a"}}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, pool).Build()
+	candidate := testCandidate("fastlet-a", "pod-a", "10.0.0.1")
+	candidate.ID = placement.NewFastletID("tenant-a", candidate.PodName)
+	registry := &fastpathRegistry{fastlets: map[placement.FastletID]placement.FastletInfo{
+		candidate.ID: candidate,
+	}}
+	fastlet := &fastpathFastlet{inspectStatus: testObservedStatus("uid-sec", "running", sandbox.Generation, nil)}
+	server := &Server{
+		K8sClient: k8sClient, RouteCache: k8sClient, CredentialIssuer: issuer,
+		Orchestrator:        &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet},
+		SandboxProxyBaseURL: "https://proxy.example.test",
+	}
+
+	expectedAnns := map[string]string{"opensandbox.io/secure-access": "v1:k"}
+
+	resolveResp, err := server.ResolveEndpoint(context.Background(), &fastpathv2.ResolveEndpointRequest{
+		Sandbox: sandboxNameReference("tenant-a", "sandbox-sec"),
+		Target:  &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, expectedAnns, resolveResp.Annotations)
+
+	getResp, err := server.GetSandbox(context.Background(), &fastpathv2.GetSandboxRequest{
+		Sandbox: sandboxNameReference("tenant-a", "sandbox-sec"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, expectedAnns, getResp.GetSandbox().GetAnnotations())
+
+	crdInfo := server.sandboxInfoFromCRD(sandbox)
+	require.Equal(t, expectedAnns, crdInfo.GetAnnotations())
+
+	// Reserved system prefixes must be rejected at create validation.
+	for _, badKey := range []string{
+		"sandbox.fast.io/assignment",
+		"metadata.sandbox.fast.io/foo",
+		"kubectl.kubernetes.io/last-applied-configuration",
+		"bad key with spaces",
+	} {
+		err = server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
+			RequestId:   "sb-bad-ann",
+			Namespace:   "tenant-a",
+			Image:       "alpine:latest",
+			PoolRef:     "pool-a",
+			Annotations: map[string]string{badKey: "v"},
+		})
+		require.Equal(t, codes.InvalidArgument, status.Code(err), "key=%q", badKey)
+	}
+}

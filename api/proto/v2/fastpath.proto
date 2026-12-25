@@ -240,6 +240,9 @@ message SandboxInfo {
   PausedRetentionPolicy paused_retention = 13;
   // Persistent virtio-blk volumes attached to the Sandbox.
   repeated SandboxVolume volumes = 14;
+  // Caller-supplied annotations persisted on the Sandbox (system-owned
+  // prefixes such as sandbox.fast.io/ and kubectl.kubernetes.io/ are omitted).
+  map<string, string> annotations = 15;
 }
 
 // CheckpointPublishState distinguishes a checkpoint still uploading locally on
@@ -302,6 +305,10 @@ message CreateSandboxRequest {
   // volumes attaches up to 8 persistent virtio-blk volumes to the Sandbox.
   // Immutable after creation.
   repeated SandboxVolume volumes = 17;
+  // annotations persists caller-supplied Kubernetes annotations atomically on
+  // the Sandbox at creation time. Reserved system prefixes (sandbox.fast.io/,
+  // kubectl.kubernetes.io/) are rejected.
+  map<string, string> annotations = 18;
 }
 
 // RootfsArtifactSource identifies an immutable RootfsOnly snapshot artifact
@@ -451,6 +458,9 @@ message ResolveEndpointResponse {
   map<string, string> required_headers = 4;
   int64 route_generation = 5;
   int64 expires_at_unix_seconds = 6;
+  // Caller-supplied annotations persisted on the Sandbox (system-owned
+  // prefixes such as sandbox.fast.io/ and kubectl.kubernetes.io/ are omitted).
+  map<string, string> annotations = 7;
 }
 
 message ComponentCapability {

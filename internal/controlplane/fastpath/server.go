@@ -337,6 +337,9 @@ func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest)
 	if _, err := apiSandboxVolumes(request.Volumes); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := validateAnnotations(request.Annotations); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	return nil
 }
 
@@ -1932,6 +1935,7 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 		ProxyEndpoint:   baseURL + path,
 		RequiredHeaders: map[string]string{dataplane.HeaderRouteCredential: credential},
 		RouteGeneration: claims.RouteGeneration, ExpiresAtUnixSeconds: claims.ExpiresAt,
+		Annotations: protoCallerAnnotations(sandbox.Annotations),
 	}, nil
 }
 
@@ -2107,11 +2111,12 @@ func (s *Server) sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *
 func sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) *fastpathv2.SandboxInfo {
 	info := &fastpathv2.SandboxInfo{
 		Identity: protoIdentity(sandbox), AppliedGeneration: observed.AppliedGeneration,
-		Runtime:   &fastpathv2.RuntimeInfo{State: protoRuntimeState(observed.Runtime.State)},
-		DataPlane: &fastpathv2.DataPlaneInfo{State: protoDataPlaneState(observed.DataPlane.State)},
-		State:     protoSandboxState(sandbox.Spec.State),
-		Resources: protoSandboxResources(sandbox.Spec.Resources),
-		Volumes:   protoSandboxVolumes(sandbox.Spec.Volumes),
+		Runtime:     &fastpathv2.RuntimeInfo{State: protoRuntimeState(observed.Runtime.State)},
+		DataPlane:   &fastpathv2.DataPlaneInfo{State: protoDataPlaneState(observed.DataPlane.State)},
+		State:       protoSandboxState(sandbox.Spec.State),
+		Resources:   protoSandboxResources(sandbox.Spec.Resources),
+		Volumes:     protoSandboxVolumes(sandbox.Spec.Volumes),
+		Annotations: protoCallerAnnotations(sandbox.Annotations),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2277,6 +2282,7 @@ func sandboxInfoFromCRD(sandbox *apiv1alpha2.Sandbox) *fastpathv2.SandboxInfo {
 		State:             protoSandboxState(sandbox.Spec.State),
 		Resources:         protoSandboxResources(sandbox.Spec.Resources),
 		Volumes:           protoSandboxVolumes(sandbox.Spec.Volumes),
+		Annotations:       protoCallerAnnotations(sandbox.Annotations),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2476,11 +2482,19 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 	if recoveryTimeout == 0 {
 		recoveryTimeout = 60
 	}
+	annotations := make(map[string]string, len(request.Annotations)+2)
+	for name, value := range request.Annotations {
+		if !isReservedAnnotationKey(name) {
+			annotations[name] = value
+		}
+	}
+	annotations[assignment.AnnotationRequestID] = request.RequestId
+	annotations[assignment.AnnotationCreateSpecHash] = createSpecHash
 	return &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: request.RequestId, Namespace: request.Namespace, Labels: labels,
 			Finalizers:  []string{assignment.CleanupFinalizer},
-			Annotations: map[string]string{assignment.AnnotationRequestID: request.RequestId, assignment.AnnotationCreateSpecHash: createSpecHash},
+			Annotations: annotations,
 		},
 		Spec: apiv1alpha2.SandboxSpec{
 			Image: request.Image, PoolRef: request.PoolRef, Command: request.Command, Args: request.Args,
@@ -2492,6 +2506,64 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 			Volumes:        volumes,
 		},
 	}
+}
+
+const (
+	maxCallerAnnotations      = 32
+	maxCallerAnnotationValue  = 4 << 10
+	maxCallerAnnotationsTotal = 16 << 10
+	reservedFastSandboxPrefix = "sandbox.fast.io/"
+	reservedFastSandboxDomain = "sandbox.fast.io"
+	reservedKubectlPrefix     = "kubectl.kubernetes.io/"
+	reservedKubectlDomain     = "kubectl.kubernetes.io"
+)
+
+func isReservedAnnotationKey(key string) bool {
+	return key == reservedFastSandboxDomain ||
+		strings.HasPrefix(key, reservedFastSandboxPrefix) ||
+		strings.HasSuffix(strings.SplitN(key, "/", 2)[0], "."+reservedFastSandboxDomain) ||
+		key == reservedKubectlDomain ||
+		strings.HasPrefix(key, reservedKubectlPrefix)
+}
+
+func validateAnnotations(annotations map[string]string) error {
+	if len(annotations) > maxCallerAnnotations {
+		return fmt.Errorf("annotations count %d exceeds maximum %d", len(annotations), maxCallerAnnotations)
+	}
+	totalBytes := 0
+	for key, value := range annotations {
+		if problems := kvalidation.IsQualifiedName(key); len(problems) > 0 {
+			return fmt.Errorf("annotation key %q is invalid: %s", key, problems[0])
+		}
+		if isReservedAnnotationKey(key) {
+			return fmt.Errorf("annotation key %q uses a reserved system prefix", key)
+		}
+		if len(value) > maxCallerAnnotationValue {
+			return fmt.Errorf("annotation value for %q exceeds %d bytes", key, maxCallerAnnotationValue)
+		}
+		totalBytes += len(key) + len(value)
+		if totalBytes > maxCallerAnnotationsTotal {
+			return fmt.Errorf("annotations total size exceeds %d bytes", maxCallerAnnotationsTotal)
+		}
+	}
+	return nil
+}
+
+func protoCallerAnnotations(annotations map[string]string) map[string]string {
+	if len(annotations) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for key, value := range annotations {
+		if isReservedAnnotationKey(key) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[key] = value
+	}
+	return out
 }
 
 func apiSandboxVolumes(volumes []*fastpathv2.SandboxVolume) ([]apiv1alpha2.SandboxVolumeSpec, error) {
