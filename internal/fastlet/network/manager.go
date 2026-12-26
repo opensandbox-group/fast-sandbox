@@ -282,7 +282,12 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 	if m.isClosed() {
 		return nil, ErrNoCleanSlot
 	}
+	// An existing binding takes precedence even if we see a clean slot first.
+	var clean *Slot
 	for _, slot := range m.slots {
+		if slot.Phase == SlotPhaseClean && (clean == nil || slot.ID < clean.ID) {
+			clean = slot
+		}
 		if slot.Phase == SlotPhaseBound && slot.Owner.SandboxUID == owner.SandboxUID {
 			if !slot.Owner.Equal(owner) {
 				return nil, ErrOwnerConflict
@@ -293,14 +298,9 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 			return cloneSlot(slot), nil
 		}
 	}
-	ids := m.sortedSlotIDsLocked()
-	for _, id := range ids {
-		slot := m.slots[id]
-		if slot.Phase != SlotPhaseClean {
-			continue
-		}
+	if clean != nil {
 		now := m.config.Now()
-		candidate := *slot
+		candidate := *clean
 		candidate.Phase = SlotPhaseBound
 		candidate.Owner = owner
 		candidate.BoundAt = &now
@@ -311,18 +311,21 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 		if err != nil {
 			return nil, err
 		}
-		*slot = candidate
+		*clean = candidate
 		m.hit.Add(1)
 		recordSlotAcquire("hit")
 		m.recordPhasesLocked()
 		result = "bound"
-		return cloneSlot(slot), nil
+		return cloneSlot(clean), nil
 	}
 	m.miss.Add(1)
 	recordSlotAcquire("miss")
 	result = "empty"
 	klog.ErrorS(ErrNoCleanSlot, "network slot acquire missed",
 		"sandboxID", owner.SandboxUID, "capacity", m.config.Capacity, "slotCount", len(m.slots))
+	if !klog.V(2).Enabled() {
+		return nil, ErrNoCleanSlot
+	}
 	// Per-slot detail is diagnostics, not an error per slot: under
 	// saturation it would repeat capacity×QPS identical lines.
 	for _, id := range m.sortedSlotIDsLocked() {
