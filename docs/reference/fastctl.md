@@ -103,6 +103,8 @@ fastctl opensandbox exec <sandbox> [adapter options] -- <remote argv>
 from the assigned Fastlet's live state; resolution is non-blocking and requires
 aggregate Ready. It does not hard-code port 44772 for route selection.
 
+When Execd reports a command error, `fastctl opensandbox exec` returns the nonzero command exit status if available. It exits with status 1 if Execd reports an error without a usable status, for example when the command fails to start.
+
 File operations:
 
 ```bash
