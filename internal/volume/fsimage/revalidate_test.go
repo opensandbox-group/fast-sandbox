@@ -326,3 +326,102 @@ func TestStoreReconcileClaimSkipsLockFileReplacedOnAnotherNode(t *testing.T) {
 	assert.Zero(t, res.ReclaimedLeases)
 	assert.FileExists(t, leasePath)
 }
+
+func TestStorePrepareRefreshesLeaseFileRemovedOnAnotherNode(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	layout := Layout{Root: root}
+
+	stagedDir, diskUUID := stageSyntheticClaim(t, "victim-uid")
+	claimDir := layout.ClaimDir("default", "released-claim")
+	require.NoError(t, os.MkdirAll(filepath.Dir(claimDir), dirPerm))
+	require.NoError(t, os.Rename(stagedDir, claimDir))
+
+	// The lease stays readable on this node until the file itself is
+	// refreshed, the way an NFSv4.1 client keeps serving rw.json after
+	// another node has released it.
+	rwPath := layout.ClaimRWLeasePath("default", "released-claim")
+	require.NoError(t, WriteLease(rwPath, LeaseRecord{
+		SandboxUID: "victim-uid",
+		State:      LeaseStateRunning,
+	}))
+
+	store, err := NewStore(StoreConfig{
+		DriverKind: volumecontract.DriverKind("nfs4"),
+		MountPath:  root,
+		NodeName:   "worker-a",
+		Locker:     NewOFDLocker(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	store.syncPath = func(p string) error {
+		if p == rwPath {
+			require.NoError(t, removeIfExists(rwPath))
+		}
+		_, err := os.Stat(p)
+		return err
+	}
+
+	prepared, err := store.Prepare(ctx, fastletapi.SandboxIdentity{
+		Namespace:          "default",
+		Name:               "reader-1",
+		SandboxUID:         "reader-uid-1",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-1",
+		FastletPodUID:      "pod-a",
+	}, volumecontract.VolumeRequest{
+		ClaimName: "released-claim",
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, diskUUID, prepared.FSUUID)
+}
+
+func TestStorePrepareRefreshesMetaReplacedOnAnotherNode(t *testing.T) {
+	root := t.TempDir()
+	layout := Layout{Root: root}
+
+	stagedDir, _ := stageSyntheticClaim(t, "creator-uid")
+	claimDir := layout.ClaimDir("default", "fenced-claim")
+	require.NoError(t, os.MkdirAll(filepath.Dir(claimDir), dirPerm))
+	require.NoError(t, os.Rename(stagedDir, claimDir))
+
+	store, err := NewStore(StoreConfig{
+		DriverKind: volumecontract.DriverKind("nfs4"),
+		MountPath:  root,
+		NodeName:   "worker-a",
+		Locker:     NewOFDLocker(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	// Another node has marked the claim for recovery; this node sees that
+	// only once meta.json itself is refreshed.
+	metaPath := layout.ClaimMetaPath("default", "fenced-claim")
+	store.syncPath = func(p string) error {
+		if p == metaPath {
+			meta, err := ReadMeta(metaPath)
+			require.NoError(t, err)
+			meta.NeedsRecovery = true
+			require.NoError(t, WriteMeta(metaPath, meta))
+		}
+		_, err := os.Stat(p)
+		return err
+	}
+
+	_, err = store.Prepare(context.Background(), fastletapi.SandboxIdentity{
+		Namespace:          "default",
+		Name:               "reader-1",
+		SandboxUID:         "reader-uid-1",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-1",
+		FastletPodUID:      "pod-a",
+	}, volumecontract.VolumeRequest{
+		ClaimName: "fenced-claim",
+		ReadOnly:  true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+}

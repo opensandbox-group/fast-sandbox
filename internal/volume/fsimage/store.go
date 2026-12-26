@@ -756,14 +756,14 @@ func (s *Store) checkPrepareROConflicts(owner fastletapi.SandboxIdentity, claimN
 	}
 	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
 	s.refreshDir(leasesDir)
-	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+	rwRec, hasRW, err := s.readOptionalLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
 	if err != nil {
 		return LeaseRecord{}, false, err
 	}
 	if hasRW {
 		return LeaseRecord{}, false, fmt.Errorf("%w: claim %s/%s has active/paused RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, rwRec.SandboxUID)
 	}
-	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+	roRec, hasRO, err := s.readOptionalLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 	if err != nil {
 		return LeaseRecord{}, false, err
 	}
@@ -812,7 +812,7 @@ func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumeco
 	if roCount > 0 {
 		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has %d active/paused ROX lease(s)", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, roCount)
 	}
-	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName))
+	rwRec, hasRW, err := s.readOptionalLease(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName))
 	if err != nil {
 		return ClaimMeta{}, err
 	}
@@ -1002,11 +1002,11 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 func (s *Store) reconstructCompletedPauseUnderCtlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (volumecontract.PausedVolumeHandle, error) {
 	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
 	s.refreshDir(leasesDir)
-	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+	rwRec, hasRW, err := s.readOptionalLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
 	if err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
-	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+	roRec, hasRO, err := s.readOptionalLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 	if err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
@@ -1061,7 +1061,7 @@ func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletap
 	s.refreshDir(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
 	var rec LeaseRecord
 	if current.readOnly {
-		roRec, exists, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+		roRec, exists, err := s.readOptionalLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 		if err != nil {
 			return nil, false, err
 		}
@@ -1070,7 +1070,7 @@ func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletap
 		}
 		rec = roRec
 	} else {
-		rwRec, exists, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+		rwRec, exists, err := s.readOptionalLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
 		if err != nil {
 			return nil, false, err
 		}
@@ -1241,7 +1241,7 @@ func (s *Store) reattachAlreadyHeldUnderCtlLock(owner fastletapi.SandboxIdentity
 	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, s.now().UTC())
 	if readOnly {
 		roPath := s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
-		existingRO, ok, err := readOptionalLeaseFile(roPath)
+		existingRO, ok, err := s.readOptionalLease(roPath)
 		if err != nil {
 			return volumecontract.PreparedVolume{}, err
 		}
@@ -1258,7 +1258,7 @@ func (s *Store) reattachAlreadyHeldUnderCtlLock(owner fastletapi.SandboxIdentity
 		}
 	} else {
 		rwPath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
-		existingRW, ok, err := readOptionalLeaseFile(rwPath)
+		existingRW, ok, err := s.readOptionalLease(rwPath)
 		if err != nil {
 			return volumecontract.PreparedVolume{}, err
 		}
@@ -1298,7 +1298,7 @@ func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName s
 	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
 	s.refreshDir(leasesDir)
 	rwPath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
-	rwRec, hasRW, err := readOptionalLeaseFile(rwPath)
+	rwRec, hasRW, err := s.readOptionalLease(rwPath)
 	if err != nil {
 		return ClaimMeta{}, err
 	}
@@ -1310,7 +1310,7 @@ func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName s
 			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, rwRec.SandboxUID)
 		}
 		roPath := s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
-		existingRO, ok, err := readOptionalLeaseFile(roPath)
+		existingRO, ok, err := s.readOptionalLease(roPath)
 		if err != nil {
 			return ClaimMeta{}, err
 		}
@@ -1494,11 +1494,11 @@ func (s *Store) cleanupStagedDeletingDirs(namespace, claimName, sandboxUID strin
 func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string, hadActive, activeRWO bool, opts volumecontract.ReleaseOptions) (string, bool, error) {
 	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
 	s.refreshDir(leasesDir)
-	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+	rwRec, hasRW, err := s.readOptionalLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
 	if err != nil {
 		return "", false, err
 	}
-	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+	roRec, hasRO, err := s.readOptionalLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 	if err != nil {
 		return "", false, err
 	}
@@ -1792,12 +1792,27 @@ func (s *Store) regularFileExists(path string) (bool, error) {
 }
 
 func (s *Store) readMeta(path string) (ClaimMeta, error) {
+	s.refreshFile(path)
 	meta, err := ReadMeta(path)
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return meta, err
 	}
 	s.revalidateNegativePath(path)
 	return ReadMeta(path)
+}
+
+// refreshFile asks the server for the current state of a file that another
+// node may have replaced or removed. Refreshing its directory is not enough:
+// an NFSv4.1 client can keep serving the file it has cached.
+func (s *Store) refreshFile(path string) {
+	if s.syncPath != nil {
+		_ = s.syncPath(path)
+	}
+}
+
+func (s *Store) readOptionalLease(path string) (LeaseRecord, bool, error) {
+	s.refreshFile(path)
+	return readOptionalLeaseFile(path)
 }
 
 func (s *Store) readLeaseInventory(leasesDir string) (LeaseInventory, error) {
