@@ -102,9 +102,34 @@ func TestNewDownloadInheritsParentDACL(t *testing.T) {
 	}
 	want := dacl(direct)
 	require.Contains(t, want, ";;;SY)")
+	t.Run("private at creation", func(t *testing.T) {
+		root, err := os.OpenRoot(parent)
+		require.NoError(t, err)
+		defer root.Close()
+		var dst downloadAccess
+		out, err := dst.createStage(root, "stage")
+		require.NoError(t, err)
+		defer out.Close()
+		// Inspect the creation handle before any metadata restoration.
+		got, err := windows.GetSecurityInfo(windows.Handle(out.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		require.NoError(t, err)
+		private, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+		require.NoError(t, err)
+		require.NotEmpty(t, private.String())
+		require.Equal(t, private.String(), got.String())
+		require.NoError(t, out.Close())
+		require.NoError(t, root.Remove("stage"))
+	})
+
 	target := filepath.Join(parent, "target")
 	require.NoError(t, saveDownload(strings.NewReader("complete"), target))
 	require.Equal(t, want, dacl(target))
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "complete", string(got))
+	entries, err := os.ReadDir(parent)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
 }
 
 func TestDownloadPreservesWindowsDACL(t *testing.T) {

@@ -23,10 +23,10 @@ func stageDownload(download io.Reader, parent, name string) error {
 		return err
 	}
 	temp := ".fastctl-cp-" + rand.Text()
-	// On Windows, a new file must be a direct child of the destination
-	// parent to inherit entries that only propagate one generation.
-	if info == nil && runtime.GOOS == "windows" {
-		return writeStagedDownload(download, root, root, temp, name, nil)
+	// Windows creates a private file directly under the pinned parent so
+	// restoring inheritance uses the destination's actual directory.
+	if runtime.GOOS == "windows" {
+		return writeStagedDownload(download, root, root, temp, name, info)
 	}
 	if err := root.Mkdir(temp, 0o700); err != nil {
 		return err
@@ -51,7 +51,8 @@ func stageDownload(download io.Reader, parent, name string) error {
 
 func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name string, info os.FileInfo) error {
 	staged := filepath.Base(source)
-	out, err := dir.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	var dst downloadAccess
+	out, err := dst.createStage(dir, staged)
 	if err != nil {
 		return err
 	}
@@ -68,7 +69,9 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 	}()
 	// Keep the original file open so both access checks refer to the same
 	// object, even when the download takes a long time.
-	var dst downloadAccess
+	if err := dst.checkStage(out); err != nil {
+		return err
+	}
 	if info != nil {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("cannot replace non-regular file %q", name)
@@ -84,6 +87,11 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 	}
 	if _, err := io.Copy(out, download); err != nil {
 		return err
+	}
+	if err := dst.finishStage(dir, out); err != nil {
+		// If the filesystem applied unexpected permissions, discard the
+		// payload while the Windows handle still denies sharing.
+		return errors.Join(fmt.Errorf("restore access for %q: %w", name, err), out.Truncate(0))
 	}
 	if err := out.Close(); err != nil {
 		return err
@@ -107,8 +115,9 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 }
 
 type downloadAccess struct {
-	file *os.File
-	dacl string
+	file    *os.File
+	dacl    string
+	private string
 }
 
 func (dst *downloadAccess) preserve(info os.FileInfo, out *os.File) error {
@@ -119,7 +128,7 @@ func (dst *downloadAccess) preserve(info os.FileInfo, out *os.File) error {
 	if !os.SameFile(info, opened) {
 		return errors.New("download destination changed")
 	}
-	if err := dst.preserveDACL(out); err != nil {
+	if err := dst.snapshotDACL(); err != nil {
 		return err
 	}
 	return out.Chmod(opened.Mode().Perm())
