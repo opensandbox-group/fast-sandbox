@@ -1,12 +1,38 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
 )
+
+func TestInitConfigKeepsStdoutClean(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"namespace":"from-file"}`), 0600))
+	stdout, err := os.Create(filepath.Join(dir, "stdout"))
+	require.NoError(t, err)
+	defer stdout.Close()
+
+	oldConfig, oldStdout := cfgFile, os.Stdout
+	defer func() {
+		cfgFile, os.Stdout = oldConfig, oldStdout
+		viper.Reset()
+	}()
+	viper.Reset()
+	cfgFile, os.Stdout = path, stdout
+	initConfig()
+
+	require.Equal(t, "from-file", viper.GetString("namespace"))
+	info, err := stdout.Stat()
+	require.NoError(t, err)
+	require.Zero(t, info.Size(), "config loading must not write to stdout")
+}
 
 func TestEndpointConfigurationPrecedence(t *testing.T) {
 	tests := []struct {
