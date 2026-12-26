@@ -127,31 +127,28 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		return nil, err
 	}
 
-	// Step 5: Persist Starting (and any pending platform-state import) before
-	// carried platform-state import, offline guest Infra delivery, and VMM launch.
-	hasCarriedState := len(carriedPlatformState(&prepared)) > 0
-	record.Phase = InstancePhaseStarting
-	record.PendingPlatformStateImport = hasCarriedState
-	if err := c.store.Commit(ctx, record); err != nil {
-		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
-	}
-
-	// Step 5.5: Complete carried platform-state import before VMM launch/thaw.
-	// prepareNetworkLocked already skips early SET_BINDING when carried state
-	// is present (land-for-next-registration), so VAULT_IMPORT does not require
-	// a running VMM. Running it before VMM.Restore/VMM.Start lets StateKindVault
-	// failures abort via rollbackPreLaunch—cleanly re-pausing checkpoint volume
-	// handles (including RWO volumes) without thawing guest vCPUs (OSEP-0040).
-	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
-		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
-	}
-	if hasCarriedState {
-		if err := c.store.Commit(ctx, record); err != nil {
+	// Step 4.5: Import carried platform state (vault / policy) while Phase on
+	// disk is still InstancePhasePreparing—before committing Starting or
+	// launching/thawing the VMM. prepareNetworkLocked already skips early
+	// SET_BINDING whenever carried state is present (land-for-next-registration),
+	// so VAULT_IMPORT does not require a running VMM. Running it before Starting
+	// ensures both direct failures (rollbackPreLaunch) and a Fastlet crash
+	// mid-RPC (recoverPreparingLocked) cleanly re-pause checkpoint volume
+	// handles (including RWO volumes) without ever thawing guest vCPUs or
+	// triggering NeedsRecovery (OSEP-0040).
+	if len(carriedPlatformState(&prepared)) > 0 {
+		record.PendingPlatformStateImport = true
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
 			c.rollbackPreLaunch(ctx, record, res)
 			return nil, err
 		}
+	}
+
+	// Step 5: Persist Starting before offline guest Infra delivery and VMM launch.
+	record.Phase = InstancePhaseStarting
+	if err := c.store.Commit(ctx, record); err != nil {
+		c.rollbackPreLaunch(ctx, record, res)
+		return nil, err
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.

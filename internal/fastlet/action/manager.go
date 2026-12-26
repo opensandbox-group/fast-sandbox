@@ -138,7 +138,10 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerS
 	if err := json.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("decode Action Handler status: %w", err)
 	}
-	if result.APIVersion != actionapi.APIVersion || result.InstanceID == "" || !result.Ready {
+	if result.APIVersion != actionapi.APIVersion {
+		return result, fmt.Errorf("action Handler returned unsupported apiVersion %q (want %q)", result.APIVersion, actionapi.APIVersion)
+	}
+	if result.InstanceID == "" || !result.Ready {
 		return result, &HandlerNotReadyError{Message: result.Message}
 	}
 	return result, nil

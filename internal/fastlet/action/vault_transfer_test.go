@@ -3,6 +3,9 @@ package action
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -423,4 +426,24 @@ func TestHandlerErrorTransientClassification(t *testing.T) {
 	notReady := &HandlerNotReadyError{Message: "starting"}
 	require.True(t, notReady.IsTransient())
 	require.Contains(t, notReady.Error(), "action Handler is not ready: starting")
+
+	// APIVersion mismatch in HTTPCaller.Status must NOT be wrapped as transient
+	// HandlerNotReadyError, whereas ready=false MUST be transient.
+	var respBody string
+	caller := &HTTPCaller{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(respBody)),
+		}, nil
+	})}}
+	respBody = `{"apiVersion":"sandbox.fast.io/actions/v99","instanceId":"i1","ready":true}`
+	_, err := caller.Status(context.Background(), 18080)
+	require.ErrorContains(t, err, "unsupported apiVersion")
+	var transient interface{ IsTransient() bool }
+	require.False(t, errors.As(err, &transient), "apiVersion skew must not be classified as transient")
+
+	respBody = `{"apiVersion":"` + actionapi.APIVersion + `","instanceId":"i1","ready":false,"message":"warming up"}`
+	_, err = caller.Status(context.Background(), 18080)
+	require.Error(t, err)
+	require.True(t, errors.As(err, &transient) && transient.IsTransient(), "ready=false must be classified as transient")
 }

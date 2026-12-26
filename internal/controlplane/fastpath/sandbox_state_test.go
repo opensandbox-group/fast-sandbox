@@ -2450,7 +2450,7 @@ func TestProjectFastPathResumeStatusTerminalFailureSurfacesRuntimeFailed(t *test
 			CheckpointID:   "ckpt-fp-fail",
 			ManifestRef:    "s3://bucket/ckpt-fp-fail/manifest.json",
 			ArtifactDigest: "sha256:fpf1",
-			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
 		},
 	}
 	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
@@ -2475,9 +2475,9 @@ func TestProjectFastPathResumeStatusTerminalFailureSurfacesRuntimeFailed(t *test
 	}
 	updated, prevPub, err := server.projectFastPathResumeStatus(context.Background(), nil, sbx, assign, observed)
 	require.NoError(t, err)
-	require.Nil(t, prevPub)
+	require.NotNil(t, prevPub, "Publishing checkpoint must be returned for upload cancellation on terminal RuntimeFailed")
+	require.Equal(t, "ckpt-fp-fail", prevPub.CheckpointID)
 	require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
-	require.NotNil(t, updated.Status.Runtime.Checkpoint, "checkpoint must be retained on terminal resume failure")
-	require.Equal(t, "ckpt-fp-fail", updated.Status.Runtime.Checkpoint.CheckpointID)
+	require.Nil(t, updated.Status.Runtime.Checkpoint, "terminal RuntimeFailed must clear Checkpoint to match CheckpointActive()")
 	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
 }

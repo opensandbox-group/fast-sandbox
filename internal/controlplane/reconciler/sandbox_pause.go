@@ -1277,11 +1277,13 @@ func projectResumeFromCheckpoint(status *apiv1alpha2.SandboxStatus, sandbox *api
 		return
 	}
 	if observed.Runtime.State == fastletapi.RuntimeStateFailed {
-		// Keep RuntimeFailed projected by ProjectObservedStatus and retain
-		// status.Runtime.Checkpoint so operators can remediate (e.g., fix a
-		// missing vault decrypt key) and retry resume instead of wedging in
-		// RuntimeResuming.
+		// Preserve RuntimeFailed projected by ProjectObservedStatus and clear
+		// status.Runtime.Checkpoint so CheckpointActive() stays consistent
+		// (pre-launch EnsureSandbox failures return an RPC error and leave
+		// Checkpoint intact in RuntimePaused/RuntimeResuming for retry).
+		status.Runtime.Checkpoint = nil
 		status.Runtime.PausedExpireTime = nil
+		status.Runtime.PauseAttempt = 0
 		msg := strings.TrimSpace(observed.Runtime.Message)
 		if msg == "" {
 			msg = "Sandbox resume from checkpoint failed"

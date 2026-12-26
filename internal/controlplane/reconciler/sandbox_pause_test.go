@@ -2929,8 +2929,8 @@ func TestProjectResumeFromCheckpointTerminalFailureSurfacesRuntimeFailed(t *test
 	projectResumeFromCheckpoint(&sbx.Status, sbx, observed)
 
 	require.Equal(t, apiv1alpha2.RuntimeFailed, sbx.Status.Runtime.State, "terminal resume failure must not be overwritten back to RuntimeResuming")
-	require.NotNil(t, sbx.Status.Runtime.Checkpoint, "checkpoint must be retained on terminal resume failure for retry after remediation")
-	require.Equal(t, "ckpt-1", sbx.Status.Runtime.Checkpoint.CheckpointID)
+	require.Nil(t, sbx.Status.Runtime.Checkpoint, "terminal RuntimeFailed must clear Checkpoint to stay consistent with CheckpointActive()")
 	require.Nil(t, sbx.Status.Runtime.PausedExpireTime)
+	require.Zero(t, sbx.Status.Runtime.PauseAttempt)
 	require.True(t, sbx.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
 }
