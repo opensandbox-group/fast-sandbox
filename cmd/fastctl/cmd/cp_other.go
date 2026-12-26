@@ -66,10 +66,20 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 			_ = dir.Remove(staged)
 		}
 	}()
-	// Match the destination's access restrictions before writing any data.
+	// Keep the original file open so both access checks refer to the same
+	// object, even when the download takes a long time.
+	var dst downloadAccess
 	if info != nil {
-		if err := preserveDownloadAccess(root, name, info, out); err != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot replace non-regular file %q", name)
+		}
+		dst.file, err = root.OpenFile(name, os.O_WRONLY, 0)
+		if err != nil {
 			return err
+		}
+		defer dst.file.Close()
+		if err := dst.preserve(info, out); err != nil {
+			return fmt.Errorf("preserve access for %q: %w", name, err)
 		}
 	}
 	if _, err := io.Copy(out, download); err != nil {
@@ -90,32 +100,43 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 	if info, err := dir.Lstat(staged); err != nil || !os.SameFile(info, file) {
 		return errors.New("download staging file changed")
 	}
-	current, err := root.Lstat(name)
-	if (info == nil && !errors.Is(err, os.ErrNotExist)) ||
-		(info != nil && (err != nil || !os.SameFile(info, current))) {
-		return errors.New("download destination changed")
+	if err := dst.recheck(root, name, info); err != nil {
+		return err
 	}
 	return root.Rename(source, name)
 }
 
-func preserveDownloadAccess(root *os.Root, name string, info os.FileInfo, out *os.File) error {
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("cannot replace non-regular file %q", name)
-	}
-	existing, err := root.OpenFile(name, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer existing.Close()
-	opened, err := existing.Stat()
+type downloadAccess struct {
+	file *os.File
+	dacl string
+}
+
+func (dst *downloadAccess) preserve(info os.FileInfo, out *os.File) error {
+	opened, err := dst.file.Stat()
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(info, opened) {
 		return errors.New("download destination changed")
 	}
-	if err := preserveDownloadDACL(out, existing); err != nil {
-		return fmt.Errorf("preserve access for %q: %w", name, err)
+	if err := dst.preserveDACL(out); err != nil {
+		return err
 	}
 	return out.Chmod(opened.Mode().Perm())
+}
+
+func (dst *downloadAccess) recheck(root *os.Root, name string, info os.FileInfo) error {
+	current, err := root.Lstat(name)
+	if (info == nil && !errors.Is(err, os.ErrNotExist)) ||
+		(info != nil && (err != nil || !os.SameFile(info, current))) {
+		return errors.New("download destination changed")
+	}
+	if dst.file == nil {
+		return nil
+	}
+	// Revoking access in place does not change the file ID.
+	if err := dst.verifyDACL(); err != nil {
+		return fmt.Errorf("recheck access for %q: %w", name, err)
+	}
+	return dst.file.Close()
 }

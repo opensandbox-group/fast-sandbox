@@ -4,6 +4,10 @@ package cmd
 
 import "os"
 
-func preserveDownloadDACL(*os.File, *os.File) error {
+func (*downloadAccess) preserveDACL(*os.File) error {
+	return nil
+}
+
+func (*downloadAccess) verifyDACL() error {
 	return nil
 }

@@ -1,14 +1,83 @@
 package cmd
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 )
+
+func missingSymlinkPrivilege(err error) bool {
+	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)
+}
+
+func TestMissingSymlinkPrivilege(t *testing.T) {
+	require.True(t, missingSymlinkPrivilege(&os.LinkError{Op: "symlink", Err: windows.ERROR_PRIVILEGE_NOT_HELD}))
+	require.False(t, missingSymlinkPrivilege(&os.LinkError{Op: "symlink", Err: windows.ERROR_ACCESS_DENIED}))
+	require.False(t, missingSymlinkPrivilege(nil))
+}
+
+func TestDownloadRejectsWindowsSymlinkInfo(t *testing.T) {
+	// Exercise the same non-regular file guard even without permission to
+	// create real Windows symlinks.
+	links := fstest.MapFS{"link": {Mode: os.ModeSymlink, Data: []byte("target")}}
+	info, err := links.Lstat("link")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	stream := downloadReadHook(func() { t.Fatal("read payload for a symlink") })
+	err = writeStagedDownload(stream, root, root, "staged", "link", info)
+	require.ErrorContains(t, err, "non-regular")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestDownloadStopsOnWindowsDACLChange(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	setAccess := func(rights string) string {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString("D:P(A;;" + rights + ";;;" + user.User.Sid.String() + ")")
+		require.NoError(t, err)
+		acl, _, err := sd.DACL()
+		require.NoError(t, err)
+		require.NoError(t, windows.SetNamedSecurityInfo(target, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+		got, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		require.NoError(t, err)
+		require.NotEmpty(t, got.String())
+		return got.String()
+	}
+	before := setAccess("FA")
+	var tightened string
+	stream := io.MultiReader(strings.NewReader("partial"), downloadReadHook(func() {
+		tightened = setAccess("FRFWSD")
+		require.NotEqual(t, before, tightened)
+	}))
+	require.ErrorContains(t, saveDownload(stream, target), "access control list")
+	require.NotEmpty(t, tightened)
+	after, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	require.Equal(t, tightened, after.String())
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(got))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
 
 func TestNewDownloadInheritsParentDACL(t *testing.T) {
 	parent := t.TempDir()

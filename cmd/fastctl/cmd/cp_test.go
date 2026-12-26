@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,14 @@ import (
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"github.com/stretchr/testify/require"
 )
+
+// Run a synchronous check at a specific point in a synthetic data stream.
+type downloadReadHook func()
+
+func (hook downloadReadHook) Read([]byte) (int, error) {
+	hook()
+	return 0, io.EOF
+}
 
 func newDownloadTestClient(t *testing.T) *opensandbox.ExecdClient {
 	t.Helper()
@@ -76,10 +85,15 @@ func TestDownloadFile(t *testing.T) {
 
 	t.Run("symlink", func(t *testing.T) {
 		local := filepath.Join(t.TempDir(), "link")
-		require.NoError(t, os.Symlink("target", local))
+		err := os.Symlink("target", local)
+		if missingSymlinkPrivilege(err) {
+			t.Skipf("Windows symlink creation requires a privilege unavailable to this account: %v", err)
+		}
+		require.NoError(t, err)
 		require.ErrorContains(t, downloadFile(t.Context(), client, "/ok", local), "non-regular")
 		target, err := os.Readlink(local)
 		require.NoError(t, err)
 		require.Equal(t, "target", target)
+		require.NoFileExists(t, filepath.Join(filepath.Dir(local), "target"))
 	})
 }

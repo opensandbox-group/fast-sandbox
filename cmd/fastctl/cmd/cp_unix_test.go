@@ -14,14 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Run a synchronous check at a specific point in a synthetic data stream.
-type downloadReadHook func()
-
-func (hook downloadReadHook) Read([]byte) (int, error) {
-	hook()
-	return 0, io.EOF
-}
-
 func TestDownloadDestinationChanges(t *testing.T) {
 	t.Run("permissions tightened", func(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "target")

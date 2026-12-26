@@ -9,20 +9,20 @@ import (
 
 var reopenDownloadFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
 
-func preserveDownloadDACL(out, existing *os.File) error {
-	want, err := windows.GetSecurityInfo(windows.Handle(existing.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+func (dst *downloadAccess) preserveDACL(out *os.File) error {
+	want, err := windows.GetSecurityInfo(windows.Handle(dst.file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
-	expected := want.String()
-	if expected == "" {
+	dst.dacl = want.String()
+	if dst.dacl == "" {
 		return errors.New("cannot verify destination access control list")
 	}
 	current, err := windows.GetSecurityInfo(windows.Handle(out.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
-	if current.String() == expected {
+	if current.String() == dst.dacl {
 		return nil
 	}
 	acl, _, err := want.DACL()
@@ -53,12 +53,20 @@ func preserveDownloadDACL(out, existing *os.File) error {
 
 	// Inheritance can add entries. Verify the DACL and protection flag as
 	// reported by the filesystem before allowing replacement.
+	return checkDownloadDACL(handle, dst.dacl)
+}
+
+func (dst *downloadAccess) verifyDACL() error {
+	return checkDownloadDACL(windows.Handle(dst.file.Fd()), dst.dacl)
+}
+
+func checkDownloadDACL(handle windows.Handle, expected string) error {
 	got, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
-	if got.String() != expected {
-		return errors.New("download access control list does not match destination")
+	if expected == "" || got.String() != expected {
+		return errors.New("download access control list changed or could not be verified")
 	}
 	return nil
 }
