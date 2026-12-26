@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	tasksapi "github.com/containerd/containerd/api/services/tasks/v1"
 	tasktypes "github.com/containerd/containerd/api/types/task"
@@ -593,7 +595,7 @@ func TestGPUSpecOptsIsolationAndSandboxInitOrdering(t *testing.T) {
 	require.Equal(t, []string{"USER_CONFIG=kept", "NVIDIA_VISIBLE_DEVICES=void", "ASSIGNED_GPU=one"}, spec.Process.Env)
 }
 
-func newForeignGPUTestPair(t *testing.T, store containers.Store) (*BackendRuntime, *gpu.Manager, fastletapi.SandboxIdentity) {
+func newForeignGPUTestPair(t *testing.T, store containers.Store, extra ...containerd.ServicesOpt) (*BackendRuntime, *gpu.Manager, fastletapi.SandboxIdentity) {
 	t.Helper()
 	journal := t.TempDir()
 	driverB := newTestContainerdRuntime()
@@ -602,10 +604,11 @@ func newForeignGPUTestPair(t *testing.T, store containers.Store) (*BackendRuntim
 	require.NoError(t, err)
 	driverB.gpuManager, err = gpu.New(journal, []string{otherGPUUUID}, 1, "pod-b", driverB.containerdNamespace(), driverB.gpuRuntimeEndpoint())
 	require.NoError(t, err)
-	driverB.client, err = containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
+	opts := append([]containerd.ServicesOpt{
 		containerd.WithContainerStore(store), containerd.WithTaskClient(&orphanGPUTaskClient{}),
 		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{driverB.snapshotter(): &missingGPUSnapshotter{}}),
-	))
+	}, extra...)
+	driverB.client, err = containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(opts...))
 	require.NoError(t, err)
 	t.Cleanup(func() { closeTestGPURuntime(t, driverB) })
 	id := fastletapi.SandboxIdentity{
@@ -697,15 +700,221 @@ func TestGPUForeignLeaseGenerationFencingAndRecovery(t *testing.T) {
 	})
 }
 
+func TestGPUStaleDeletePreservesNewerForeignSnapshot(t *testing.T) {
+	setup := func(t *testing.T, store containers.Store, extra ...containerd.ServicesOpt) (*BackendRuntime, *gpu.Manager, *trackingGPUSnapshotter, fastletapi.SandboxIdentity, fastletapi.SandboxIdentity, string, string) {
+		t.Helper()
+		snap := &trackingGPUSnapshotter{snaps: map[string]bool{}, removed: map[string]bool{}}
+		opts := append([]containerd.ServicesOpt{containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": snap})}, extra...)
+		driverB, mgrA, newer := newForeignGPUTestPair(t, store, opts...)
+		t.Cleanup(func() { require.NoError(t, mgrA.Close()) })
+		older := newer
+		older.FastletPodUID, older.RuntimeInstanceID, older.InstanceGeneration = "pod-b", "runtime-1", 1
+		require.NoError(t, driverB.anchorStore().save(&ownerAnchor{Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive, Identity: older}))
+		return driverB, mgrA, snap, newer, older, gpuSnapshotName(older.SandboxUID, &older), gpuSnapshotName(newer.SandboxUID, &newer)
+	}
+	assertTakeover := func(t *testing.T, driverB *BackendRuntime, mgrA *gpu.Manager, snap *trackingGPUSnapshotter, newer, older fastletapi.SandboxIdentity, olderSnap, newerSnap string) {
+		t.Helper()
+		require.True(t, snap.state(olderSnap, true))
+		require.False(t, snap.state(olderSnap, false))
+		require.False(t, snap.state(newerSnap, true))
+		require.True(t, snap.state(newerSnap, false))
+		anchor, err := driverB.anchorStore().load(older.SandboxUID)
+		require.NoError(t, err)
+		require.Nil(t, anchor)
+		lease, found, err := mgrA.Lookup(newer.SandboxUID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, newer, lease.Owner)
+	}
+
+	t.Run("attempt-scoped snapshot keys", func(t *testing.T) {
+		base := fastletapi.SandboxIdentity{SandboxUID: "sandbox-a", FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-1", InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1}
+		require.Equal(t, "sandbox-a-snapshot", sandboxSnapshotName(base.SandboxUID, &base, false))
+		key := sandboxSnapshotName(base.SandboxUID, &base, true)
+		require.NotEqual(t, "sandbox-a-snapshot", key)
+		sameRoute := base
+		sameRoute.RouteGeneration = 2
+		require.Equal(t, key, sandboxSnapshotName(base.SandboxUID, &sameRoute, true))
+		for _, mutate := range []func(*fastletapi.SandboxIdentity){
+			func(id *fastletapi.SandboxIdentity) { id.FastletPodUID = "pod-b" },
+			func(id *fastletapi.SandboxIdentity) { id.RuntimeInstanceID = "runtime-2" },
+			func(id *fastletapi.SandboxIdentity) { id.InstanceGeneration = 2 },
+			func(id *fastletapi.SandboxIdentity) { id.AssignmentAttempt = 2 },
+		} {
+			other := base
+			mutate(&other)
+			require.NotEqual(t, key, sandboxSnapshotName(base.SandboxUID, &other, true))
+		}
+	})
+
+	t.Run("lease persisted before container metadata", func(t *testing.T) {
+		driverB, mgrA, snap, newer, older, olderSnap, newerSnap := setup(t, &missingGPUContainerStore{})
+		snap.add(olderSnap, newerSnap)
+		_, err := mgrA.Acquire(newer)
+		require.NoError(t, err)
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		assertTakeover(t, driverB, mgrA, snap, newer, older, olderSnap, newerSnap)
+	})
+
+	t.Run("new lease, snapshot, and container created in TOCTOU window", func(t *testing.T) {
+		var calls int
+		var mgrA *gpu.Manager
+		var snap *trackingGPUSnapshotter
+		var newer fastletapi.SandboxIdentity
+		var newerSnap string
+		store := &singleGPUContainerStore{}
+		store.onGet = func() {
+			calls++
+			// Calls 1-2 are lookupOwnedIdentity and prepareSandboxTeardown;
+			// call 3 is initial LoadContainer right before RemoveSnapshot.
+			if calls == 3 {
+				_, err := mgrA.Acquire(newer)
+				require.NoError(t, err)
+				snap.add(newerSnap)
+				store.mu.Lock()
+				store.container = containers.Container{ID: newer.SandboxUID, Labels: map[string]string{
+					"fast-sandbox.io/managed": "true", "fast-sandbox.io/sandbox-uid": newer.SandboxUID,
+					"fast-sandbox.io/sandbox-namespace": newer.Namespace, "fast-sandbox.io/sandbox-name": newer.Name,
+					"fast-sandbox.io/fastlet-uid": newer.FastletPodUID, "fast-sandbox.io/runtime-instance-id": newer.RuntimeInstanceID,
+					"fast-sandbox.io/instance-generation": "2", "fast-sandbox.io/assignment-attempt": "1",
+					"fast-sandbox.io/gpu-devices": `["` + gpu.ResourceName + "=" + testGPUUUID + `"]`,
+				}}
+				store.mu.Unlock()
+			}
+		}
+		driverB, m, s, n, older, olderSnap, nSnap := setup(t, store)
+		mgrA, snap, newer, newerSnap = m, s, n, nSnap
+		snap.add(olderSnap)
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		require.Equal(t, 4, calls)
+		require.False(t, store.deleted)
+		assertTakeover(t, driverB, mgrA, snap, newer, older, olderSnap, newerSnap)
+	})
+
+	t.Run("RemoveSnapshot does not block concurrent Acquire on another Fastlet", func(t *testing.T) {
+		inRemove, releaseRemove := make(chan struct{}), make(chan struct{})
+		driverB, mgrA, snap, newer, older, olderSnap, newerSnap := setup(t, &missingGPUContainerStore{})
+		snap.add(olderSnap, newerSnap)
+		snap.onRemove = func() { close(inRemove); <-releaseRemove }
+		deleteErrCh := make(chan error, 1)
+		go func() { deleteErrCh <- driverB.DeleteSandbox(t.Context(), older) }()
+		<-inRemove
+		acquireErrCh := make(chan error, 1)
+		go func() { _, err := mgrA.Acquire(newer); acquireErrCh <- err }()
+		select {
+		case err := <-acquireErrCh:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			close(releaseRemove)
+			t.Fatal("Acquire blocked while RemoveSnapshot ran on another Fastlet")
+		}
+		close(releaseRemove)
+		require.NoError(t, <-deleteErrCh)
+		assertTakeover(t, driverB, mgrA, snap, newer, older, olderSnap, newerSnap)
+	})
+
+	t.Run("legacy GPU container cleans up legacy snapshot key", func(t *testing.T) {
+		store := &gpuFailureStore{present: true}
+		driverB, _, snap, _, older, _, _ := setup(t, store, containerd.WithTaskClient(&gpuFailureTasks{store: store}))
+		alloc, err := driverB.gpuManager.Acquire(older)
+		require.NoError(t, err)
+		legacySnap := snapShotName(older.SandboxUID)
+		snap.add(legacySnap)
+		store.container = containers.Container{
+			ID: older.SandboxUID, Snapshotter: driverB.snapshotter(), SnapshotKey: legacySnap,
+			Labels: driverB.prepareLabels(&fastletapi.RuntimeSandboxConfig{Identity: older}, fastletapi.RuntimeAllocation{GPU: alloc}),
+		}
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		require.False(t, store.present)
+		require.True(t, snap.state(legacySnap, true))
+		require.False(t, snap.state(legacySnap, false))
+		_, found, err := driverB.gpuManager.Lookup(older.SandboxUID)
+		require.NoError(t, err)
+		require.False(t, found)
+	})
+
+	t.Run("GPU lease without anchor cleans up attempt-scoped snapshot", func(t *testing.T) {
+		driverB, _, snap, _, older, olderSnap, newerSnap := setup(t, &missingGPUContainerStore{})
+		require.NoError(t, driverB.anchorStore().remove(older.SandboxUID))
+		_, err := driverB.gpuManager.Acquire(older)
+		require.NoError(t, err)
+		snap.add(olderSnap, newerSnap)
+		require.NoError(t, driverB.DeleteSandbox(t.Context(), older))
+		require.True(t, snap.state(olderSnap, true))
+		require.False(t, snap.state(olderSnap, false))
+		require.False(t, snap.state(newerSnap, true))
+		require.True(t, snap.state(newerSnap, false))
+		_, found, err := driverB.gpuManager.Lookup(older.SandboxUID)
+		require.NoError(t, err)
+		require.False(t, found)
+	})
+}
+
+type trackingGPUSnapshotter struct {
+	snapshots.Snapshotter
+	mu       sync.Mutex
+	snaps    map[string]bool
+	removed  map[string]bool
+	onRemove func()
+}
+
+func (s *trackingGPUSnapshotter) add(names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		s.snaps[name] = true
+	}
+}
+
+func (s *trackingGPUSnapshotter) state(name string, removed bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if removed {
+		return s.removed[name]
+	}
+	return s.snaps[name]
+}
+
+func (s *trackingGPUSnapshotter) Remove(_ context.Context, name string) error {
+	if s.onRemove != nil {
+		s.onRemove()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.snaps[name] {
+		return errdefs.ErrNotFound
+	}
+	delete(s.snaps, name)
+	s.removed[name] = true
+	return nil
+}
+
+func (s *trackingGPUSnapshotter) Stat(_ context.Context, name string) (snapshots.Info, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.snaps[name] {
+		return snapshots.Info{}, errdefs.ErrNotFound
+	}
+	return snapshots.Info{Name: name}, nil
+}
+
 type singleGPUContainerStore struct {
 	containers.Store
+	mu        sync.Mutex
 	container containers.Container
 	deleted   bool
+	onGet     func()
 }
 
 func (s *singleGPUContainerStore) Get(_ context.Context, id string) (containers.Container, error) {
-	if id == s.container.ID {
-		return s.container, nil
+	s.mu.Lock()
+	c, onGet := s.container, s.onGet
+	s.mu.Unlock()
+	if onGet != nil {
+		onGet()
+	}
+	if id == c.ID {
+		return c, nil
 	}
 	return containers.Container{}, errdefs.ErrNotFound
 }

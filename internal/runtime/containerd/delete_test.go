@@ -207,6 +207,18 @@ func TestEnsureContainerdSandboxAbsentIsRepeatable(t *testing.T) {
 	require.NoError(t, ensureContainerdSandboxAbsent(context.Background(), backend, "sandbox", "snapshot", time.Millisecond))
 }
 
+func TestEnsureContainerdSandboxAbsentPrefersContainerSnapshotKey(t *testing.T) {
+	backend := newFakeContainerdDeleteBackend(true, true, nil)
+	backend.container.taskErr = errdefs.ErrNotFound
+	backend.container.snapshotKey = "sandbox-legacy-snapshot"
+
+	err := ensureContainerdSandboxAbsent(context.Background(), backend, "sandbox", "sandbox-attempt-snapshot", time.Millisecond)
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"sandbox-legacy-snapshot"}, backend.removedSnapshots)
+	require.Equal(t, []string{"sandbox-legacy-snapshot"}, backend.statedSnapshots)
+}
+
 // failingRegistryProvider makes every image pull fail deterministically so
 // EnsureSandbox tests can drive the create path into its failure teardown
 // without touching the network.
@@ -556,6 +568,8 @@ type fakeContainerdDeleteBackend struct {
 	removeEvenOnSnapshotError bool
 	loadContainerCalls        int
 	removeSnapshotCalls       int
+	removedSnapshots          []string
+	statedSnapshots           []string
 }
 
 func newFakeContainerdDeleteBackend(containerExists, snapshotExists bool, task *fakeContainerdDeleteTask) *fakeContainerdDeleteBackend {
@@ -581,8 +595,9 @@ func (b *fakeContainerdDeleteBackend) LoadContainer(context.Context, string) (co
 	return b.container, nil
 }
 
-func (b *fakeContainerdDeleteBackend) RemoveSnapshot(context.Context, string) error {
+func (b *fakeContainerdDeleteBackend) RemoveSnapshot(_ context.Context, name string) error {
 	b.removeSnapshotCalls++
+	b.removedSnapshots = append(b.removedSnapshots, name)
 	if !b.snapshotExists {
 		return errdefs.ErrNotFound
 	}
@@ -596,7 +611,8 @@ func (b *fakeContainerdDeleteBackend) RemoveSnapshot(context.Context, string) er
 	return nil
 }
 
-func (b *fakeContainerdDeleteBackend) StatSnapshot(context.Context, string) error {
+func (b *fakeContainerdDeleteBackend) StatSnapshot(_ context.Context, name string) error {
+	b.statedSnapshots = append(b.statedSnapshots, name)
 	if b.verifySnapshotErr != nil {
 		return b.verifySnapshotErr
 	}
@@ -608,11 +624,16 @@ func (b *fakeContainerdDeleteBackend) StatSnapshot(context.Context, string) erro
 
 type fakeContainerdDeleteContainer struct {
 	backend                 *fakeContainerdDeleteBackend
+	snapshotKey             string
 	task                    *fakeContainerdDeleteTask
 	taskErr                 error
 	deleteErr               error
 	removeEvenOnDeleteError bool
 	deleteCalled            bool
+}
+
+func (c *fakeContainerdDeleteContainer) SnapshotKey() string {
+	return c.snapshotKey
 }
 
 func (c *fakeContainerdDeleteContainer) Task(context.Context) (containerdDeleteTask, error) {

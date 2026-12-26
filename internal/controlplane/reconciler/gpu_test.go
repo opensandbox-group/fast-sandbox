@@ -305,6 +305,15 @@ func TestGPUPoolRejectsPerPodAllocationChangeWhileActive(t *testing.T) {
 				pods:    func(p *apiv1alpha2.SandboxPool) []corev1.Pod { return []corev1.Pod{newSidecarPod(p, "2", "2", true)} },
 				wantErr: "from 2 to 3",
 			},
+			{
+				name: "prepended GPU sidecar ignored when Fastlet matches",
+				pool: newPool(1, 1),
+				pods: func(p *apiv1alpha2.SandboxPool) []corev1.Pod {
+					pod := newSidecarPod(p, "1", "1", true)
+					pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{nvidiaGPU: resource.MustParse("1")}
+					return []corev1.Pod{pod}
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				err := validateActiveGPUAllocation(tc.pool, tc.pods(tc.pool))
