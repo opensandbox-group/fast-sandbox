@@ -85,7 +85,24 @@ func (root *downloadRoot) openChild(name string, access uint32) (*os.File, error
 	if err != nil {
 		return nil, err
 	}
+	// Check the pinned target on both the initial lookup and the final
+	// identity check. A matching DACL cannot reproduce EFS key protection.
+	if err := checkDownloadEncryption(h, windows.GetFileInformationByHandle); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
 	return os.NewFile(uintptr(h), name), nil
+}
+
+func checkDownloadEncryption(h windows.Handle, query func(windows.Handle, *windows.ByHandleFileInformation) error) error {
+	var info windows.ByHandleFileInformation
+	if err := query(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_ENCRYPTED != 0 {
+		return errors.New("cannot preserve EFS encryption on the download destination")
+	}
+	return nil
 }
 
 func (root *downloadRoot) Lstat(name string) (os.FileInfo, error) {

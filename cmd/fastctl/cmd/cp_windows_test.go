@@ -17,6 +17,21 @@ func missingSymlinkPrivilege(err error) bool {
 	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)
 }
 
+func TestRejectEncryptedDownload(t *testing.T) {
+	var attributes uint32 = windows.FILE_ATTRIBUTE_NORMAL
+	var failure error
+	query := func(_ windows.Handle, info *windows.ByHandleFileInformation) error {
+		info.FileAttributes = attributes
+		return failure
+	}
+	require.NoError(t, checkDownloadEncryption(0, query))
+	attributes = windows.FILE_ATTRIBUTE_ENCRYPTED | windows.FILE_ATTRIBUTE_ARCHIVE
+	require.ErrorContains(t, checkDownloadEncryption(0, query), "EFS")
+	attributes = 0
+	failure = windows.ERROR_ACCESS_DENIED
+	require.ErrorIs(t, checkDownloadEncryption(0, query), failure)
+}
+
 func TestMissingSymlinkPrivilege(t *testing.T) {
 	require.True(t, missingSymlinkPrivilege(&os.LinkError{Op: "symlink", Err: windows.ERROR_PRIVILEGE_NOT_HELD}))
 	require.False(t, missingSymlinkPrivilege(&os.LinkError{Op: "symlink", Err: windows.ERROR_ACCESS_DENIED}))
