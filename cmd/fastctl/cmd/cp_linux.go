@@ -13,7 +13,17 @@ const downloadDirFlags = unix.O_PATH
 const downloadParentFlags = unix.O_PATH
 
 func publishNewDownload(dir, parent int, name string) error {
-	return unix.Renameat2(dir, stagedName, parent, name, unix.RENAME_NOREPLACE)
+	err := unix.Renameat2(dir, stagedName, parent, name, unix.RENAME_NOREPLACE)
+	return finishNewDownload(dir, parent, name, err)
+}
+
+func finishNewDownload(dir, parent int, name string, err error) error {
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return err
+	}
+	// A hard link publishes the complete inode only if the name is free.
+	// stageDownload's identity-checked cleanup removes the staging link.
+	return unix.Linkat(dir, stagedName, parent, name, 0)
 }
 
 func restoreDownloadAccess(dir int, mode uint32) error {

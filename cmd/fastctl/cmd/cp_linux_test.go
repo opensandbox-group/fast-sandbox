@@ -10,6 +10,43 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDownloadNoReplaceFallback(t *testing.T) {
+	for _, cause := range []error{unix.ENOSYS, unix.EINVAL, unix.EOPNOTSUPP} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "private")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			stage := filepath.Join(dir, stagedName)
+			target := filepath.Join(parent, "target")
+			require.NoError(t, os.WriteFile(stage, []byte("complete"), 0o600))
+			p, err := os.Open(parent)
+			require.NoError(t, err)
+			defer p.Close()
+			d, err := os.Open(dir)
+			require.NoError(t, err)
+			defer d.Close()
+			publish := func(err error) error {
+				return finishNewDownload(int(d.Fd()), int(p.Fd()), "target", err)
+			}
+			for _, other := range []error{unix.EACCES, unix.EPERM, unix.EEXIST, unix.EIO} {
+				require.ErrorIs(t, publish(other), other)
+				require.NoFileExists(t, target)
+			}
+			require.NoError(t, os.WriteFile(target, []byte("independent"), 0o600))
+			require.ErrorIs(t, publish(cause), unix.EEXIST)
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, "independent", string(got))
+			require.NoError(t, os.Remove(target))
+			require.NoError(t, publish(cause))
+			require.NoError(t, os.Remove(stage))
+			got, err = os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, "complete", string(got))
+		})
+	}
+}
+
 func TestDownloadAccessACL(t *testing.T) {
 	const access = "system.posix_acl_access"
 	client := newDownloadTestClient(t)
