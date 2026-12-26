@@ -12,7 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDownloadFile(t *testing.T) {
+func newDownloadTestClient(t *testing.T) *opensandbox.ExecdClient {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("path") {
 		case "/missing":
@@ -24,8 +25,12 @@ func TestDownloadFile(t *testing.T) {
 			fmt.Fprint(w, "complete")
 		}
 	}))
-	defer server.Close()
-	client := opensandbox.NewExecdClient(server.URL, "")
+	t.Cleanup(server.Close)
+	return opensandbox.NewExecdClient(server.URL, "")
+}
+
+func TestDownloadFile(t *testing.T) {
+	client := newDownloadTestClient(t)
 
 	for _, remote := range []string{"missing", "interrupted", "ok"} {
 		t.Run(remote, func(t *testing.T) {

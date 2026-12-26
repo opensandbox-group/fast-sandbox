@@ -64,9 +64,17 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 	}
 	defer download.Close()
 
-	// Stage beside the destination so a failed transfer never truncates it.
+	// Resolve the parent before cleaning it: link/.. may cross a mount point.
+	parent, _ := filepath.Split(local)
+	if parent == "" {
+		parent = "."
+	}
+	parent, err = filepath.EvalSymlinks(parent)
+	if err != nil {
+		return err
+	}
 	// A private directory lets os.Create apply the usual umask for new files.
-	dir, err := os.MkdirTemp(filepath.Dir(local), ".fastctl-cp-*")
+	dir, err := os.MkdirTemp(parent, ".fastctl-cp-*")
 	if err != nil {
 		return err
 	}
@@ -94,6 +102,9 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 			return err
 		}
 		if err := existing.Close(); err != nil {
+			return err
+		}
+		if err := preserveDownloadOwnership(staged, info); err != nil {
 			return err
 		}
 		if err := os.Chmod(staged, info.Mode().Perm()); err != nil {
