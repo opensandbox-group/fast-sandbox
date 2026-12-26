@@ -861,6 +861,9 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 	if plan.sharedDir == "" {
 		return plan.importIt(plan.path)
 	}
+	if err := os.MkdirAll(plan.sharedDir, 0o755); err != nil {
+		return fmt.Errorf("create shared state import directory: %w", err)
+	}
 	staging, err := os.MkdirTemp(plan.sharedDir, "state-import-")
 	if err != nil {
 		return fmt.Errorf("stage verified state for handler: %w", err)

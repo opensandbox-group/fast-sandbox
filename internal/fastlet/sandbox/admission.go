@@ -1245,6 +1245,9 @@ func (m *SandboxManager) sandboxStatusLocked(metadata *SandboxMetadata) fastleta
 	if message := m.runtimeMessages[metadata.Config.Identity.SandboxUID]; message != "" && metadata.Phase != sandboxStateRunning {
 		runtime.Message = message
 	}
+	if metadata.Phase == sandboxStateCreateFailed && metadata.CheckpointPreserved {
+		runtime.CheckpointPreserved = true
+	}
 	return fastletapi.SandboxStatus{
 		SandboxID:          metadata.Config.Identity.SandboxUID,
 		InstanceGeneration: metadata.Config.Identity.InstanceGeneration, RuntimeInstanceID: metadata.Config.Identity.RuntimeInstanceID, AssignmentAttempt: metadata.Config.Identity.AssignmentAttempt,
