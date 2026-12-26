@@ -85,13 +85,15 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 	if err != nil {
 		return err
 	}
+	checkSetgid := false
 	if dirInfo.Mode()&0o700 != 0o700 {
 		if err := os.Chmod(dir, 0o700|dirInfo.Mode()&os.ModeSetgid); err != nil {
 			return err
 		}
+		checkSetgid = dirInfo.Mode()&os.ModeSetgid != 0
 	}
 	staged := filepath.Join(dir, "download")
-	output, err := os.Create(staged)
+	output, err := createStagedDownload(parent, staged, checkSetgid)
 	if err != nil {
 		return err
 	}

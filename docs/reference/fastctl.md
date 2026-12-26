@@ -117,7 +117,7 @@ fastctl opensandbox files mkdir my-sandbox /tmp/example
 fastctl opensandbox files rm my-sandbox /tmp/remote.txt
 ```
 
-For downloads, `opensandbox cp` stages the file in the destination directory and renames it only after the transfer succeeds. The directory must be writable. An existing destination must be a writable regular file. The command preserves its permission bits and, on Unix, its owner and group. On Linux, it also preserves the existing file's POSIX access ACL. New files inherit the directory's default ACL. If preservation fails, the original file remains in place. Symlinks at the destination are rejected.
+For downloads, `opensandbox cp` stages the file in the destination directory and renames it only after the transfer succeeds. The directory must be writable. An existing destination must be a writable regular file. The command preserves its permission bits and, on Unix, its owner and group. On Linux, it also preserves the existing file's POSIX access ACL. New files inherit the directory's default ACL. If restoring access to the staging directory clears its setgid bit on Linux, preserving the parent group requires `O_TMPFILE` support and access to `/proc/self/fd`. If preservation fails, the original file remains in place. Symlinks at the destination are rejected.
 
 Fast Sandbox resolves and authenticates the route. Execd and the OpenSandbox
 SDK define command and file semantics. Execd runs without its optional access

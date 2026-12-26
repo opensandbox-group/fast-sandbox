@@ -85,4 +85,40 @@ func TestDownloadAccessACL(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, entries, 2)
 	})
+
+	t.Run("staging directory lost setgid", func(t *testing.T) {
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "private")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		// Model the state after chmod dropped setgid without needing root.
+		// Give the parent a distinct ACL to check where the file is created.
+		require.NoError(t, os.Chmod(dir, 0o700))
+		require.NoError(t, os.Chmod(parent, os.ModeSetgid|0o700))
+		setACL(t, parent, "system.posix_acl_default", acl(5))
+		staged := filepath.Join(dir, "download")
+		file, err := createStagedDownload(parent, staged, true)
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			require.NoFileExists(t, staged)
+			t.Skip("filesystem does not support anonymous temporary files")
+		}
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+		want := acl(4)
+		got := make([]byte, len(want))
+		n, err := unix.Getxattr(staged, access, got)
+		require.NoError(t, err)
+		require.Equal(t, want, got[:n])
+		entries, err := os.ReadDir(parent)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+	})
+
+	t.Run("cannot inherit from parent", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Chmod(dir, 0o700))
+		staged := filepath.Join(dir, "download")
+		_, err := createStagedDownload(filepath.Join(dir, "missing"), staged, true)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.NoFileExists(t, staged)
+	})
 }
