@@ -3,13 +3,82 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDownloadWithoutDirectoryListing(t *testing.T) {
+	if downloadParentFlags == os.O_RDONLY {
+		t.Skip("platform requires read access for a directory handle")
+	}
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o300))
+	defer os.Chmod(parent, 0o700)
+	target := filepath.Join(parent, "target")
+	require.NoError(t, saveDownload(strings.NewReader("complete"), target))
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "complete", string(got))
+}
+
+func TestDownloadLeavesReplacedStagingEntriesAlone(t *testing.T) {
+	for _, scenario := range []string{"directory", "interrupted", "file"} {
+		t.Run(scenario, func(t *testing.T) {
+			parent := t.TempDir()
+			dst := filepath.Join(parent, "target")
+			require.NoError(t, os.WriteFile(dst, []byte("original"), 0o600))
+			require.NoError(t, os.Chmod(dst, 0o644))
+
+			// Pause after the first write so the transfer owns an open file.
+			r, w := io.Pipe()
+			defer w.Close()
+			done := make(chan error, 1)
+			go func() {
+				err := saveDownload(r, dst)
+				_ = r.CloseWithError(err)
+				done <- err
+			}()
+			_, err := w.Write([]byte("data"))
+			require.NoError(t, err)
+			dirs, err := filepath.Glob(filepath.Join(parent, ".fastctl-cp-*"))
+			require.NoError(t, err)
+			require.Len(t, dirs, 1)
+			entry := filepath.Join(dirs[0], "download")
+			moved := filepath.Join(parent, "moved")
+			if scenario == "file" {
+				require.NoError(t, os.Rename(entry, moved))
+			} else {
+				require.NoError(t, os.Rename(dirs[0], moved))
+				require.NoError(t, os.Mkdir(dirs[0], 0o700))
+			}
+			require.NoError(t, os.WriteFile(entry, []byte("unrelated"), 0o600))
+			if scenario == "interrupted" {
+				require.NoError(t, w.CloseWithError(io.ErrUnexpectedEOF))
+			} else {
+				require.NoError(t, w.Close())
+			}
+			require.Error(t, <-done)
+			got, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			require.Equal(t, "original", string(got))
+			got, err = os.ReadFile(entry)
+			require.NoError(t, err)
+			require.Equal(t, "unrelated", string(got))
+			info, err := os.Stat(entry)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			if scenario != "file" {
+				require.NoFileExists(t, filepath.Join(moved, "download"))
+			}
+		})
+	}
+}
 
 func TestDownloadThroughSymlinkParent(t *testing.T) {
 	dir := t.TempDir()

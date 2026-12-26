@@ -4,50 +4,51 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
 
-func createStagedDownload(parent, staged string, checkSetgid bool) (*os.File, error) {
-	if !checkSetgid {
-		return os.Create(staged)
-	}
-	// chmod can silently clear setgid when the caller isn't in the group.
-	dir, err := os.Lstat(filepath.Dir(staged))
-	if err != nil {
-		return nil, err
-	}
-	if dir.Mode()&os.ModeSetgid != 0 {
-		return os.Create(staged)
-	}
+// O_PATH also works when the default ACL stripped owner read access.
+const downloadDirFlags = unix.O_PATH
+const downloadParentFlags = unix.O_PATH
 
+func restoreDownloadAccess(dir int, mode uint32) error {
+	err := unix.Fchmodat(dir, "", mode, unix.AT_EMPTY_PATH)
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
+		// Kernels without fchmodat2 can still address the pinned directory.
+		return unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", dir), mode)
+	}
+	return err
+}
+
+// Linux can silently clear setgid on chmod for nonmembers of the group.
+func createGroupDownload(parent, dir int) (*os.File, error) {
 	// Inherit the group and ACL directly from the parent, but give the file
 	// a name only inside the private directory. Never fall back to a wrong GID.
-	fd, err := unix.Open(parent, unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0o666)
+	fd, err := unix.Openat(parent, ".", unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0o666)
 	if err != nil {
-		return nil, fmt.Errorf("preserve download group in %q: %w", parent, err)
+		return nil, fmt.Errorf("preserve download group: %w", err)
 	}
-	file := os.NewFile(uintptr(fd), staged)
+	file := os.NewFile(uintptr(fd), stagedName)
 	// Linking via procfs works without the privilege required by AT_EMPTY_PATH.
 	src := fmt.Sprintf("/proc/self/fd/%d", fd)
-	if err := unix.Linkat(unix.AT_FDCWD, src, unix.AT_FDCWD, staged, unix.AT_SYMLINK_FOLLOW); err != nil {
+	if err := unix.Linkat(unix.AT_FDCWD, src, dir, stagedName, unix.AT_SYMLINK_FOLLOW); err != nil {
 		_ = file.Close()
-		return nil, fmt.Errorf("link staged download %q: %w", staged, err)
+		return nil, fmt.Errorf("link staged download: %w", err)
 	}
 	return file, nil
 }
 
-func preserveDownloadAccessACL(staged, destination string) error {
+func preserveDownloadAccessACL(staged, destination int) error {
 	const access = "system.posix_acl_access"
-	size, err := unix.Lgetxattr(destination, access, nil)
+	size, err := unix.Fgetxattr(destination, access, nil)
 	switch {
 	case errors.Is(err, unix.ENOTSUP):
 		return nil
 	case errors.Is(err, unix.ENODATA):
 		// A default ACL on the parent may have given the staged file
 		// named entries that were absent from the destination.
-		err := unix.Removexattr(staged, access)
+		err := unix.Fremovexattr(staged, access)
 		if errors.Is(err, unix.ENODATA) {
 			return nil
 		}
@@ -57,9 +58,9 @@ func preserveDownloadAccessACL(staged, destination string) error {
 	}
 
 	acl := make([]byte, size)
-	n, err := unix.Lgetxattr(destination, access, acl)
+	n, err := unix.Fgetxattr(destination, access, acl)
 	if err != nil {
 		return err
 	}
-	return unix.Setxattr(staged, access, acl[:n], 0)
+	return unix.Fsetxattr(staged, access, acl[:n], 0)
 }

@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,73 +62,19 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 		return err
 	}
 	defer download.Close()
+	return saveDownload(download, local)
+}
 
-	// Resolve the parent before cleaning it: link/.. may cross a mount point.
-	parent, _ := filepath.Split(local)
+func saveDownload(download io.Reader, local string) error {
+	// Open the actual parent before any lexical cleaning of link/..
+	parent, name := filepath.Split(local)
 	if parent == "" {
 		parent = "."
 	}
-	parent, err = filepath.EvalSymlinks(parent)
-	if err != nil {
-		return err
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid download destination %q", local)
 	}
-	// A private directory lets os.Create apply the usual umask for new files.
-	dir, err := os.MkdirTemp(parent, ".fastctl-cp-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	// A default ACL can strip owner access from MkdirTemp. Restore it on
-	// the private directory without changing what the download inherits.
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	checkSetgid := false
-	if dirInfo.Mode()&0o700 != 0o700 {
-		if err := os.Chmod(dir, 0o700|dirInfo.Mode()&os.ModeSetgid); err != nil {
-			return err
-		}
-		checkSetgid = dirInfo.Mode()&os.ModeSetgid != 0
-	}
-	staged := filepath.Join(dir, "download")
-	output, err := createStagedDownload(parent, staged, checkSetgid)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(output, download); err != nil {
-		_ = output.Close()
-		return err
-	}
-	if err := output.Close(); err != nil {
-		return err
-	}
-	if info, err := os.Lstat(local); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("cannot replace non-regular file %q", local)
-		}
-		// Rename only checks directory permissions. Keep the write check
-		// enforced by os.Create without truncating the existing file.
-		existing, err := os.OpenFile(local, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-		if err := existing.Close(); err != nil {
-			return err
-		}
-		if err := preserveDownloadOwnership(staged, info); err != nil {
-			return err
-		}
-		if err := preserveDownloadAccessACL(staged, local); err != nil {
-			return fmt.Errorf("preserve access ACL for %q: %w", local, err)
-		}
-		if err := os.Chmod(staged, info.Mode().Perm()); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return os.Rename(staged, local)
+	return stageDownload(download, parent, name)
 }
 
 func parseSandboxPath(value string) (sandboxPath, bool) {

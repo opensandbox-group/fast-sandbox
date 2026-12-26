@@ -1,13 +1,24 @@
-//go:build !linux
+//go:build unix && !linux
 
 package cmd
 
-import "os"
+import (
+	"errors"
+	"os"
 
-func createStagedDownload(_, staged string, _ bool) (*os.File, error) {
-	return os.Create(staged)
+	"golang.org/x/sys/unix"
+)
+
+const downloadDirFlags = unix.O_RDONLY
+
+func restoreDownloadAccess(dir int, mode uint32) error {
+	return unix.Fchmod(dir, mode)
 }
 
-func preserveDownloadAccessACL(string, string) error {
+func createGroupDownload(_, _ int) (*os.File, error) {
+	return nil, errors.New("cannot preserve download group")
+}
+
+func preserveDownloadAccessACL(int, int) error {
 	return nil
 }
