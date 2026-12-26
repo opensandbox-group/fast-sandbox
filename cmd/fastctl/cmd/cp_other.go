@@ -52,24 +52,16 @@ func stageDownload(download io.Reader, parent, name string) error {
 			_ = dir.Remove(staged)
 		}
 	}()
-	if _, err := io.Copy(out, download); err != nil {
-		return err
-	}
-	if info, err := root.Lstat(name); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("cannot replace non-regular file %q", name)
-		}
-		existing, err := root.OpenFile(name, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-		if err := existing.Close(); err != nil {
-			return err
-		}
-		if err := out.Chmod(info.Mode().Perm()); err != nil {
+	// Match the destination's access restrictions before writing any data.
+	info, err := root.Lstat(name)
+	if err == nil {
+		if err := preserveDownloadAccess(root, name, info, out); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := io.Copy(out, download); err != nil {
 		return err
 	}
 	if err := out.Close(); err != nil {
@@ -81,5 +73,32 @@ func stageDownload(download io.Reader, parent, name string) error {
 	if info, err := dir.Lstat(staged); err != nil || !os.SameFile(info, file) {
 		return errors.New("download staging file changed")
 	}
+	current, err := root.Lstat(name)
+	if (info == nil && !errors.Is(err, os.ErrNotExist)) ||
+		(info != nil && (err != nil || !os.SameFile(info, current))) {
+		return errors.New("download destination changed")
+	}
 	return root.Rename(filepath.Join(temp, staged), name)
+}
+
+func preserveDownloadAccess(root *os.Root, name string, info os.FileInfo, out *os.File) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot replace non-regular file %q", name)
+	}
+	existing, err := root.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer existing.Close()
+	opened, err := existing.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return errors.New("download destination changed")
+	}
+	if err := preserveDownloadDACL(out, existing); err != nil {
+		return fmt.Errorf("preserve access for %q: %w", name, err)
+	}
+	return out.Chmod(opened.Mode().Perm())
 }
