@@ -136,6 +136,10 @@ func (m *Manager) PlanCheckpointExport(ctx context.Context, source fastletapi.Sa
 			binding.attachmentID != state.attachment.ID || binding.handlerInstanceID != status.InstanceID {
 			return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires Handler binding replay")
 		}
+	} else if acked, removed := state.removed[name]; removed && acked != status.InstanceID {
+		// The restarted Handler refuses to export files of a subject it does
+		// not know, so it has to see the removal again first.
+		return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires Handler removal replay")
 	}
 	return runtimecontract.CheckpointExport{
 		Handler: name, HandlerInstanceID: status.InstanceID,

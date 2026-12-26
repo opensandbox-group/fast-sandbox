@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -442,6 +443,103 @@ func TestCheckpointExportWaitsForBindingReplay(t *testing.T) {
 	plan, err = manager.PlanCheckpointExport(ctx, id)
 	require.NoError(t, err)
 	require.True(t, plan.Vault && plan.Policy, "removing a live binding can leave state on egress")
+}
+
+func TestRemovedBindingReplaysAfterHandlerRestart(t *testing.T) {
+	manager, caller, id := checkpointManager(t)
+	ctx := context.Background()
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	_, _, err := manager.Reconcile(ctx, att, 2, nil)
+	require.NoError(t, err)
+	manager.probe(ctx)
+	settled := len(caller.snapshot())
+
+	// The restarted Handler has forgotten the subject but kept its files, so
+	// exporting before it sees the removal again would be refused forever.
+	caller.instanceID = "handler-2"
+	_, err = manager.PlanCheckpointExport(ctx, id)
+	require.ErrorContains(t, err, "replay")
+	require.Len(t, caller.snapshot(), settled)
+	manager.probe(ctx)
+	require.Eventually(t, func() bool {
+		plan, planErr := manager.PlanCheckpointExport(ctx, id)
+		return planErr == nil && plan.HandlerInstanceID == "handler-2"
+	}, 2*time.Second, time.Millisecond)
+	calls := caller.snapshot()
+	require.Len(t, calls, settled+1)
+	replay := calls[settled].request
+	require.Equal(t, actionapi.OperationSetBinding, replay.Operation)
+	require.Nil(t, replay.Binding.Input)
+	require.Equal(t, att.ID, replay.Revision.AttachmentID)
+	statuses, _ := manager.Statuses("a")
+	require.Empty(t, statuses, "a removed Binding has no status")
+
+	// Same instance: nothing left to replay. The terminal cleanup still
+	// reaches the Handler, or a resume would meet the source's old fence.
+	manager.probe(ctx)
+	_, _, err = manager.Reconcile(ctx, att, 3, nil)
+	require.NoError(t, err)
+	require.Len(t, caller.snapshot(), settled+1)
+	require.NoError(t, manager.Delete(ctx, "a"))
+	calls = caller.snapshot()
+	require.Len(t, calls, settled+2)
+	require.Equal(t, actionapi.OperationRemoveBinding, calls[settled+1].request.Operation)
+}
+
+func TestRemovedBindingReplayRetriesAndYieldsToNewInput(t *testing.T) {
+	manager, caller, id := checkpointManager(t)
+	ctx := context.Background()
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	_, _, err := manager.Reconcile(ctx, att, 2, nil)
+	require.NoError(t, err)
+
+	// A sealed subject refuses the removal until its checkpoint is canceled.
+	manager.retryInitialBackoff, manager.retryMaxBackoff = time.Hour, time.Hour
+	settled := len(caller.snapshot())
+	caller.fail = map[actionapi.Operation]int{actionapi.OperationSetBinding: 1}
+	caller.instanceID = "handler-2"
+	manager.probe(ctx)
+	require.Eventually(t, func() bool { return len(caller.snapshot()) == settled+1 }, 2*time.Second, time.Millisecond)
+	_, err = manager.PlanCheckpointExport(ctx, id)
+	require.ErrorContains(t, err, "replay")
+
+	// Binding the Handler again replaces the removal, including its cleanup.
+	_, _, err = manager.Reconcile(ctx, att, 3, []DesiredInput{input("egress", "v2")})
+	require.NoError(t, err)
+	_, err = manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	calls := caller.snapshot()
+	require.Equal(t, "v2", *calls[len(calls)-1].request.Binding.Input)
+	require.NoError(t, manager.Delete(ctx, "a"))
+	removals := 0
+	for _, call := range caller.snapshot() {
+		if call.request.Operation == actionapi.OperationRemoveBinding {
+			removals++
+		}
+	}
+	require.Equal(t, 1, removals)
+}
+
+func TestUnboundSandboxIsNeverRegisteredWithHandler(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", vaultTransfer: true, policyTransfer: true, exportEpoch: 1}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, caller)
+	manager.SetVaultHandler("egress")
+	ctx := context.Background()
+	id := fastletapi.SandboxIdentity{SandboxUID: "a", RuntimeInstanceID: "runtime-a", FastletPodUID: "pod", RouteGeneration: 1}
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	_, _, err := manager.Reconcile(ctx, att, 1, nil)
+	require.NoError(t, err)
+	caller.instanceID = "handler-2"
+	manager.probe(ctx)
+	_, _, err = manager.Reconcile(ctx, att, 2, nil)
+	require.NoError(t, err)
+	_, err = manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, manager.Delete(ctx, "a"))
+	require.Empty(t, caller.snapshot(), "a null SET_BINDING would impose deny-first on this Sandbox")
 }
 
 func TestCheckpointAbortKeepsSourceFenceAndTransferKinds(t *testing.T) {
