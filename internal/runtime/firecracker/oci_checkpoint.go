@@ -71,6 +71,7 @@ type persistedPublishTask struct {
 	Kind                      fastletapi.SnapshotKind           `json:"kind"`
 	Mode                      fastletapi.SnapshotMode           `json:"mode"`
 	TemplateName              string                            `json:"templateName,omitempty"`
+	Optimize                  *bool                             `json:"optimize,omitempty"`
 	ProducerPodUID            string                            `json:"producerPodUid,omitempty"`
 	Destination               string                            `json:"destination"`
 	Source                    string                            `json:"source,omitempty"`
@@ -92,6 +93,18 @@ type persistedPublishTask struct {
 	FailedMessage             string                            `json:"failedMessage,omitempty"`
 	DirtyCapture              *dirtyCaptureMeta                 `json:"dirtyCapture,omitempty"`
 	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func isValidPersistedPublishTask(record *persistedPublishTask) bool {

@@ -144,6 +144,7 @@ type pauseOptimizeTelemetry struct {
 	guestCachedBeforeMiB uint64
 	guestCachedAfterMiB  uint64
 	logErr               error
+	thawErr              error
 }
 
 func (e *VMMEngine) maybeOptimizeBeforePause(
@@ -153,7 +154,7 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 	pid int,
 	endpoint string,
 	isDiff bool,
-) string {
+) (string, error) {
 	h := e.pauseOptimizeOps()
 	started := h.now()
 
@@ -161,6 +162,10 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 	defer span.End()
 
 	tel := e.runPauseOptimize(optCtx, h, sandboxID, state, pid, endpoint, isDiff)
+	if tel.thawErr != nil {
+		tel.outcome = pauseOptimizeOutcomeGuestError
+		tel.logErr = tel.thawErr
+	}
 	reclaimed := saturatingSubU64(tel.rssBefore, tel.rssAfter)
 	totalDur := h.now().Sub(started)
 
@@ -189,7 +194,10 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 	}
 	span.SetAttributes(attrs...)
 
-	if tel.logErr != nil {
+	if tel.thawErr != nil {
+		klog.ErrorS(tel.thawErr, "aborting checkpoint capture because workload cgroup thaw could not be confirmed",
+			"sandboxID", sandboxID, "isDiff", tel.isDiff, "durationMs", totalDur.Milliseconds())
+	} else if tel.logErr != nil {
 		klog.InfoS("pre-pause checkpoint optimization fell back to standard pause",
 			"sandboxID", sandboxID, "outcome", tel.outcome, "isDiff", tel.isDiff,
 			"durationMs", totalDur.Milliseconds(), "err", tel.logErr)
@@ -202,7 +210,7 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 			"reclaimedMiB", reclaimed>>20, "guestFreedMiB", tel.guestFreed>>20,
 			"durationMs", totalDur.Milliseconds())
 	}
-	return tel.outcome
+	return tel.outcome, tel.thawErr
 }
 
 func (e *VMMEngine) runPauseOptimize(
@@ -213,9 +221,9 @@ func (e *VMMEngine) runPauseOptimize(
 	pid int,
 	endpoint string,
 	isDiff bool,
-) pauseOptimizeTelemetry {
+) (tel pauseOptimizeTelemetry) {
 	opts := buildPauseOptimizeOptions(isDiff)
-	tel := pauseOptimizeTelemetry{
+	tel = pauseOptimizeTelemetry{
 		isDiff:               isDiff,
 		compactMemoryEnabled: opts.CompactMemoryMs > 0,
 	}
@@ -249,8 +257,8 @@ func (e *VMMEngine) runPauseOptimize(
 	}
 
 	// Arm mandatory thaw barrier before dispatching optimize_pause so any error,
-	// timeout, or cancellation still thaws workloads (or waits out the guest
-	// auto-thaw lease) strictly before dumpFullSnapshotWindow / PauseVM.
+	// timeout, or cancellation still requires a live thaw confirmation strictly
+	// before dumpFullSnapshotWindow / PauseVM.
 	optimizeDispatchedAt := h.now()
 	opID := newPauseOptimizeOperationID(h.now)
 	mayBeFrozen := opts.FreezeWorkloadsMs > 0
@@ -258,10 +266,12 @@ func (e *VMMEngine) runPauseOptimize(
 		if !mayBeFrozen {
 			return
 		}
-		ensureWorkloadsThawed(
+		if thawErr := ensureWorkloadsThawed(
 			ctx, h, guest, caps.Epoch, opID, optimizeDispatchedAt,
 			time.Duration(opts.FreezeLeaseMs)*time.Millisecond, sandboxID,
-		)
+		); thawErr != nil {
+			tel.thawErr = thawErr
+		}
 	}()
 
 	guestStarted := h.now()
@@ -423,38 +433,52 @@ func ensureWorkloadsThawed(
 	dispatchedAt time.Time,
 	lease time.Duration,
 	sandboxID string,
-) {
+) error {
 	started := h.now()
 	defer func() {
 		pauseOptimizeDurationSeconds.WithLabelValues("unfreeze").Observe(h.now().Sub(started).Seconds())
 	}()
 
 	thawBase := context.WithoutCancel(ctx)
+	tryThaw := func() (guestcontrol.Response, error) {
+		tCtx, cancel := context.WithTimeout(thawBase, pauseOptimizeUnfreezeRPCTimeout)
+		defer cancel()
+		return guest.UnfreezeWorkloads(tCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: epoch, OperationID: opID})
+	}
+
 	var lastErr error
 	for range 2 {
-		tCtx, cancel := context.WithTimeout(thawBase, pauseOptimizeUnfreezeRPCTimeout)
-		resp, err := guest.UnfreezeWorkloads(tCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: epoch, OperationID: opID})
-		cancel()
+		resp, err := tryThaw()
 		if err == nil {
-			return
+			return nil
 		}
 		lastErr = err
 		if resp.Error == "agent epoch mismatch" {
-			break
+			return fmt.Errorf("workload cgroup thaw unconfirmed (agent epoch mismatch): %w", err)
 		}
 	}
-	klog.InfoS("workload cgroup thaw unconfirmed; waiting for guest auto-thaw lease before PauseVM",
+	klog.InfoS("workload cgroup thaw unconfirmed; waiting for guest auto-thaw lease before re-probing",
 		"sandboxID", sandboxID, "err", lastErr)
 	if ctx.Err() != nil {
-		return
+		return fmt.Errorf("workload cgroup thaw unconfirmed: %w", lastErr)
 	}
 	if lease <= 0 {
 		lease = time.Duration(pauseOptimizeFreezeLeaseMs) * time.Millisecond
 	}
 	waitUntil := dispatchedAt.Add(lease + pauseOptimizeThawSafetyMargin)
 	if rem := waitUntil.Sub(h.now()); rem > 0 {
-		_ = h.sleep(ctx, rem)
+		if err := h.sleep(ctx, rem); err != nil {
+			return fmt.Errorf("workload cgroup thaw unconfirmed while waiting for guest lease: %w", err)
+		}
 	}
+	// If fsb-guest-control exited after setting cgroup.freeze=1, its in-process
+	// auto-thaw timer died with it and the startup guard blocks a replacement in
+	// this boot. Require a live thaw ACK after the lease window before allowing
+	// PauseVM so a frozen workload cgroup is never persisted into a checkpoint.
+	if _, err := tryThaw(); err != nil {
+		return fmt.Errorf("workload cgroup thaw unconfirmed after lease expiry: %w", err)
+	}
+	return nil
 }
 
 func (e *VMMEngine) pauseOptimizePreflight(

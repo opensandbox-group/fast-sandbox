@@ -455,6 +455,7 @@ func enrichBootArtifact(
 	if artifact.Mode == "" {
 		artifact.Mode = mode
 	}
+	artifact.Optimize = artifact.Optimize || input.Optimize
 	if artifact.ResourceLimits == nil && record.Prepared != nil && record.Prepared.Boot.ResourceLimits != nil {
 		copied := *record.Prepared.Boot.ResourceLimits
 		artifact.ResourceLimits = &copied

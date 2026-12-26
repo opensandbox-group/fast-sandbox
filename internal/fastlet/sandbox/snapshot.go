@@ -43,6 +43,7 @@ type snapshotTask struct {
 	kind            fastletapi.SnapshotKind
 	templateName    string
 	optimize        bool
+	optimizeKnown   bool
 	snapshotID      string
 	phase           fastletapi.SnapshotPhase
 	reason          string
@@ -330,7 +331,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	}
 	task := &snapshotTask{
 		mode: fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode), identity: req.Identity, kind: req.Snapshot.Kind, templateName: req.Snapshot.TemplateName,
-		optimize: req.Snapshot.Optimize, snapshotID: snapshotID, phase: fastletapi.SnapshotPhasePending,
+		optimize: req.Snapshot.Optimize, optimizeKnown: true, snapshotID: snapshotID, phase: fastletapi.SnapshotPhasePending,
 		consumableCh: make(chan struct{}),
 	}
 	workerCtx, cancel := m.prepareSnapshotWorkerLocked(ctx, task)
@@ -860,7 +861,7 @@ func sameSnapshotRequest(existing *snapshotTask, req *fastletapi.CreateSnapshotR
 		fastletapi.NormalizeSnapshotMode(existing.mode) == fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode) &&
 		existing.kind == req.Snapshot.Kind &&
 		existing.templateName == req.Snapshot.TemplateName &&
-		existing.optimize == req.Snapshot.Optimize
+		(!existing.optimizeKnown || existing.optimize == req.Snapshot.Optimize)
 }
 
 func (m *SandboxManager) snapshotTemplateConflictLocked(req *fastletapi.CreateSnapshotRequest) *fastletapi.FastletError {
