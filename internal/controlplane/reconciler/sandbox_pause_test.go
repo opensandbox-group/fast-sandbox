@@ -2898,3 +2898,39 @@ func TestPublishingPollIntervalBackoff(t *testing.T) {
 	// Fast sub-second test overrides stay unthrottled.
 	require.Equal(t, 50*time.Millisecond, publishingPollInterval(&aged, now, 50*time.Millisecond))
 }
+
+func TestProjectResumeFromCheckpointTerminalFailureSurfacesRuntimeFailed(t *testing.T) {
+	now := metav1.Now()
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-resume-fail", Namespace: "default", UID: "uid-resume-fail", Generation: 3},
+		Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStateRunning},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:            apiv1alpha2.RuntimeResuming,
+				PausedExpireTime: &now,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:   "ckpt-1",
+					ManifestRef:    "s3://bucket/ckpt-1/manifest.json",
+					ArtifactDigest: "sha256:ckpt1",
+					PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+				},
+			},
+		},
+	}
+	observed := &fastletapi.SandboxStatus{
+		SandboxID: string(sbx.UID),
+		Runtime: fastletapi.RuntimeObservation{
+			State:   fastletapi.RuntimeStateFailed,
+			Message: "import vault state: unknown vault key id",
+		},
+	}
+
+	orchestration.ProjectObservedStatus(&sbx.Status, sbx, observed)
+	projectResumeFromCheckpoint(&sbx.Status, sbx, observed)
+
+	require.Equal(t, apiv1alpha2.RuntimeFailed, sbx.Status.Runtime.State, "terminal resume failure must not be overwritten back to RuntimeResuming")
+	require.NotNil(t, sbx.Status.Runtime.Checkpoint, "checkpoint must be retained on terminal resume failure for retry after remediation")
+	require.Equal(t, "ckpt-1", sbx.Status.Runtime.Checkpoint.CheckpointID)
+	require.Nil(t, sbx.Status.Runtime.PausedExpireTime)
+	require.True(t, sbx.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
+}

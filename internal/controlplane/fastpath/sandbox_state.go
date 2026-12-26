@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -1813,6 +1814,18 @@ func (s *Server) projectFastPathResumeStatus(
 			status.Runtime.PausedExpireTime = nil
 			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
 				"Resumed", "Sandbox resumed from its checkpoint")
+			return
+		}
+		if observed.Runtime.State == fastletapi.RuntimeStateFailed {
+			// Preserve RuntimeFailed projected by ProjectObservedStatus and
+			// keep status.Runtime.Checkpoint intact for retry after remediation.
+			status.Runtime.PausedExpireTime = nil
+			msg := strings.TrimSpace(observed.Runtime.Message)
+			if msg == "" {
+				msg = "Sandbox resume from checkpoint failed"
+			}
+			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+				"ResumeFailed", msg)
 			return
 		}
 		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")

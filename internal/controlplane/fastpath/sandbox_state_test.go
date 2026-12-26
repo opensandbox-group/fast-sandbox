@@ -2432,3 +2432,52 @@ func TestResumeSandboxRollbackDefersWhenFastletFenceFails(t *testing.T) {
 	require.NoError(t, envErr)
 	require.NotNil(t, env, "assignment annotation must remain intact for controller recovery when Fastlet fence fails")
 }
+
+func TestProjectFastPathResumeStatusTerminalFailureSurfacesRuntimeFailed(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-fp-resume-fail"}
+	now := metav1.Now()
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: types.UID("uid-fp-resume-fail"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStateRunning},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:            apiv1alpha2.RuntimeResuming,
+		PausedExpireTime: &now,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-fp-fail",
+			ManifestRef:    "s3://bucket/ckpt-fp-fail/manifest.json",
+			ArtifactDigest: "sha256:fpf1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+
+	assign, err := orchestration.AssignmentForCandidate(testCandidate("fastlet-a", "pod-a", "10.0.0.1"), 2, 2, 2, "rt-2")
+	require.NoError(t, err)
+	require.NoError(t, assignment.SetAssignmentAnnotation(sbx, assign))
+	require.NoError(t, k8sClient.Update(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+
+	observed := &fastletapi.SandboxStatus{
+		SandboxID:          string(sbx.UID),
+		InstanceGeneration: assign.InstanceGeneration,
+		RuntimeInstanceID:  assign.RuntimeInstanceID,
+		AssignmentAttempt:  assign.Attempt,
+		RouteGeneration:    assign.RouteGeneration,
+		Runtime: fastletapi.RuntimeObservation{
+			State:   fastletapi.RuntimeStateFailed,
+			Message: "import vault state: unknown vault key id",
+		},
+	}
+	updated, prevPub, err := server.projectFastPathResumeStatus(context.Background(), nil, sbx, assign, observed)
+	require.NoError(t, err)
+	require.Nil(t, prevPub)
+	require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
+	require.NotNil(t, updated.Status.Runtime.Checkpoint, "checkpoint must be retained on terminal resume failure")
+	require.Equal(t, "ckpt-fp-fail", updated.Status.Runtime.Checkpoint.CheckpointID)
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
+}

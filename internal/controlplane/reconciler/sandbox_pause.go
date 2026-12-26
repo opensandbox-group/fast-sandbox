@@ -1276,6 +1276,19 @@ func projectResumeFromCheckpoint(status *apiv1alpha2.SandboxStatus, sandbox *api
 		setSandboxSuspendedCondition(status, sandbox.Generation, false, "Resumed", "Sandbox resumed from its checkpoint")
 		return
 	}
+	if observed.Runtime.State == fastletapi.RuntimeStateFailed {
+		// Keep RuntimeFailed projected by ProjectObservedStatus and retain
+		// status.Runtime.Checkpoint so operators can remediate (e.g., fix a
+		// missing vault decrypt key) and retry resume instead of wedging in
+		// RuntimeResuming.
+		status.Runtime.PausedExpireTime = nil
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume from checkpoint failed"
+		}
+		setSandboxSuspendedCondition(status, sandbox.Generation, false, "ResumeFailed", msg)
+		return
+	}
 	status.Runtime.PausedExpireTime = nil
 	setControllerStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
 	setSandboxSuspendedCondition(status, sandbox.Generation, false, "Resuming", "Sandbox is resuming from its checkpoint")

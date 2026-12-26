@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -532,6 +533,39 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
 		require.True(t, rec.ResourcesReleased)
 		require.Contains(t, rec.FailureMessage, "unknown kid")
+	})
+
+	t.Run("Recover keeps healthy VM fenced on transient Egress error and ReconcileSandbox recovers when Egress returns", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-rec-vault-transient", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = fmt.Errorf("dial tcp 127.0.0.1:18080: %w", syscall.ECONNREFUSED)
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+
+		// Healthy VM must NOT be torn down on transient connection refused; it stays fenced for retry.
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+		require.True(t, rec.RecoveryRequired)
+		require.True(t, rec.PendingPlatformStateImport)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// A still-transient error during ReconcileSandbox also keeps the VM alive.
+		err = h.coord.ReconcileSandbox(context.Background(), id)
+		require.Error(t, err)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// Once Egress finishes binding its loopback port, ReconcileSandbox completes import and adopts Running.
+		h.stateMover.importErr = nil
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok = h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
+		require.False(t, rec.RecoveryRequired)
+		require.False(t, rec.PendingPlatformStateImport)
 	})
 
 	t.Run("EnsureSandbox replay rolls back Starting attempt when StateKindVault fails", func(t *testing.T) {

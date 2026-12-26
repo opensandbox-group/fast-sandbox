@@ -128,12 +128,30 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	// Step 5: Persist Starting (and any pending platform-state import) before
-	// offline guest Infra delivery and VMM launch.
+	// carried platform-state import, offline guest Infra delivery, and VMM launch.
+	hasCarriedState := len(carriedPlatformState(&prepared)) > 0
 	record.Phase = InstancePhaseStarting
-	record.PendingPlatformStateImport = len(carriedPlatformState(&prepared)) > 0
+	record.PendingPlatformStateImport = hasCarriedState
 	if err := c.store.Commit(ctx, record); err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
 		return nil, err
+	}
+
+	// Step 5.5: Complete carried platform-state import before VMM launch/thaw.
+	// prepareNetworkLocked already skips early SET_BINDING when carried state
+	// is present (land-for-next-registration), so VAULT_IMPORT does not require
+	// a running VMM. Running it before VMM.Restore/VMM.Start lets StateKindVault
+	// failures abort via rollbackPreLaunch—cleanly re-pausing checkpoint volume
+	// handles (including RWO volumes) without thawing guest vCPUs (OSEP-0040).
+	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+		c.rollbackPreLaunch(ctx, record, res)
+		return nil, err
+	}
+	if hasCarriedState {
+		if err := c.store.Commit(ctx, record); err != nil {
+			c.rollbackPreLaunch(ctx, record, res)
+			return nil, err
+		}
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
@@ -142,17 +160,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		return nil, err
 	}
 
-	// Step 8: Complete carried platform-state import before committing Running
-	// and before data-plane readiness reconciliation. StateKindVault failures
-	// fail closed via rollbackPostLaunch so one-shot checkpoints are preserved;
-	// StateKindPolicy retains degrade-to-CRD-binding posture (OSEP-0040).
-	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
-		preservePausedAfterLaunch := prepared.Boot.Kind == BootKindCheckpoint && len(res.volumes) > 0 && !hasRWOVolume(record.Volumes)
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
-		return nil, err
-	}
-
-	// Step 9: Commit Running after verification and platform-state import.
+	// Step 8: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
 	record.PID = obs.PID
 	record.UserProcessStartedAt = c.now()

@@ -409,3 +409,18 @@ func TestTemplateStateTransferCapabilityGated(t *testing.T) {
 		require.ErrorContains(t, manager.ExportTemplateState(context.Background(), "a", "bogus", "/tmp/x"), "unknown state kind")
 	})
 }
+
+func TestHandlerErrorTransientClassification(t *testing.T) {
+	for _, code := range []int{500, 502, 503, 504, 408, 429} {
+		err := &HandlerHTTPError{StatusCode: code, Message: "busy"}
+		require.True(t, err.IsTransient(), "HTTP %d must be classified transient", code)
+		require.Contains(t, err.Error(), "action Handler returned HTTP")
+	}
+	for _, code := range []int{400, 401, 403, 404, 409} {
+		err := &HandlerHTTPError{StatusCode: code, Message: "bad vault"}
+		require.False(t, err.IsTransient(), "HTTP %d must be classified deterministic", code)
+	}
+	notReady := &HandlerNotReadyError{Message: "starting"}
+	require.True(t, notReady.IsTransient())
+	require.Contains(t, notReady.Error(), "action Handler is not ready: starting")
+}
