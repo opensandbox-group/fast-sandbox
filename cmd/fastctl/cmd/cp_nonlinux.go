@@ -18,7 +18,3 @@ func restoreDownloadAccess(dir int, mode uint32) error {
 func createGroupDownload(_, _ int) (*os.File, error) {
 	return nil, errors.New("cannot preserve download group")
 }
-
-func preserveDownloadAccessACL(int, int) error {
-	return nil
-}

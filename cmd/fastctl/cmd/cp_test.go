@@ -37,7 +37,10 @@ func TestDownloadFile(t *testing.T) {
 			dir := t.TempDir()
 			local := filepath.Join(dir, "target")
 			require.NoError(t, os.WriteFile(local, []byte("original"), 0o600))
-			err := downloadFile(t.Context(), client, "/"+remote, local)
+			// Windows reports the read-only attribute as mode bits.
+			before, err := os.Stat(local)
+			require.NoError(t, err)
+			err = downloadFile(t.Context(), client, "/"+remote, local)
 			want := "original"
 			if remote == "ok" {
 				require.NoError(t, err)
@@ -50,7 +53,7 @@ func TestDownloadFile(t *testing.T) {
 			require.Equal(t, want, string(got))
 			info, err := os.Stat(local)
 			require.NoError(t, err)
-			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			require.Equal(t, before.Mode().Perm(), info.Mode().Perm())
 			entries, err := os.ReadDir(dir)
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
