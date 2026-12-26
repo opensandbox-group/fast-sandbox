@@ -30,13 +30,14 @@ class Sandbox:
     def delete(self) -> bool:
         return self._client.delete(self.name, namespace=self.namespace, expected_uid=self.sandbox_uid)
 
-    def pause(self, *, request_id: str = ""):
+    def pause(self, *, request_id: str = "", optimize: bool = False):
         response = self._client.pause(
             self.name,
             namespace=self.namespace,
             request_id=request_id,
             expected_uid=self.sandbox_uid,
             expected_generation=self.generation,
+            optimize=optimize,
         )
         self.generation = response.generation
         self.info = response.sandbox

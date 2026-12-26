@@ -216,6 +216,14 @@ type PauseRecord struct {
 	OriginalExpireTime *metav1.Time     `json:"originalExpireTime,omitempty"`
 	SpecExpireTime     *metav1.Time     `json:"specExpireTime,omitempty"`
 	PausedExpireTime   *metav1.Time     `json:"pausedExpireTime,omitempty"`
+	// Optimize records whether best-effort pre-pause checkpoint optimization
+	// was requested for this single pause transition.
+	Optimize bool `json:"optimize,omitempty"`
+}
+
+// PauseOptions carries optional per-transition intent persisted on PauseRecord.
+type PauseOptions struct {
+	Optimize bool
 }
 
 // ResumeRecord tracks the committed decision of an accepted Resume for
@@ -409,6 +417,12 @@ func RequeueAfterForExpiration(deadline *metav1.Time, now time.Time, maxInterval
 // before the previous record was consumed, a fresh PauseRecord is created and
 // spec.state is persisted as Paused.
 func AcceptPause(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, cfg RetentionConfig) (*PauseRecord, error) {
+	return AcceptPauseWithOptions(sandbox, requestID, now, cfg, PauseOptions{})
+}
+
+// AcceptPauseWithOptions commits the pause lifecycle record with optional
+// single-use transition hints atomically alongside spec.state=Paused.
+func AcceptPauseWithOptions(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, cfg RetentionConfig, opts PauseOptions) (*PauseRecord, error) {
 	if sandbox.Annotations[AnnotationExpiration] != "" {
 		return nil, ErrExpired
 	}
@@ -446,6 +460,7 @@ func AcceptPause(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, 
 		OriginalExpireTime: RuntimeExpiration(sandbox).DeepCopy(),
 		SpecExpireTime:     sandbox.Spec.ExpireTime.DeepCopy(),
 		PausedExpireTime:   pausedDeadline,
+		Optimize:           opts.Optimize,
 	}
 	if err := setRecord(sandbox, AnnotationPause, record); err != nil {
 		return nil, err

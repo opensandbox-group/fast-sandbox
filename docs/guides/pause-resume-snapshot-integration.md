@@ -59,7 +59,8 @@ PauseSandbox(
   request_id          = "pause-2026-09-14-01",   // optional; validated, tracing
   sandbox             = { namespaced_name = { namespace: "default", name: "my-sandbox" },
                           expected_uid      = "<uid-from-create>" },
-  expected_generation = 7                        // optional CAS fence
+  expected_generation = 7,                       // optional CAS fence
+  optimize            = true                     // optional; default false, single-use best-effort reclaim
 )
 ```
 
@@ -71,6 +72,9 @@ Request fields:
 | `sandbox.namespaced_name` | Yes | Target Sandbox. An omitted namespace resolves to the server default. |
 | `sandbox.expected_uid` | Recommended | Rejects with `Aborted` if the Sandbox was deleted and recreated under the same name. Always send it if you hold the UID from create. |
 | `expected_generation` | Optional | CAS against concurrent spec updates; `Aborted` on mismatch. |
+| `optimize` | Optional | Default `false`. Requests single-use, best-effort pre-pause reclamation of clean guest page cache and reclaimable slabs for Full Firecracker checkpoints (also exposed as `fastctl pause --optimize` and Python SDK `optimize=True`). Cleared automatically on resume, rollback, reset, or expiration; ignored without error on unsupported templates, VMs without free-page reporting, or non-Full snapshot paths. |
+
+Opt-in pause optimization trades a bounded pre-pause reclaim window (up to ~3s on stock guest kernels when significant clean cache is present; near-zero when cache is small) and cold reads after resume for smaller memory checkpoints and faster immediate resume on cache-heavy workloads. See [Firecracker memory reclamation](memory-reclamation.md#opt-in-pre-pause-memory-reclamation) for prerequisites, Diff-snapshot behavior, and metrics.
 
 Rejection codes:
 

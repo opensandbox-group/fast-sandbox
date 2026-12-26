@@ -43,6 +43,7 @@ type vmmFakeServer struct {
 	onSnapshotCreate func()
 	onPatchVM        func(state string)
 	patchStates      []string
+	balloon          *BalloonConfigResponse
 }
 
 func newVMMFakeServer(t *testing.T) *vmmFakeServer {
@@ -77,6 +78,12 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"state": s.state})
 	case "GET /machine-config":
 		_ = json.NewEncoder(w).Encode(MachineConfigRequest{VCPUs: s.vcpus, MemSizeMiB: s.memMiB})
+	case "GET /balloon":
+		if s.balloon == nil {
+			http.Error(w, "balloon device not configured", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.balloon)
 	case "PUT /machine-config":
 		var req MachineConfigRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {

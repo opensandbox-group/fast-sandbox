@@ -280,7 +280,10 @@ func (v *volumeState) sortedKeysLocked() []string {
 
 func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return errors.New("guest control service closed")
 	}
@@ -333,7 +336,10 @@ func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) err
 
 func (v *volumeState) autoThaw(gen uint64) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.freezeGen != gen {
 		return
 	}
@@ -354,7 +360,10 @@ func (v *volumeState) autoThaw(gen uint64) {
 
 func (v *volumeState) thawVolumes(operationID string) error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return errors.New("guest control service closed")
 	}
@@ -391,7 +400,10 @@ func (v *volumeState) thawVolumes(operationID string) error {
 
 func (v *volumeState) unmountVolumes() (VolumeQuiesceResult, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return VolumeQuiesceResult{}, errors.New("guest control service closed")
 	}

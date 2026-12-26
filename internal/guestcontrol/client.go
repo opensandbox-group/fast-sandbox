@@ -143,6 +143,25 @@ func (c Client) QuiesceVolumes(ctx context.Context, request Request, action Volu
 	return c.Call(ctx, request)
 }
 
+// OptimizePause sends one optimize_pause request over guest-control.sock.
+// Callers should check capabilities.SupportsMethod(MethodOptimizePause) before
+// sending structured options so legacy helpers with DisallowUnknownFields() do
+// not disconnect on unknown JSON keys.
+func (c Client) OptimizePause(ctx context.Context, request Request, opts *PauseOptimizeOptions) (Response, error) {
+	request.Method = methodOptimizePause
+	request.Optimize = opts
+	return c.Call(ctx, request)
+}
+
+// UnfreezeWorkloads sends one idempotent unfreeze_workloads request over
+// guest-control.sock to release any cgroup v2 workload freeze armed by
+// optimize_pause.
+func (c Client) UnfreezeWorkloads(ctx context.Context, request Request) (Response, error) {
+	request.Method = methodUnfreezeWorkloads
+	request.Optimize = nil
+	return c.Call(ctx, request)
+}
+
 // FreezeAndWait sends freeze once, then polls until the ioctl completes.
 // Any error leaves the outcome uncertain: callers must invoke ThawAndWait with the same identity and a fresh, bounded recovery context.
 // The VM must remain running throughout this operation.

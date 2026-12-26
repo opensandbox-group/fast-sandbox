@@ -365,6 +365,7 @@ func (c *Coordinator) captureAndStage(
 		StagingDir:       stagingDir,
 		Volumes:          clonePersistedVolumes(record.Volumes),
 		KeepPaused:       input.KeepPaused,
+		Optimize:         input.Optimize,
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		diskRef := disk.Ref
@@ -454,6 +455,7 @@ func enrichBootArtifact(
 	if artifact.Mode == "" {
 		artifact.Mode = mode
 	}
+	artifact.Optimize = artifact.Optimize || input.Optimize
 	if artifact.ResourceLimits == nil && record.Prepared != nil && record.Prepared.Boot.ResourceLimits != nil {
 		copied := *record.Prepared.Boot.ResourceLimits
 		artifact.ResourceLimits = &copied

@@ -11,6 +11,8 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 )
 
+var pauseOptimize bool
+
 var pauseCmd = &cobra.Command{
 	Use:   "pause <sandbox-name>",
 	Short: "Pause (checkpoint) a sandbox and release its runtime",
@@ -27,7 +29,7 @@ resumed immediately.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		sandboxName := args[0]
 		namespace := viper.GetString("namespace")
-		klog.V(4).InfoS("CLI pause command started", "sandboxName", sandboxName, "namespace", namespace)
+		klog.V(4).InfoS("CLI pause command started", "sandboxName", sandboxName, "namespace", namespace, "optimize", pauseOptimize)
 
 		client, conn := getClient()
 		if conn != nil {
@@ -35,7 +37,8 @@ resumed immediately.`,
 		}
 
 		response, err := client.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
-			Sandbox: fastPathSandboxReference(sandboxName, namespace),
+			Sandbox:  fastPathSandboxReference(sandboxName, namespace),
+			Optimize: pauseOptimize,
 		})
 		if err != nil {
 			klog.ErrorS(err, "PauseSandbox request failed", "sandboxName", sandboxName, "namespace", namespace)
@@ -53,5 +56,6 @@ resumed immediately.`,
 }
 
 func init() {
+	pauseCmd.Flags().BoolVar(&pauseOptimize, "optimize", false, "Request best-effort pre-pause checkpoint optimization (e.g. guest page-cache reclamation)")
 	rootCmd.AddCommand(pauseCmd)
 }

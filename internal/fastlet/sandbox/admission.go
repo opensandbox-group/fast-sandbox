@@ -852,6 +852,10 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			startedAt:       m.clock.Now(),
 			consumableCh:    make(chan struct{}),
 		}
+		if rec.Optimize != nil {
+			task.optimize = *rec.Optimize
+			task.optimizeKnown = true
+		}
 		switch {
 		case rec.FailedMessage != "":
 			task.phase = fastletapi.SnapshotPhaseFailed

@@ -110,7 +110,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	pauseCtx, cancelPause := context.WithTimeout(ctx, defaultFastPathPauseTimeout)
 	defer cancelPause()
 
-	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid, lifecycle.PauseOptions{Optimize: request.Optimize})
 	if err != nil {
 		return nil, err
 	}
@@ -2013,7 +2013,7 @@ func applyStateTraceAnnotations(ctx context.Context, current *apiv1alpha2.Sandbo
 // optional expected generation and UID. A no-op patch (state already
 // desired) still returns the current object, which makes both RPCs replay
 // safe.
-func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, expectedUID string) (*apiv1alpha2.Sandbox, error) {
+func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, expectedUID string, pauseOpts lifecycle.PauseOptions) (*apiv1alpha2.Sandbox, error) {
 	key := client.ObjectKeyFromObject(sandbox)
 	var updated apiv1alpha2.Sandbox
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -2024,7 +2024,7 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 		if err := checkReferenceUID(&current, expectedUID); err != nil {
 			return err
 		}
-		changed, err := s.applyDesiredStateTransition(&current, state, requestID, expectedGeneration)
+		changed, err := s.applyDesiredStateTransition(&current, state, requestID, expectedGeneration, pauseOpts)
 		if err != nil {
 			return err
 		}
@@ -2051,7 +2051,7 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 	return &updated, nil
 }
 
-func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64) (bool, error) {
+func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, pauseOpts lifecycle.PauseOptions) (bool, error) {
 	if state == apiv1alpha2.SandboxStatePaused {
 		if err := checkPauseExpectedGeneration(current, requestID, expectedGeneration); err != nil {
 			return false, err
@@ -2064,7 +2064,7 @@ func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state
 		if current.Spec.State == apiv1alpha2.SandboxStatePaused && current.Annotations[lifecycle.AnnotationPause] != "" {
 			return false, nil
 		}
-		if _, err := lifecycle.AcceptPause(current, requestID, now, cfg); err != nil {
+		if _, err := lifecycle.AcceptPauseWithOptions(current, requestID, now, cfg, pauseOpts); err != nil {
 			if errors.Is(err, lifecycle.ErrExpired) {
 				return false, status.Error(codes.FailedPrecondition, err.Error())
 			}
