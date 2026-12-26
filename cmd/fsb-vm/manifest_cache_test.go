@@ -96,6 +96,9 @@ func setupManifestCache(t *testing.T) {
 	t.Helper()
 	previous := global
 	global.stateDir, global.plainHTTP = t.TempDir(), true
+	// Caching an authenticated checkpoint merges credentials into credFile,
+	// which otherwise defaults to the host's overlaybd credential file.
+	global.credFile = filepath.Join(global.stateDir, "cred.json")
 	t.Cleanup(func() { global = previous })
 }
 
