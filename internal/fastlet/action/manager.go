@@ -82,6 +82,39 @@ func NewHTTPCaller() *HTTPCaller {
 	}}
 }
 
+// HandlerHTTPError records a non-200 HTTP response from a Pod-local Action
+// Handler. 5xx, 408, and 429 responses are classified as transient so startup
+// recovery retries rather than tearing down healthy VMs; 4xx failures (e.g.,
+// 400/404/409 vault decrypt/AAD/unknown-kid errors) are deterministic.
+type HandlerHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HandlerHTTPError) Error() string {
+	return fmt.Sprintf("action Handler returned HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+func (e *HandlerHTTPError) IsTransient() bool {
+	return e.StatusCode >= http.StatusInternalServerError ||
+		e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests
+}
+
+// HandlerNotReadyError indicates the Action Handler responded to /status with
+// ready=false (e.g., still initializing during a concurrent Pod restart).
+type HandlerNotReadyError struct {
+	Message string
+}
+
+func (e *HandlerNotReadyError) Error() string {
+	return fmt.Sprintf("action Handler is not ready: %s", e.Message)
+}
+
+func (e *HandlerNotReadyError) IsTransient() bool {
+	return true
+}
+
 func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerStatus, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(port, statusPath), nil)
 	if err != nil {
@@ -97,14 +130,20 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerS
 		return actionapi.HandlerStatus{}, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return actionapi.HandlerStatus{}, fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(body)), 512))
+		return actionapi.HandlerStatus{}, &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(body)), 512),
+		}
 	}
 	var result actionapi.HandlerStatus
 	if err := json.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("decode Action Handler status: %w", err)
 	}
-	if result.APIVersion != actionapi.APIVersion || result.InstanceID == "" || !result.Ready {
-		return result, fmt.Errorf("action Handler is not ready: %s", result.Message)
+	if result.APIVersion != actionapi.APIVersion {
+		return result, fmt.Errorf("action Handler returned unsupported apiVersion %q (want %q)", result.APIVersion, actionapi.APIVersion)
+	}
+	if result.InstanceID == "" || !result.Ready {
+		return result, &HandlerNotReadyError{Message: result.Message}
 	}
 	return result, nil
 }
@@ -138,7 +177,10 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 		return err
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(responseBody)), 512))
+		return &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(responseBody)), 512),
+		}
 	}
 	return nil
 }

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sort"
+	"syscall"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -491,6 +494,12 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	}
 	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 || (obs.PID > 0 && record.PID != obs.PID) {
 		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			if isTransientPlatformStateImportError(err) {
+				// Egress may still be starting during a concurrent Fastlet +
+				// Egress Pod restart; keep the healthy VM fenced so
+				// ReconcileSandbox retries rather than tearing it down.
+				return c.holdFencedAttemptLocked(ctx, record, obs, err)
+			}
 			return c.failRecoveringPendingImportLocked(ctx, record, obs, slotOwner, hasSlot, err)
 		}
 		record.Phase = InstancePhaseRunning
@@ -512,6 +521,36 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 		slotOwner: slotOwner,
 		hasSlot:   hasSlot,
 	}, nil
+}
+
+// isTransientPlatformStateImportError reports whether a StateKindVault import
+// failure is caused by a transient transport or handler-readiness error (such
+// as Egress still binding its loopback port during a concurrent Fastlet +
+// Egress Pod restart) rather than a deterministic cryptographic, integrity, or
+// capability failure.
+func isTransientPlatformStateImportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var transient interface{ IsTransient() bool }
+	if errors.As(err, &transient) {
+		return transient.IsTransient()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
 }
 
 // failRecoveringPendingImportLocked isolates a per-sandbox StateKindVault
@@ -788,6 +827,9 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 			return err
 		}
 		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			if isTransientPlatformStateImportError(err) {
+				return err
+			}
 			teardownErr := c.teardownRecord(ctx, &record, false, nil, true, err.Error())
 			if teardownErr == nil {
 				return nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,14 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
+
+type stubTransientError struct {
+	msg       string
+	transient bool
+}
+
+func (e stubTransientError) Error() string     { return e.msg }
+func (e stubTransientError) IsTransient() bool { return e.transient }
 
 func TestRecoverAbortsBeforeSlotReconcileOnUnreadableInventory(t *testing.T) {
 	t.Parallel()
@@ -532,6 +541,67 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
 		require.True(t, rec.ResourcesReleased)
 		require.Contains(t, rec.FailureMessage, "unknown kid")
+	})
+
+	t.Run("Recover keeps healthy VM fenced on transient Egress error and ReconcileSandbox recovers when Egress returns", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-rec-vault-transient", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = fmt.Errorf("dial tcp 127.0.0.1:18080: %w", syscall.ECONNREFUSED)
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+
+		// Healthy VM must NOT be torn down on transient connection refused; it stays fenced for retry.
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+		require.True(t, rec.RecoveryRequired)
+		require.True(t, rec.PendingPlatformStateImport)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// A still-transient error during ReconcileSandbox also keeps the VM alive.
+		err = h.coord.ReconcileSandbox(context.Background(), id)
+		require.Error(t, err)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// Once Egress finishes binding its loopback port, ReconcileSandbox completes import and adopts Running.
+		h.stateMover.importErr = nil
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok = h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
+		require.False(t, rec.RecoveryRequired)
+		require.False(t, rec.PendingPlatformStateImport)
+	})
+
+	t.Run("Recover respects IsTransient interface for HTTP 503 vs HTTP 409", func(t *testing.T) {
+		t.Parallel()
+		// 503-style IsTransient()=true keeps VM fenced.
+		h503, id503, _ := seedStartingCheckpoint(t, "sb-rec-vault-503", false)
+		h503.stateMover.importErrKind = runtimecontract.StateKindVault
+		h503.stateMover.importErr = stubTransientError{msg: "HTTP 503: vault starting", transient: true}
+
+		_, err := h503.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec503, ok := h503.store.get(id503.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec503.Phase)
+		require.True(t, rec503.RecoveryRequired)
+		require.NotContains(t, h503.events.snapshot(), "vmm.Stop")
+
+		// 409-style IsTransient()=false tears down to TerminalFailed.
+		h409, id409, _ := seedStartingCheckpoint(t, "sb-rec-vault-409", false)
+		h409.stateMover.importErrKind = runtimecontract.StateKindVault
+		h409.stateMover.importErr = stubTransientError{msg: "HTTP 409: unknown kid", transient: false}
+
+		_, err = h409.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec409, ok := h409.store.get(id409.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec409.Phase)
+		require.True(t, rec409.ResourcesReleased)
 	})
 
 	t.Run("EnsureSandbox replay rolls back Starting attempt when StateKindVault fails", func(t *testing.T) {

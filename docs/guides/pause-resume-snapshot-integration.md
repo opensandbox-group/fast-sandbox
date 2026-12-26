@@ -86,6 +86,8 @@ Rejection codes:
 
 If a resume supersedes an uncommitted pause, the source VM can continue in place. Fastlet cancels the source's Vault and Policy exports before thawing it, including exports that produced no file. If egress cannot confirm cancellation, Fastlet keeps the source fenced for recovery. Ordinary resume from a committed checkpoint still imports the saved files.
 
+Removing a live egress Binding can leave Vault files on the Handler. If the Handler restarts, Fastlet replays the removal before the next export, so a pause requested in between fails and can be retried.
+
 Drain pending pauses before upgrading or downgrading either component. Upgrade the egress Handler to a version advertising a positive `checkpointExportEpoch` first, then upgrade Fastlet. A legacy export has no checkpoint owner. Fastlet cannot safely release its seal on cancellation and may need operator recovery.
 
 ### Observe the pause converging

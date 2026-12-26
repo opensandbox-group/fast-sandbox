@@ -253,6 +253,11 @@ func controllerObservation(sandboxID, phase string) *fastletapi.SandboxStatus {
 		status.Runtime.State = fastletapi.RuntimeStateFailed
 		status.Runtime.Message = "runtime exited unexpectedly"
 		status.DataPlane.State = fastletapi.DataPlaneStateFailed
+	case "failed-checkpoint-preserved":
+		status.Runtime.State = fastletapi.RuntimeStateFailed
+		status.Runtime.Message = "import vault state: unknown vault key id"
+		status.Runtime.CheckpointPreserved = true
+		status.DataPlane.State = fastletapi.DataPlaneStateFailed
 	default:
 		status.Runtime.State = fastletapi.RuntimeStateCreating
 		status.DataPlane.State = fastletapi.DataPlaneStatePending
@@ -442,11 +447,55 @@ func TestTerminalRuntimeFailureDoesNotCrossAssignmentFence(t *testing.T) {
 	require.NoError(t, assignment.SetAssignmentAnnotation(current, next))
 	require.NoError(t, reconciler.Update(t.Context(), current))
 
-	persisted, err := reconciler.persistTerminalRuntimeFailure(t.Context(), current, observed)
+	persisted, _, err := reconciler.persistTerminalRuntimeFailure(t.Context(), current, observed)
 	require.NoError(t, err)
 	require.False(t, persisted)
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+}
+
+func TestTerminalRuntimeFailureFencedAgainstConcurrentPauseCheckpoint(t *testing.T) {
+	reconciler, _, _, sandbox := newControllerHarness(t)
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	ensureSnapshot := seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	assign, err := assignment.AssignmentFromAnnotation(ensureSnapshot)
+	require.NoError(t, err)
+	require.NotNil(t, assign)
+
+	observed := controllerObservation(string(ensureSnapshot.UID), "failed")
+	setControllerObservationIdentity(observed, fastletapi.SandboxIdentity{
+		SandboxUID: string(ensureSnapshot.UID), InstanceGeneration: assign.InstanceGeneration,
+		RuntimeInstanceID: assign.RuntimeInstanceID, AssignmentAttempt: assign.Attempt, RouteGeneration: assign.RouteGeneration,
+	})
+
+	// Concurrently, FastPath Pause commits a newly captured Publishing checkpoint
+	// on the same source assignment before runtime release.
+	live := getControllerSandbox(t, reconciler, sandbox.Name)
+	live.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(t.Context(), live))
+	live = getControllerSandbox(t, reconciler, sandbox.Name)
+	now := metav1.Now()
+	live.Status.Runtime.State = apiv1alpha2.RuntimePublishing
+	live.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+		CheckpointID:   "ckpt-concurrent-pause",
+		ManifestRef:    "oci://r.example/ns/ckpt@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		ArtifactDigest: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		PausedAt:       &now,
+		FastletName:    "fastlet-a",
+		FastletPodUID:  "pod-a",
+		PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+	}
+	require.NoError(t, reconciler.Status().Update(t.Context(), live))
+
+	persisted, prevPub, err := reconciler.persistTerminalRuntimeFailure(t.Context(), ensureSnapshot, observed)
+	require.NoError(t, err)
+	require.False(t, persisted, "stale ensure pass must not overwrite concurrently committed pause checkpoint")
+	require.Nil(t, prevPub, "must not return newly committed pause checkpoint for upload cancellation")
+
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, after.Status.Runtime.State)
+	require.NotNil(t, after.Status.Runtime.Checkpoint)
+	require.Equal(t, "ckpt-concurrent-pause", after.Status.Runtime.Checkpoint.CheckpointID)
 }
 
 func TestPodLostPolicyManualAndAutoRecreate(t *testing.T) {

@@ -91,7 +91,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	// Step 1: Side-effect-free source resolution.
 	source, err := c.artifacts.ResolveBoot(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 2: Persist durable Preparing ownership before any side effects.
@@ -104,55 +104,63 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		CreatedAt: c.now().Unix(),
 	}
 	if err := c.store.Commit(ctx, record); err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 3: Prepare verified local boot inputs (and any joint root disk).
 	prepared, err := c.artifacts.PrepareBoot(ctx, vmRef, source, cfg)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 	record.Prepared = &prepared
 
 	if err := c.validatePreparedBoot(prepared, cfg); err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 4: Prepare shared resources (disk, network slot, cgroup, Infra).
 	res, err := c.prepareResourcesLocked(ctx, &record, prepared)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
-	// Step 5: Persist Starting (and any pending platform-state import) before
-	// offline guest Infra delivery and VMM launch.
+	// Step 4.5: Import carried platform state (vault / policy) while Phase on
+	// disk is still InstancePhasePreparing—before committing Starting or
+	// launching/thawing the VMM. prepareNetworkLocked already skips early
+	// SET_BINDING whenever carried state is present (land-for-next-registration),
+	// so VAULT_IMPORT does not require a running VMM. Running it before Starting
+	// ensures both direct failures (rollbackPreLaunch) and a Fastlet crash
+	// mid-RPC (recoverPreparingLocked) cleanly re-pause checkpoint volume
+	// handles (including RWO volumes) without ever thawing guest vCPUs or
+	// triggering NeedsRecovery (OSEP-0040).
+	if len(carriedPlatformState(&prepared)) > 0 {
+		record.PendingPlatformStateImport = true
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			c.rollbackPreLaunch(ctx, record, res)
+			return nil, wrapPreLaunchCheckpointErr(cfg, err)
+		}
+	}
+
+	// Step 5: Persist Starting before offline guest Infra delivery and VMM launch.
 	record.Phase = InstancePhaseStarting
-	record.PendingPlatformStateImport = len(carriedPlatformState(&prepared)) > 0
 	if err := c.store.Commit(ctx, record); err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
 	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res, expectEntrypointRestart)
 	if err != nil {
+		if cfg.Desired.Restore != nil && errors.Is(err, ErrRestoreBeforeVMResume) {
+			return nil, fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
+		}
 		return nil, err
 	}
 
-	// Step 8: Complete carried platform-state import before committing Running
-	// and before data-plane readiness reconciliation. StateKindVault failures
-	// fail closed via rollbackPostLaunch so one-shot checkpoints are preserved;
-	// StateKindPolicy retains degrade-to-CRD-binding posture (OSEP-0040).
-	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
-		preservePausedAfterLaunch := prepared.Boot.Kind == BootKindCheckpoint && len(res.volumes) > 0 && !hasRWOVolume(record.Volumes)
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
-		return nil, err
-	}
-
-	// Step 9: Commit Running after verification and platform-state import.
+	// Step 8: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
 	record.PID = obs.PID
 	record.UserProcessStartedAt = c.now()
@@ -162,6 +170,13 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	return projectSandbox(record, runtimeObservationFromVM(record, obs, nil), false), nil
+}
+
+func wrapPreLaunchCheckpointErr(cfg fastletapi.RuntimeSandboxConfig, err error) error {
+	if err == nil || cfg.Desired.Restore == nil || errors.Is(err, runtimecontract.ErrCheckpointPreserved) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
 }
 
 func (c *Coordinator) prepareResourcesLocked(

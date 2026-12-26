@@ -2870,6 +2870,82 @@ func TestCoordinatorCheckpointResumeIdentityMismatchCleansUpAndRecovers(t *testi
 	}
 }
 
+func TestCheckpointVaultImportFailureBeforeVMMRestoreRePausesRWOVolume(t *testing.T) {
+	t.Parallel()
+
+	store := drivertest.NewFakeBlockStore()
+	driver := drivertest.NewFakeBlockDriver(store)
+	var volDriver *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriver
+	})
+
+	id1 := makeIdentity("sb-rwo-vault-fail", 1, 1)
+	spec := sampleVolumeSpec("ws-rwo-vault", false, true)
+	in1 := makeEnsureInput(id1, "tpl:pci")
+	in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	_, err := h.coord.EnsureSandbox(context.Background(), in1)
+	require.NoError(t, err)
+
+	_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+		SandboxID: id1.SandboxUID, Identity: &id1, SnapshotID: "ckpt-rwo-vault", Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+	})
+	require.NoError(t, err)
+	h.artifacts.mu.Lock()
+	handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+	h.artifacts.mu.Unlock()
+	require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id1))
+	require.NoError(t, h.coord.ReapSandbox(context.Background(), id1))
+
+	// Attempt 2: checkpoint carries vault.json whose import fails (e.g., unknown kid).
+	h.artifacts.bootKind = directvm.BootKindCheckpoint
+	h.artifacts.stateFiles = &directvm.VMStateFiles{
+		StatePath:  "/tmp/vmstate",
+		MemoryPath: "/tmp/memory",
+		PlatformState: map[runtimecontract.StateKind]string{
+			runtimecontract.StateKindVault: "/tmp/vault.json",
+		},
+	}
+	h.artifacts.pausedVolumes = handles
+	h.stateMover.importErrKind = runtimecontract.StateKindVault
+	h.stateMover.importErr = errors.New("unknown vault key id")
+	h.events.reset()
+
+	id2 := makeIdentity(id1.SandboxUID, 2, 1)
+	in2 := makeEnsureInput(id2, "ckpt:ckpt-rwo-vault")
+	in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	in2.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{
+		ManifestRef:    "s3://checkpoints/default/sb-rwo-vault-fail/manifest.json",
+		ArtifactDigest: "sha256:ckpt-rwo-vault",
+	}
+	_, err = h.coord.EnsureSandbox(context.Background(), in2)
+	require.ErrorContains(t, err, "unknown vault key id")
+	require.ErrorIs(t, err, runtimecontract.ErrCheckpointPreserved, "pre-launch vault import abort must signal CheckpointPreserved for cold-resume workers")
+	require.NotContains(t, h.events.snapshot(), "store.Commit:Starting", "VAULT_IMPORT must run while Phase is still Preparing so crashes re-pause RWO volumes cleanly")
+	require.NotContains(t, h.events.snapshot(), "vmm.Restore", "VAULT_IMPORT must abort before thawing RWO checkpoint vCPUs")
+	_, exists := h.store.get(id2.SandboxUID)
+	require.False(t, exists)
+	volDriver.mu.Lock()
+	assert.Empty(t, volDriver.releaseCalls, "pre-launch rollback must re-pause RWO checkpoint volume rather than releasing with NeedsRecovery")
+	volDriver.mu.Unlock()
+
+	// Attempt 3: after key remediation, the preserved RWO checkpoint resumes cleanly.
+	h.stateMover.importErr = nil
+	id3 := makeIdentity(id1.SandboxUID, 3, 1)
+	in3 := makeEnsureInput(id3, "ckpt:ckpt-rwo-vault")
+	in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	in3.Sandbox.Desired.Restore = in2.Sandbox.Desired.Restore
+	sb3, err := h.coord.EnsureSandbox(context.Background(), in3)
+	require.NoError(t, err)
+	require.True(t, sb3.Observation.VerifiedRunning())
+}
+
 func indexOfEvent(events []string, target string) int {
 	for i, e := range events {
 		if e == target {

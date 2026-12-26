@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -1007,6 +1008,16 @@ func (s *Server) executeFastPathResume(
 	if err != nil {
 		return nil, err
 	}
+	if observed.Runtime.State == fastletapi.RuntimeStateFailed && observed.Runtime.CheckpointPreserved {
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume aborted before VM launch"
+		}
+		if rbErr := s.rollbackRejectedResume(ctx, orchestrator, accepted, errors.New(msg)); rbErr != nil {
+			return nil, rbErr
+		}
+		return nil, status.Error(codes.FailedPrecondition, msg)
+	}
 	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, orchestrator, accepted.sandbox, accepted.assignment, observed)
 	if err != nil {
 		return nil, err
@@ -1803,21 +1814,7 @@ func (s *Server) projectFastPathResumeStatus(
 		projectionTarget := resumed.DeepCopy()
 		projectionTarget.Generation = generation
 		orchestration.ProjectObservedStatus(status, projectionTarget, observed)
-		if observed.Runtime.State == fastletapi.RuntimeStateReady {
-			if status.Runtime.Checkpoint != nil &&
-				apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
-				prevPublishing = status.Runtime.Checkpoint.DeepCopy()
-			}
-			status.Runtime.Checkpoint = nil
-			status.Runtime.PauseAttempt = 0
-			status.Runtime.PausedExpireTime = nil
-			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
-				"Resumed", "Sandbox resumed from its checkpoint")
-			return
-		}
-		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
-		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
-			"Resuming", "Sandbox is resuming from its checkpoint")
+		prevPublishing = applyFastPathResumeObservation(status, generation, observed)
 	})
 	if err != nil {
 		if errors.Is(err, errResumeSupersededByPause) {
@@ -1833,6 +1830,51 @@ func (s *Server) projectFastPathResumeStatus(
 		return nil, nil, grpcKubernetesError(err)
 	}
 	return updated, prevPublishing, nil
+}
+
+func applyFastPathResumeObservation(status *apiv1alpha2.SandboxStatus, generation int64, observed *fastletapi.SandboxStatus) *apiv1alpha2.CheckpointStatus {
+	var prevPublishing *apiv1alpha2.CheckpointStatus
+	switch observed.Runtime.State {
+	case fastletapi.RuntimeStateReady:
+		prevPublishing = takePublishingCheckpoint(status)
+		clearResumeCheckpoint(status)
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"Resumed", "Sandbox resumed from its checkpoint")
+	case fastletapi.RuntimeStateFailed:
+		// Preserve RuntimeFailed projected by ProjectObservedStatus and clear
+		// status.Runtime.Checkpoint so CheckpointActive() stays consistent and
+		// any Publishing upload is canceled (pre-launch EnsureSandbox failures
+		// return an RPC error and keep the checkpoint intact for retry).
+		prevPublishing = takePublishingCheckpoint(status)
+		clearResumeCheckpoint(status)
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume from checkpoint failed"
+		}
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"ResumeFailed", msg)
+	default:
+		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"Resuming", "Sandbox is resuming from its checkpoint")
+	}
+	return prevPublishing
+}
+
+func takePublishingCheckpoint(status *apiv1alpha2.SandboxStatus) *apiv1alpha2.CheckpointStatus {
+	if status.Runtime.Checkpoint == nil {
+		return nil
+	}
+	if apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
+		return nil
+	}
+	return status.Runtime.Checkpoint.DeepCopy()
+}
+
+func clearResumeCheckpoint(status *apiv1alpha2.SandboxStatus) {
+	status.Runtime.Checkpoint = nil
+	status.Runtime.PauseAttempt = 0
+	status.Runtime.PausedExpireTime = nil
 }
 
 // cleanupSupersededRestoredRuntime best-effort deletes the newly restored VM

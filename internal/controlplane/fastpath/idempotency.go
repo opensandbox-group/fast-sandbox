@@ -39,6 +39,9 @@ func CreateSpecHash(req *fastpathv2.CreateSandboxRequest) (string, error) {
 		normalized.PausedRetention.DurationSeconds == 0 {
 		normalized.PausedRetention = nil
 	}
+	if len(normalized.Annotations) == 0 {
+		normalized.Annotations = nil
+	}
 	if normalized.Namespace == "" {
 		normalized.Namespace = "fast-sandbox"
 	}

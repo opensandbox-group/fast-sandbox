@@ -728,13 +728,17 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 	}
 	if observed.Runtime.State == fastletapi.RuntimeStateFailed {
-		persisted, err := r.persistTerminalRuntimeFailure(ctx, assigned, observed)
+		if observed.Runtime.CheckpointPreserved && orchestration.ResumeCheckpoint(assigned) != nil {
+			return r.rollbackPreLaunchColdResumeFailure(ctx, orchestrator, assigned, observed)
+		}
+		persisted, prevPublishing, err := r.persistTerminalRuntimeFailure(ctx, assigned, observed)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if !persisted {
 			return ctrl.Result{Requeue: true}, nil
 		}
+		cancelSupersededPublishingUpload(ctx, orchestrator, assigned, prevPublishing)
 	} else {
 		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) ||
 			orchestrator.FastPathResumeActive(client.ObjectKeyFromObject(assigned)) {
@@ -950,16 +954,31 @@ func ensureStatusSuperseded(assigned, current *apiv1alpha2.Sandbox) bool {
 
 // persistTerminalRuntimeFailure revalidates the durable assignment on every
 // status-update retry. A Failed observation from G7 must never be attached to
-// a concurrently persisted G8 assignment.
-func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) (bool, error) {
+// a concurrently persisted G8 assignment. When clearing a Publishing checkpoint
+// on terminal resume failure, it returns the prior checkpoint so the caller can
+// cancel the detached upload after the CAS succeeds.
+func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) (bool, *apiv1alpha2.CheckpointStatus, error) {
 	persisted := false
+	var prevPublishing *apiv1alpha2.CheckpointStatus
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		prevPublishing = nil
 		var current apiv1alpha2.Sandbox
 		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return err
 		}
 		if current.UID != sandbox.UID {
 			return assignment.ErrAssignmentAnnotationChanged
+		}
+		// Fence against a concurrent pause or checkpoint transition (e.g., a
+		// FastPath pause capturing a Publishing checkpoint on the source
+		// assignment before runtime release) so a stale Failed observation
+		// never wipes or cancels an unconsumed checkpoint.
+		if ensureStatusSuperseded(sandbox, &current) {
+			return nil
+		}
+		if sandbox.Status.Runtime.Checkpoint != nil && current.Status.Runtime.Checkpoint != nil &&
+			sandbox.Status.Runtime.Checkpoint.CheckpointID != current.Status.Runtime.Checkpoint.CheckpointID {
+			return nil
 		}
 		envelope, err := assignment.AssignmentFromAnnotation(&current)
 		if err != nil {
@@ -969,6 +988,9 @@ func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, s
 			return nil
 		}
 		before := current.DeepCopy().Status
+		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) {
+			prevPublishing = current.Status.Runtime.Checkpoint.DeepCopy()
+		}
 		orchestration.ProjectObservedStatus(&current.Status, &current, observed)
 		projectResumeFromCheckpoint(&current.Status, &current, observed)
 		current.Status.ObservedGeneration = current.Generation
@@ -982,7 +1004,10 @@ func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, s
 		persisted = true
 		return nil
 	})
-	return persisted, err
+	if err != nil || !persisted {
+		return persisted, nil, err
+	}
+	return true, prevPublishing, nil
 }
 
 func observedMatchesAssignment(sandbox *apiv1alpha2.Sandbox, envelope *assignment.AssignmentEnvelope, observed *fastletapi.SandboxStatus) bool {

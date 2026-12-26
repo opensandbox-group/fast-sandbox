@@ -233,6 +233,12 @@ const (
 type RuntimeObservation struct {
 	State   RuntimeState `json:"state"`
 	Message string       `json:"message,omitempty"`
+	// CheckpointPreserved is true when a checkpoint resume failed strictly
+	// before guest vCPUs thawed and local/volume state rolled back cleanly
+	// (e.g. cold-resume pre-launch VAULT_IMPORT failure), allowing the control
+	// plane to return the Sandbox to Paused/Publishing with its checkpoint
+	// intact for retry.
+	CheckpointPreserved bool `json:"checkpointPreserved,omitempty"`
 }
 
 type DataPlaneObservation struct {
