@@ -1366,6 +1366,10 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeStatus(
 		if current.Status.Runtime.Checkpoint == nil {
 			return nil
 		}
+		if assigned.Status.Runtime.Checkpoint != nil &&
+			current.Status.Runtime.Checkpoint.CheckpointID != assigned.Status.Runtime.Checkpoint.CheckpointID {
+			return nil
+		}
 		targetState := apiv1alpha2.RuntimePaused
 		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) {
 			targetState = apiv1alpha2.RuntimePublishing

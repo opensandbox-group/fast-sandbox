@@ -91,7 +91,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	// Step 1: Side-effect-free source resolution.
 	source, err := c.artifacts.ResolveBoot(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 2: Persist durable Preparing ownership before any side effects.
@@ -104,7 +104,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		CreatedAt: c.now().Unix(),
 	}
 	if err := c.store.Commit(ctx, record); err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 3: Prepare verified local boot inputs (and any joint root disk).

@@ -969,6 +969,17 @@ func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, s
 		if current.UID != sandbox.UID {
 			return assignment.ErrAssignmentAnnotationChanged
 		}
+		// Fence against a concurrent pause or checkpoint transition (e.g., a
+		// FastPath pause capturing a Publishing checkpoint on the source
+		// assignment before runtime release) so a stale Failed observation
+		// never wipes or cancels an unconsumed checkpoint.
+		if ensureStatusSuperseded(sandbox, &current) {
+			return nil
+		}
+		if sandbox.Status.Runtime.Checkpoint != nil && current.Status.Runtime.Checkpoint != nil &&
+			sandbox.Status.Runtime.Checkpoint.CheckpointID != current.Status.Runtime.Checkpoint.CheckpointID {
+			return nil
+		}
 		envelope, err := assignment.AssignmentFromAnnotation(&current)
 		if err != nil {
 			return err

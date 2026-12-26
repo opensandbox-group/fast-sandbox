@@ -671,10 +671,22 @@ func BenchmarkResourceCommitmentRead(b *testing.B) {
 
 type coldResumeBootRuntime struct {
 	*commitmentImageRuntime
+	deliverErr error
 }
 
 func (r *coldResumeBootRuntime) DeliverCheckpoint(ctx context.Context, _ *fastletapi.RestoreSpec) (ImageDeliveryStatus, error) {
-	return r.DeliverImage(ctx, "")
+	if !r.deliveryStarted.Swap(true) {
+		return ImageDelivering, nil
+	}
+	select {
+	case <-r.deliveryRelease:
+		if r.deliverErr != nil {
+			return ImageDelivering, r.deliverErr
+		}
+		return ImageDelivered, nil
+	case <-ctx.Done():
+		return ImageDelivering, ctx.Err()
+	}
 }
 
 func TestColdResumePreLaunchFailureSetsCheckpointPreserved(t *testing.T) {
@@ -713,5 +725,29 @@ func TestColdResumePreLaunchFailureSetsCheckpointPreserved(t *testing.T) {
 	})
 	t.Run("failed cleanup clears CheckpointPreserved=false", func(t *testing.T) {
 		runCase(t, fmt.Errorf("%w: import vault state: unknown kid", runtimecontract.ErrCheckpointPreserved), errors.New("cleanup error"), sandboxStateCreateCleanupFailed, false)
+	})
+	t.Run("DeliverCheckpoint failure before EnsureSandbox sets CheckpointPreserved=true", func(t *testing.T) {
+		runtime := newAdmissionRuntime()
+		deliveryRelease, releaseDelivery := commitmentBarrier(t)
+		driver := &coldResumeBootRuntime{
+			commitmentImageRuntime: &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease},
+			deliverErr:             errors.New("transient S3 artifact download error"),
+		}
+		m, profile := newResourceAwareAdmissionManager(t, driver, 5, "4", "12Gi")
+		req := resourceAwareRequest("cold-resume-deliver-fail", profile)
+		req.Sandbox.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/default/cold-resume-deliver-fail/manifest.json",
+			ArtifactDigest: "sha256:colddel1",
+		}
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateFailed)
+
+		resp, err := m.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		require.NotNil(t, resp.Sandbox)
+		require.Equal(t, fastletapi.RuntimeStateFailed, resp.Sandbox.Runtime.State)
+		require.True(t, resp.Sandbox.Runtime.CheckpointPreserved, "artifact delivery failure before EnsureSandbox must preserve checkpoint")
 	})
 }

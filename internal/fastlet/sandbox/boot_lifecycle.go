@@ -146,7 +146,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 	uid := metadata.Config.Identity.SandboxUID
 	deliver, ok := m.deliveryForCreate(input)
 	if !ok {
-		m.markCreateFailed(metadata, sandboxStateCreateFailed, ErrUnsupportedRuntime)
+		m.markCreateFailed(metadata, sandboxStateCreateFailed, ErrUnsupportedRuntime, metadata.Config.Desired.Restore != nil)
 		return
 	}
 	defer func() {
@@ -179,7 +179,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		if err != nil {
 			failures++
 			if failures >= imageDeliveryFailLimit {
-				m.markCreateFailed(metadata, sandboxStateCreateFailed, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err))
+				m.markCreateFailed(metadata, sandboxStateCreateFailed, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err), metadata.Config.Desired.Restore != nil)
 				return
 			}
 			if !sleepImageBootPoll(ctx, pollDelay) {
@@ -259,18 +259,14 @@ func (m *SandboxManager) failImageBoot(ctx context.Context, metadata *SandboxMet
 		checkpointPreserved = false
 		cause = fmt.Errorf("%w; cleanup failed: %w", cause, err)
 	}
-	m.markCreateFailedWithPreservation(metadata, phase, cause, checkpointPreserved)
+	m.markCreateFailed(metadata, phase, cause, checkpointPreserved)
 }
 
 // markCreateFailed reports a cold Sandbox whose background boot cannot
 // converge. The Sandbox stays managed so the Controller observes the failure,
 // and the regular delete path removes it. Only create-failed releases its
 // admission capacity; create-cleanup-failed keeps it.
-func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase string, cause error) {
-	m.markCreateFailedWithPreservation(metadata, phase, cause, false)
-}
-
-func (m *SandboxManager) markCreateFailedWithPreservation(metadata *SandboxMetadata, phase string, cause error, checkpointPreserved bool) {
+func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase string, cause error, checkpointPreserved bool) {
 	uid := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	defer m.mu.Unlock()
