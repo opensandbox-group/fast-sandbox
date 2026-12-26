@@ -289,20 +289,22 @@ type InfraComponentDiagnostic struct {
 
 // FastletStatus represents the current status of a fastlet (internal use).
 type FastletStatus struct {
-	FastletID           string           `json:"fastletId"`
-	NodeName            string           `json:"nodeName"`
-	SandboxStatuses     []SandboxStatus  `json:"sandboxStatuses"`
-	Admission           AdmissionStatus  `json:"admission"`
-	RuntimeReady        bool             `json:"runtimeReady"`
-	Recovering          bool             `json:"recovering"`
-	Draining            bool             `json:"draining"`
-	FastletPodUID       string           `json:"fastletPodUid,omitempty"`
-	RuntimeProfileHash  string           `json:"runtimeProfileHash,omitempty"`
-	ResourceProfileHash string           `json:"resourceProfileHash,omitempty"`
-	InfraRevision       string           `json:"infraRevision,omitempty"`
-	InfraReady          bool             `json:"infraReady"`
-	PreparedArtifacts   []string         `json:"preparedArtifacts,omitempty"`
-	WarmImages          []WarmImageState `json:"warmImages,omitempty"`
+	FastletID            string           `json:"fastletId"`
+	NodeName             string           `json:"nodeName"`
+	SandboxStatuses      []SandboxStatus  `json:"sandboxStatuses"`
+	Admission            AdmissionStatus  `json:"admission"`
+	RuntimeReady         bool             `json:"runtimeReady"`
+	Recovering           bool             `json:"recovering"`
+	Draining             bool             `json:"draining"`
+	FastletPodUID        string           `json:"fastletPodUid,omitempty"`
+	RuntimeProfileHash   string           `json:"runtimeProfileHash,omitempty"`
+	ResourceProfileHash  string           `json:"resourceProfileHash,omitempty"`
+	InfraRevision        string           `json:"infraRevision,omitempty"`
+	InfraReady           bool             `json:"infraReady"`
+	PreparedArtifacts    []string         `json:"preparedArtifacts,omitempty"`
+	WarmImagesGeneration int64            `json:"warmImagesGeneration,omitempty"`
+	WarmImagesRevision   string           `json:"warmImagesRevision,omitempty"`
+	WarmImages           []WarmImageState `json:"warmImages,omitempty"`
 	// Capabilities are the explicitly advertised feature capabilities of
 	// this Fastlet build (CapabilityXxx constants). The control plane gates
 	// dispatch on them: an old Fastlet reports none and must never receive
@@ -348,12 +350,22 @@ const CapabilityVolumes = "volumes"
 // reclamation requests for unassigned deleting Sandboxes.
 const CapabilityVolumeReconcile = "volumeReconcile"
 
+// CapabilityInPlaceWarmImages marks a Fastlet that accepts dynamic warm-image
+// synchronization via POST /api/v2/fastlet/warm-images without Pod recreation.
+const CapabilityInPlaceWarmImages = "inPlaceWarmImages"
+
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
 
 // ReconcileVolumePath forwards a single-claim volume orphan reconciliation
 // request from the singleton control-plane SandboxReconciler to node-local
 // NodeJanitor over /run/fast-sandbox/janitor/control.sock.
 const ReconcileVolumePath = "/api/v2/fastlet/volumes/reconcile"
+
+// SyncWarmImagesPath is the control-plane push endpoint for dynamic warmImages.
+const SyncWarmImagesPath = "/api/v2/fastlet/warm-images"
+
+// MaxWarmImages matches the SandboxPool.spec.warmImages CRD item limit.
+const MaxWarmImages = 128
 
 // HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
 const HeartbeatPath = "/api/v2/fastlet/heartbeat"
@@ -375,12 +387,31 @@ type WarmImageState struct {
 	Message string `json:"message,omitempty"`
 }
 
+// SyncWarmImagesRequest pushes the desired Pool warmImages target to an online Fastlet.
+type SyncWarmImagesRequest struct {
+	FastletPodUID      string   `json:"fastletPodUid"`
+	ExpectedCacheEpoch string   `json:"expectedCacheEpoch"`
+	PoolGeneration     int64    `json:"poolGeneration"`
+	Revision           string   `json:"revision"`
+	Images             []string `json:"images"`
+}
+
+// SyncWarmImagesResponse acknowledges the authoritative warmImages target accepted by Fastlet.
+type SyncWarmImagesResponse struct {
+	FastletPodUID  string        `json:"fastletPodUid"`
+	CacheEpoch     string        `json:"cacheEpoch"`
+	PoolGeneration int64         `json:"poolGeneration"`
+	Revision       string        `json:"revision"`
+	Error          *FastletError `json:"error,omitempty"`
+}
+
 type FastletErrorCode string
 
 const (
 	ErrorCapacityRejected   FastletErrorCode = "CapacityRejected"
 	ErrorDraining           FastletErrorCode = "Draining"
 	ErrorInProgress         FastletErrorCode = "InProgress"
+	ErrorInvalidRequest     FastletErrorCode = "InvalidRequest"
 	ErrorConflict           FastletErrorCode = "Conflict"
 	ErrorStaleGeneration    FastletErrorCode = "StaleGeneration"
 	ErrorStaleAssignment    FastletErrorCode = "StaleAssignment"
@@ -405,6 +436,9 @@ const (
 	// ErrorVolumeReconcileUnsupported reports that the Fastlet is not configured
 	// with a volumeStore + NodeJanitor control socket for volume reclamation.
 	ErrorVolumeReconcileUnsupported FastletErrorCode = "VolumeReconcileUnsupported"
+	// ErrorWarmImagesUnsupported reports that the Fastlet runtime does not
+	// provide an ArtifactCache for in-place warmImages synchronization.
+	ErrorWarmImagesUnsupported FastletErrorCode = "WarmImagesUnsupported"
 	// ErrorAuthRejected reports that the control authentication middleware
 	// rejected the request before admission: the bearer token is missing,
 	// malformed, or invalid (HTTP 401).

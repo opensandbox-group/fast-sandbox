@@ -152,6 +152,7 @@ func (s *FastletServer) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/fastlet/diagnostics/sandbox", s.handleSandboxDiagnostics)
 	mux.HandleFunc("/api/v2/fastlet/draining", s.handleSetDraining)
 	mux.HandleFunc(fastletapi.ReconcileVolumePath, s.handleReconcileVolume)
+	mux.HandleFunc(fastletapi.SyncWarmImagesPath, s.handleSyncWarmImages)
 
 	klog.InfoS("starting fastlet HTTP server", "addr", s.addr)
 	var handler http.Handler = mux
@@ -360,6 +361,16 @@ func (s *FastletServer) handleReconcileVolume(w http.ResponseWriter, r *http.Req
 	writeResponse(w, &fastletapi.ReconcileVolumeResponse{Reconciled: true}, nil)
 }
 
+func (s *FastletServer) handleSyncWarmImages(w http.ResponseWriter, r *http.Request) {
+	var req fastletapi.SyncWarmImagesRequest
+	if !decodePost(w, r, &req) {
+		return
+	}
+	_ = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{FastletPodUID: req.FastletPodUID}))
+	response, err := s.sandboxManager.SyncWarmImages(&req)
+	writeResponse(w, response, err)
+}
+
 func (s *FastletServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -432,6 +443,8 @@ func statusForFastletError(err error) int {
 		return http.StatusInternalServerError
 	}
 	switch failure.Code {
+	case fastletapi.ErrorInvalidRequest:
+		return http.StatusBadRequest
 	case fastletapi.ErrorCapacityRejected:
 		return http.StatusTooManyRequests
 	case fastletapi.ErrorInProgress:
@@ -444,7 +457,7 @@ func statusForFastletError(err error) int {
 		return http.StatusBadRequest
 	case fastletapi.ErrorVolumeInUse:
 		return http.StatusConflict
-	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported:
+	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported, fastletapi.ErrorWarmImagesUnsupported:
 		return http.StatusNotImplemented
 	case fastletapi.ErrorSnapshotInProgress:
 		return http.StatusConflict
@@ -468,12 +481,14 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	if s.volumeReconciler != nil && !slices.Contains(capabilities, fastletapi.CapabilityVolumeReconcile) {
 		capabilities = append(capabilities, fastletapi.CapabilityVolumeReconcile)
 	}
+	runtimeReady := s.sandboxManager.RuntimeReady()
+	sequence, warmImagesGeneration, warmImagesRevision, warmImageStates := s.sandboxManager.WarmImagesForHeartbeat()
 	status := fastletapi.FastletStatus{
 		FastletID:           os.Getenv("POD_NAME"),
 		NodeName:            nodeName,
 		SandboxStatuses:     sbStatuses,
 		Admission:           admission,
-		RuntimeReady:        s.sandboxManager.RuntimeReady(),
+		RuntimeReady:        runtimeReady,
 		Recovering:          recovering,
 		Draining:            draining,
 		FastletPodUID:       s.sandboxManager.FastletPodUID(),
@@ -481,7 +496,9 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 		ResourceProfileHash: s.sandboxManager.ResourceProfileHash(),
 		InfraRevision:       infraRevision,
 		InfraReady:          infraReady, PreparedArtifacts: preparedArtifacts,
-		WarmImages:             s.sandboxManager.WarmImageStates(),
+		WarmImagesGeneration:   warmImagesGeneration,
+		WarmImagesRevision:     warmImagesRevision,
+		WarmImages:             warmImageStates,
 		Capabilities:           capabilities,
 		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
 		NodeRuntimeReason:      nodeRuntimeReason,
@@ -490,7 +507,7 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	}
 	return fastletapi.HeartbeatResponse{
 		FastletStatus: status,
-		Sequence:      s.sandboxManager.NextHeartbeatSequence(),
+		Sequence:      sequence,
 		Cache:         cacheSnapshot,
 	}
 }

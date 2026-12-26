@@ -221,6 +221,13 @@ func (c *FastletClient) ReconcileVolume(ctx context.Context, fastletIP string, r
 	return postFastletJSONWithTimeout[ReconcileVolumeRequest, ReconcileVolumeResponse](c, ctx, fastletIP, ReconcileVolumePath, req, timeout)
 }
 
+func (c *FastletClient) SyncWarmImages(ctx context.Context, fastletIP string, req *SyncWarmImagesRequest) (*SyncWarmImagesResponse, error) {
+	if req != nil {
+		ctx = observability.WithIdentity(ctx, observability.Identity{FastletPodUID: req.FastletPodUID})
+	}
+	return postFastletJSON[SyncWarmImagesRequest, SyncWarmImagesResponse](c, ctx, fastletIP, SyncWarmImagesPath, req)
+}
+
 func postFastletJSON[Request any, Response any](c *FastletClient, ctx context.Context, fastletIP, path string, request *Request) (_ *Response, resultErr error) {
 	return postFastletJSONWithTimeout[Request, Response](c, ctx, fastletIP, path, request, c.timeout)
 }
@@ -393,6 +400,8 @@ func responseFastletError(response any) *FastletError {
 	case *ReconcileBindingsResponse:
 		return typed.Error
 	case *InvokeHandlerResponse:
+		return typed.Error
+	case *SyncWarmImagesResponse:
 		return typed.Error
 	case *SandboxDiagnosticsResponse:
 		return typed.Error

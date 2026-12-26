@@ -105,7 +105,11 @@ func (m *SandboxManager) SnapshotCapabilities() []string {
 
 // Capabilities lists the optional operations this Fastlet can serve.
 func (m *SandboxManager) Capabilities() []string {
-	return m.caps.Node.HeartbeatTokens()
+	tokens := m.caps.Node.HeartbeatTokens()
+	if m.caps.Cache != nil {
+		tokens = appendUniqueCapability(tokens, fastletapi.CapabilityInPlaceWarmImages)
+	}
+	return tokens
 }
 
 // HeartbeatCapabilities returns advertised capabilities gated by live optional
@@ -115,7 +119,11 @@ func (m *SandboxManager) HeartbeatCapabilities(volumeConfigured, volumeReady boo
 	if volumeConfigured && !volumeReady {
 		node.Volumes = false
 	}
-	return node.HeartbeatTokens()
+	tokens := node.HeartbeatTokens()
+	if m.caps.Cache != nil {
+		tokens = appendUniqueCapability(tokens, fastletapi.CapabilityInPlaceWarmImages)
+	}
+	return tokens
 }
 
 func (m *SandboxManager) supportsRootfsBootCreate() bool {
