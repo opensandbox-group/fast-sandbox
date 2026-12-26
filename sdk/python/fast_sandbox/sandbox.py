@@ -17,7 +17,9 @@ class Sandbox:
 
     def resolve_endpoint(self, target_port: int):
         """Resolve one raw user port."""
-        return self._client.resolve_endpoint(self.name, target_port, self.namespace)
+        return self._client.resolve_endpoint(
+            self.name, target_port, self.namespace, expected_uid=self.sandbox_uid
+        )
 
     def resolve_component(self, component_name: str):
         """Resolve one named Pool Infra Component when its route is Ready."""
@@ -25,6 +27,7 @@ class Sandbox:
             self.name,
             component_name,
             self.namespace,
+            expected_uid=self.sandbox_uid,
         )
 
     def delete(self) -> bool:

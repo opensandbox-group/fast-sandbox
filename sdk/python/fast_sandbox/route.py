@@ -38,6 +38,8 @@ class EndpointResolver:
         sandbox_name: str,
         component_name: str,
         namespace: str = "",
+        *,
+        expected_uid: str = "",
     ) -> ResolvedRoute:
         if not component_name:
             raise ValueError("component_name is required")
@@ -45,15 +47,24 @@ class EndpointResolver:
             sandbox_name,
             fastpath_pb2.EndpointTarget(component_name=component_name),
             namespace,
+            expected_uid,
         )
 
-    def resolve_port(self, sandbox_name: str, target_port: int, namespace: str = "") -> ResolvedRoute:
+    def resolve_port(
+        self,
+        sandbox_name: str,
+        target_port: int,
+        namespace: str = "",
+        *,
+        expected_uid: str = "",
+    ) -> ResolvedRoute:
         if not 0 < target_port <= 65535:
             raise ValueError("target_port must be between 1 and 65535")
         return self._resolve(
             sandbox_name,
             fastpath_pb2.EndpointTarget(port=target_port),
             namespace,
+            expected_uid,
         )
 
     def _resolve(
@@ -61,6 +72,7 @@ class EndpointResolver:
         sandbox_name: str,
         target,
         namespace: str,
+        expected_uid: str,
     ) -> ResolvedRoute:
         if not sandbox_name:
             raise ValueError("sandbox_name is required")
@@ -71,7 +83,8 @@ class EndpointResolver:
                     namespaced_name=fastpath_pb2.NamespacedName(
                         namespace=selected_namespace,
                         name=sandbox_name,
-                    )
+                    ),
+                    expected_uid=expected_uid,
                 ),
                 target=target,
                 access_mode=fastpath_pb2.CENTRAL_PROXY,
