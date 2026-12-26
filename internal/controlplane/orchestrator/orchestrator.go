@@ -400,6 +400,16 @@ func AssignmentForCandidate(candidate placement.FastletInfo, attempt, instanceGe
 	return envelope, nil
 }
 
+// AssignmentForUnassigned builds the next assignment of a persisted Sandbox that
+// has none. ClearAssignment leaves the advanced fences in status, and a new
+// assignment must not go back behind them.
+func AssignmentForUnassigned(sandbox *apiv1alpha2.Sandbox, candidate placement.FastletInfo, runtimeInstanceID string) (assignment.AssignmentEnvelope, error) {
+	attempt := sandbox.Status.Placement.Attempt + 1
+	generation := max(sandbox.Status.Runtime.Generation, apiv1alpha2.InitialInstanceGeneration)
+	routeGeneration := max(sandbox.Status.DataPlane.RouteGeneration, int64(1))
+	return AssignmentForCandidate(candidate, attempt, generation, routeGeneration, runtimeInstanceID)
+}
+
 // AssignDeclarative preserves the standalone Controller deployment mode. It
 // first honors any FastPath-written annotation, then performs Pool validation
 // and registry selection only when no durable assignment exists.
@@ -458,10 +468,7 @@ func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbo
 	if err != nil {
 		return nil, false, fmt.Errorf("generate runtime instance ID: %w", err)
 	}
-	attempt := sandbox.Status.Placement.Attempt + 1
-	generation := max(sandbox.Status.Runtime.Generation, apiv1alpha2.InitialInstanceGeneration)
-	routeGeneration := max(sandbox.Status.DataPlane.RouteGeneration, int64(1))
-	desired, err := AssignmentForCandidate(candidates[0], attempt, generation, routeGeneration, runtimeInstanceID)
+	desired, err := AssignmentForUnassigned(sandbox, candidates[0], runtimeInstanceID)
 	if err != nil {
 		return nil, false, err
 	}
