@@ -78,3 +78,79 @@ func preserveDownloadAccessACL(staged, destination int) error {
 	}
 	return unix.Fsetxattr(staged, access, acl[:n], 0)
 }
+
+const downloadSELinux = "security.selinux"
+
+type downloadLabelOps struct {
+	get func(int, string, []byte) (int, error)
+	set func(int, string, []byte, int) error
+}
+
+func (dst *downloadDestination) preserveLabel(staged int) error {
+	ops := downloadLabelOps{get: unix.Fgetxattr, set: unix.Fsetxattr}
+	return ops.preserve(dst, staged)
+}
+
+// Keep unsupported filesystems distinct from files with no label. An
+// unavailable label must never cause us to remove a staging restriction.
+type downloadLabel struct {
+	value       string
+	unsupported bool
+}
+
+func (ops downloadLabelOps) read(fd int) (downloadLabel, error) {
+	size, err := ops.get(fd, downloadSELinux, nil)
+	switch {
+	case errors.Is(err, unix.ENOTSUP):
+		return downloadLabel{unsupported: true}, nil
+	case errors.Is(err, unix.ENODATA):
+		return downloadLabel{}, nil
+	case err != nil:
+		return downloadLabel{}, err
+	case size == 0:
+		return downloadLabel{}, errors.New("empty SELinux label")
+	}
+	buf := make([]byte, size)
+	n, err := ops.get(fd, downloadSELinux, buf)
+	if err != nil {
+		return downloadLabel{}, err
+	}
+	if n != size {
+		return downloadLabel{}, errors.New("SELinux label changed while reading")
+	}
+	return downloadLabel{value: string(buf)}, nil
+}
+
+func (ops downloadLabelOps) preserve(dst *downloadDestination, staged int) error {
+	want, err := ops.read(dst.fd)
+	if err != nil {
+		return err
+	}
+	got, err := ops.read(staged)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		if want.value == "" || got.unsupported {
+			return errors.New("cannot preserve SELinux label")
+		}
+		if err := ops.set(staged, downloadSELinux, []byte(want.value), 0); err != nil {
+			return fmt.Errorf("set staged SELinux label: %w", err)
+		}
+	}
+	// Verify both pinned descriptors before writing and again before close.
+	original := dst.fd
+	dst.verifyLabel = func() error {
+		for _, fd := range []int{original, staged} {
+			current, err := ops.read(fd)
+			if err != nil {
+				return err
+			}
+			if current != want {
+				return errors.New("download SELinux label does not match destination")
+			}
+		}
+		return nil
+	}
+	return dst.verifyLabel()
+}

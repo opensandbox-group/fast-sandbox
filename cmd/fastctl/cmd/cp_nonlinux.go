@@ -11,6 +11,10 @@ import (
 
 const downloadDirFlags = unix.O_RDONLY
 
+func (*downloadDestination) preserveLabel(int) error {
+	return nil
+}
+
 func restoreDownloadAccess(dir int, mode uint32) error {
 	return unix.Fchmod(dir, mode)
 }

@@ -88,12 +88,21 @@ func stageDownload(download io.Reader, parent, name string) error {
 	if _, err := io.Copy(out, download); err != nil {
 		return err
 	}
+	if dst.verifyLabel != nil {
+		if err := dst.verifyLabel(); err != nil {
+			return fmt.Errorf("verify access for %q: %w", name, err)
+		}
+	}
 	if err := out.Close(); err != nil {
 		return err
 	}
 	if !sameDownloadEntry(pfd, temp, &dir) || !sameDownloadEntry(dfd, stagedName, &staged) {
 		return fmt.Errorf("download staging entry changed")
 	}
+	return dst.publish(dfd, pfd, name)
+}
+
+func (dst *downloadDestination) publish(dfd, pfd int, name string) error {
 	if dst.fd < 0 {
 		return publishNewDownload(dfd, pfd, name)
 	}
@@ -141,8 +150,9 @@ func createStagedDownload(parent, dir int, mode uint32) (*os.File, error) {
 }
 
 type downloadDestination struct {
-	fd   int // -1 if the name was absent before the transfer.
-	stat unix.Stat_t
+	fd          int // -1 if the name was absent before the transfer.
+	stat        unix.Stat_t
+	verifyLabel func() error
 }
 
 func openDownloadDestination(parent int, name string) (downloadDestination, error) {
@@ -183,5 +193,8 @@ func (dst *downloadDestination) applyMetadata(out *os.File, staged *unix.Stat_t)
 	if err := preserveDownloadAccessACL(int(out.Fd()), dst.fd); err != nil {
 		return err
 	}
-	return out.Chmod(os.FileMode(existing.Mode & 0o777))
+	if err := out.Chmod(os.FileMode(existing.Mode & 0o777)); err != nil {
+		return err
+	}
+	return dst.preserveLabel(int(out.Fd()))
 }

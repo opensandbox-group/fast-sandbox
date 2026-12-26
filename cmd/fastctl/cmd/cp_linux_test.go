@@ -10,6 +10,75 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDownloadSELinuxLabel(t *testing.T) {
+	const original, staged = 1, 2
+	const label = "test-context\x00"
+	for _, scenario := range []string{"copy", "matching", "absent", "unsupported", "read denied", "set denied", "ignored", "unlabeled target"} {
+		t.Run(scenario, func(t *testing.T) {
+			labels := map[int]string{original: label, staged: "initial\x00"}
+			switch scenario {
+			case "matching":
+				labels[staged] = label
+			case "absent":
+				labels = nil
+			case "unlabeled target":
+				delete(labels, original)
+			}
+			ops := downloadLabelOps{
+				get: func(fd int, key string, buf []byte) (int, error) {
+					require.Equal(t, "security.selinux", key)
+					switch scenario {
+					case "read denied":
+						return 0, unix.EACCES
+					case "unsupported":
+						return 0, unix.ENOTSUP
+					}
+					value, ok := labels[fd]
+					if !ok {
+						return 0, unix.ENODATA
+					}
+					copy(buf, value)
+					return len(value), nil
+				},
+				set: func(fd int, key string, value []byte, flags int) error {
+					require.Equal(t, staged, fd)
+					require.Equal(t, "security.selinux", key)
+					require.Equal(t, label, string(value))
+					require.Zero(t, flags)
+					switch scenario {
+					case "copy":
+						labels[staged] = string(value)
+					case "ignored":
+					case "set denied":
+						return unix.EPERM
+					default:
+						t.Fatal("unexpected relabel")
+					}
+					return nil
+				},
+			}
+			dst := downloadDestination{fd: original}
+			err := ops.preserve(&dst, staged)
+			switch scenario {
+			case "copy", "matching":
+				require.NoError(t, err)
+				require.Equal(t, label, labels[staged])
+				require.NoError(t, dst.verifyLabel())
+				for _, fd := range []int{original, staged} {
+					labels[fd] = "changed"
+					require.Error(t, dst.verifyLabel())
+					labels[fd] = label
+				}
+			case "absent", "unsupported":
+				require.NoError(t, err)
+				require.NoError(t, dst.verifyLabel())
+			default:
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
 func TestDownloadNoReplaceFallback(t *testing.T) {
 	for _, cause := range []error{unix.ENOSYS, unix.EINVAL, unix.EOPNOTSUPP} {
 		t.Run(cause.Error(), func(t *testing.T) {
