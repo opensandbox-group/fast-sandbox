@@ -1917,7 +1917,7 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 	oldPod = getFastletPod(t, k8sClient, "fastlet-a")
 	newPod = getFastletPod(t, k8sClient, "fastlet-b")
 	sandboxes := []apiv1alpha2.Sandbox{assignedSandbox("sandbox-a", "fastlet-a", "pod-a")}
-	plan := reconciler.planSlotBasedUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, sandboxes, false)
+	plan := reconciler.planSlotBasedUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, poolDemand{sandboxes: sandboxes}, false)
 	require.True(t, plan.waiting)
 	require.Nil(t, plan.replacement)
 
@@ -1927,7 +1927,7 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 		PodReady: true, RuntimeReady: true, InfraReady: true, LastHeartbeat: time.Now(),
 		Admission: fastletapi.AdmissionStatus{Capacity: 1},
 	})
-	plan = reconciler.planSlotBasedUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, sandboxes, false)
+	plan = reconciler.planSlotBasedUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, poolDemand{sandboxes: sandboxes}, false)
 	require.True(t, plan.publishRevision)
 	require.NotNil(t, plan.replacement)
 	require.Equal(t, oldPod.UID, plan.replacement.UID)

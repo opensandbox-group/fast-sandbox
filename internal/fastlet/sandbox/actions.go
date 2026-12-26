@@ -318,13 +318,24 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 	m.signalReadinessChangedLocked()
 }
 
+func (m *SandboxManager) supportsLiveTerminalFailure() bool {
+	if m.caps.TerminalFailure == nil {
+		return false
+	}
+	if capability, ok := m.caps.TerminalFailure.(interface{ SupportsLiveTerminalFailure() bool }); ok {
+		return capability.SupportsLiveTerminalFailure()
+	}
+	return true
+}
+
 // handleActionTerminalFailure tears down a Sandbox when an exec Action Handler
 // with failurePolicy=FailSandbox fails terminally, waking any synchronous
 // CreateSandbox waiter immediately with the failure reason.
 func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachment fastletaction.Attachment, handlerName, message string) {
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxUID]
-	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeLiveRecoveryPhase(metadata.Phase) {
+	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeLiveRecoveryPhase(metadata.Phase) ||
+		m.terminalFailureWorkers[sandboxUID] == metadata {
 		m.mu.Unlock()
 		return
 	}
@@ -337,12 +348,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 	m.runtimeMessages[sandboxUID] = message
 	metadata.ActionTerminalFailed = true
 	m.recordDiagnosticLocked(sandboxUID, "error", "action", "fail-sandbox", fmt.Sprintf("handler %s triggered FailSandbox: %s", handlerName, message))
-	supportsDurableFailure := m.caps.TerminalFailure != nil
-	if !supportsDurableFailure {
-		if m.terminalFailureWorkers[sandboxUID] == metadata {
-			m.mu.Unlock()
-			return
-		}
+	if !m.supportsLiveTerminalFailure() {
 		m.terminalFailureWorkers[sandboxUID] = metadata
 		m.cancelDataPlaneReconcileLocked(metadata)
 		// Retain slot and resource commitment until action retirement,

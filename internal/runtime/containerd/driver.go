@@ -2,10 +2,14 @@ package containerd
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -107,7 +111,12 @@ func openContainerdClient(socketPath, containerdNamespace string) (*containerd.C
 }
 
 func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput, allocation fastletapi.RuntimeAllocation) (_ *SandboxMetadata, resultErr error) {
-	config := &input.Sandbox
+	if err := r.validateGPUAllocation(input, allocation); err != nil {
+		return nil, err
+	}
+	config := input.Sandbox
+	// RouteGeneration is 1-based; normalize omitted/zero values to 1 so persisted labels and identity checks match.
+	config.Identity.RouteGeneration = max(1, config.Identity.RouteGeneration)
 	identity := config.Identity
 	spec := config.Desired
 	network := allocation.Network
@@ -134,7 +143,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 
 	containerID := identity.SandboxUID
 	specContext, finishSpec := startContainerdCreateStage(ctx, string(r.runtimeName), "spec")
-	specOpts, infraInstance, err := r.prepareSpecOpts(specContext, config, allocation, image)
+	specOpts, infraInstance, err := r.prepareSpecOpts(specContext, &config, allocation, image)
 	finishSpec(err)
 	if err != nil {
 		return nil, fmt.Errorf("invalid sandbox resource profile: %w", err)
@@ -143,13 +152,13 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	if infraInstance != nil {
 		defer func() {
 			if !created {
-				if removeErr := r.infraMgr.RemoveInstance(config); removeErr != nil {
+				if removeErr := r.infraMgr.RemoveInstance(&config); removeErr != nil {
 					logger.V(2).Info("infra instance removal on failed create leaked resources", "err", removeErr)
 				}
 			}
 		}()
 	}
-	labels := r.prepareLabels(config, allocation)
+	labels := r.prepareLabels(&config, allocation)
 
 	createStart := time.Now()
 
@@ -159,7 +168,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 		containerID,
 		instrumentContainerOption(string(r.runtimeName), "container_image_opt", containerd.WithImage(image)),
 		instrumentContainerOption(string(r.runtimeName), "container_snapshotter_opt", containerd.WithSnapshotter(r.snapshotter())),
-		instrumentContainerOption(string(r.runtimeName), "snapshot_prepare_opt", containerd.WithNewSnapshot(snapShotName(containerID), image)),
+		instrumentContainerOption(string(r.runtimeName), "snapshot_prepare_opt", containerd.WithNewSnapshot(sandboxSnapshotName(containerID, &config.Identity, allocation.GPU != nil), image)),
 		instrumentContainerOption(string(r.runtimeName), "container_runtime_opt", containerd.WithRuntime(r.config.Handler, r.getRuntimeOptions())),
 		instrumentContainerOption(string(r.runtimeName), "spec_generate_opt", containerd.WithNewSpec(specOpts...)),
 		instrumentContainerOption(string(r.runtimeName), "container_labels_opt", containerd.WithContainerLabels(labels)),
@@ -192,7 +201,9 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	if r.config.NeedsTTY {
 		cioOpts = append(cioOpts, cio.WithTerminal)
 	}
-	cioOpts = append(cioOpts, cio.WithStreams(nil, logFile, logFile))
+	// Fastlet and the host shim must see the same FIFO paths. The runtime
+	// plan mounts the socket directory, and Janitor also looks there.
+	cioOpts = append(cioOpts, cio.WithFIFODir(filepath.Join(filepath.Dir(r.socketPath), "fifo")), cio.WithStreams(nil, logFile, logFile))
 
 	var taskOpts []containerd.NewTaskOpts
 	if r.config.RuntimePath != "" {
@@ -205,40 +216,13 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 		taskOpts = append(taskOpts, containerd.WithShimCgroup(r.podCgroup.ShimPath()))
 	}
 
-	taskCreateStarted := time.Now()
-	taskContext, finishTaskCreate := startContainerdCreateStage(ctx, string(r.runtimeName), "task_create")
-	ioCreator := cio.NewCreator(cioOpts...)
-	instrumentedIOCreator := func(id string) (cio.IO, error) {
-		_, finishIO := startContainerdCreateStage(taskContext, string(r.runtimeName), "task_io")
-		taskIO, createErr := ioCreator(id)
-		finishIO(createErr)
-		return taskIO, createErr
-	}
-	task, err := container.NewTask(taskContext, instrumentedIOCreator, taskOpts...)
-	finishTaskCreate(err)
+	task, taskCreateDuration, taskStartDuration, err := r.createAndStartContainerTask(
+		ctx, logger, container, cio.NewCreator(cioOpts...), taskOpts, logFile, logPath, allocation.GPU != nil,
+	)
 	if err != nil {
-		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
-		logFile.Close()
-		rollbackFailedContainerTask(ctx, container, nil)
-		return nil, fmt.Errorf("failed to create task: %w", err)
-	}
-	taskCreateDuration := time.Since(taskCreateStarted)
-
-	taskStartStarted := time.Now()
-	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
-	err = ctx.Err()
-	if err == nil {
-		err = task.Start(taskStartContext)
-	}
-	finishTaskStart(err)
-	if err != nil {
-		logger.Error(err, "Failed to start containerd task")
-		logFile.Close()
-		rollbackFailedContainerTask(ctx, container, task)
-		return nil, fmt.Errorf("failed to start task: %w", err)
+		return nil, err
 	}
 	userProcessStartedAt, userProcessStartSource := userProcessStartAfterTaskStart(infraInstance, time.Now())
-	taskStartDuration := time.Since(taskStartStarted)
 
 	totalDuration := time.Since(totalStart)
 
@@ -255,7 +239,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	)
 
 	metadata := &SandboxMetadata{
-		Config:                 *config,
+		Config:                 config,
 		Allocation:             allocation,
 		ContainerID:            containerID,
 		Phase:                  "running",
@@ -270,6 +254,58 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	created = true
 	logger.Info("sandbox created successfully", "pid", task.Pid())
 	return metadata, nil
+}
+
+func (r *BackendRuntime) createAndStartContainerTask(
+	ctx context.Context,
+	logger klog.Logger,
+	container containerd.Container,
+	ioCreator cio.Creator,
+	taskOpts []containerd.NewTaskOpts,
+	logFile io.Closer,
+	logPath string,
+	hasGPU bool,
+) (containerd.Task, time.Duration, time.Duration, error) {
+	taskCreateStarted := time.Now()
+	taskCreateCtx := ctx
+	cancelTaskCreate := func() {}
+	if hasGPU && ctx.Err() == nil {
+		// An interrupted runc create can leave an init process without a task handle.
+		taskCreateCtx, cancelTaskCreate = context.WithTimeout(context.WithoutCancel(ctx), defaultOperationTimeout)
+	}
+	taskContext, finishTaskCreate := startContainerdCreateStage(taskCreateCtx, string(r.runtimeName), "task_create")
+	instrumentedIOCreator := func(id string) (cio.IO, error) {
+		_, finishIO := startContainerdCreateStage(taskContext, string(r.runtimeName), "task_io")
+		taskIO, createErr := ioCreator(id)
+		finishIO(createErr)
+		return taskIO, createErr
+	}
+	task, err := container.NewTask(taskContext, instrumentedIOCreator, taskOpts...)
+	cancelTaskCreate()
+	finishTaskCreate(err)
+	if err != nil {
+		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
+		logFile.Close()
+		rollbackFailedContainerTask(ctx, container, nil)
+		return nil, 0, 0, fmt.Errorf("failed to create task: %w", err)
+	}
+	taskCreateDuration := time.Since(taskCreateStarted)
+
+	logger.Info("starting containerd task", "pid", task.Pid())
+	taskStartStarted := time.Now()
+	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
+	err = ctx.Err()
+	if err == nil {
+		err = task.Start(taskStartContext)
+	}
+	finishTaskStart(err)
+	if err != nil {
+		logger.Error(err, "Failed to start containerd task")
+		rollbackFailedContainerTask(ctx, container, task)
+		logFile.Close()
+		return nil, 0, 0, fmt.Errorf("failed to start task: %w", err)
+	}
+	return task, taskCreateDuration, time.Since(taskStartStarted), nil
 }
 
 func rollbackFailedContainerTask(ctx context.Context, container containerd.Container, task containerd.Task) {
@@ -314,28 +350,13 @@ func (r *BackendRuntime) ensureSandboxMetadata(ctx context.Context, input *fastl
 	}
 	finishInspect(inspectErr)
 	if err == nil {
-		existingIdentity := existing.Config.Identity
-		runtimecontract.NormalizeLegacyIdentity(&existingIdentity)
-		if runtimecontract.SameRuntimeIdentity(existingIdentity, identity) {
-			if err := validateExistingRuntimeProfile(existing, config); err != nil {
-				return nil, false, err
-			}
-			if err := r.ensureOwnerAnchor(existing); err != nil {
-				return nil, false, err
-			}
+		reuse, checkErr := r.checkExistingSandboxForEnsure(ctx, input, existing)
+		if checkErr != nil {
+			return nil, false, checkErr
+		}
+		if reuse {
 			existing.UserProcessStartSource = fastletapi.UserProcessStartExistingRuntime
 			return existing, taskAbsent, nil
-		}
-		klog.FromContext(ctx).Info("replacing stale Sandbox runtime owned by a previous instance",
-			"sandboxUID", identity.SandboxUID,
-			"existingFastletPodUID", existing.Config.Identity.FastletPodUID,
-			"requestedFastletPodUID", identity.FastletPodUID,
-			"existingInstanceGeneration", existing.Config.Identity.InstanceGeneration,
-			"existingAssignmentAttempt", existing.Config.Identity.AssignmentAttempt,
-			"requestedInstanceGeneration", identity.InstanceGeneration,
-			"requestedAssignmentAttempt", identity.AssignmentAttempt)
-		if err := r.deleteSandboxLocked(ctx, identity.SandboxUID); err != nil {
-			return nil, false, fmt.Errorf("replace stale Sandbox runtime: %w", err)
 		}
 		err = ErrSandboxNotFound
 	}
@@ -346,7 +367,62 @@ func (r *BackendRuntime) ensureSandboxMetadata(ctx context.Context, input *fastl
 	return metadata, false, err
 }
 
-// createAnchoredSandbox acquires the network slot and creates the container
+func (r *BackendRuntime) checkExistingSandboxForEnsure(ctx context.Context, input *fastletapi.EnsureSandboxInput, existing *SandboxMetadata) (bool, error) {
+	config := &input.Sandbox
+	identity := config.Identity
+	existingIdentity := existing.Config.Identity
+	if existing.Allocation.GPU == nil {
+		runtimecontract.NormalizeLegacyIdentity(&existingIdentity)
+	}
+	requestedIdentity := identity
+	requestedIdentity.RouteGeneration = max(1, requestedIdentity.RouteGeneration)
+	if runtimecontract.SameRuntimeIdentity(existingIdentity, requestedIdentity) {
+		// Created means the container never started user code and must be recovered or deleted before reuse.
+		if existing.Allocation.GPU != nil && existing.Phase == string(containerd.Created) {
+			return false, errors.New("GPU runtime task was created but never started")
+		}
+		if existing.Phase == gpuFailedPhase {
+			return false, fmt.Errorf("%w: failed GPU runtime must be deleted before recreation", runtimecontract.ErrInvalidConfig)
+		}
+		if err := r.validateGPUAllocation(input, existing.Allocation); err != nil {
+			return false, err
+		}
+		if err := validateExistingRuntimeProfile(existing, config); err != nil {
+			return false, err
+		}
+		if err := r.ensureOwnerAnchor(existing); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if existing.Config.Identity.FastletPodUID != r.fastletPodUID {
+		if existing.Allocation.GPU != nil {
+			return false, errors.New("cannot replace another Fastlet's GPU runtime")
+		}
+		if !earlierRuntimeAttempt(existing.Config.Identity, requestedIdentity) {
+			return false, errors.New("cannot replace another Fastlet's runtime without a newer Sandbox assignment")
+		}
+	}
+	klog.FromContext(ctx).Info("replacing stale Sandbox runtime owned by a previous instance",
+		"sandboxUID", identity.SandboxUID,
+		"existingFastletPodUID", existing.Config.Identity.FastletPodUID,
+		"requestedFastletPodUID", identity.FastletPodUID,
+		"existingInstanceGeneration", existing.Config.Identity.InstanceGeneration,
+		"existingAssignmentAttempt", existing.Config.Identity.AssignmentAttempt,
+		"requestedInstanceGeneration", identity.InstanceGeneration,
+		"requestedAssignmentAttempt", identity.AssignmentAttempt)
+	if err := r.deleteSandboxLocked(ctx, identity.SandboxUID); err != nil {
+		return false, fmt.Errorf("replace stale Sandbox runtime: %w", err)
+	}
+	return false, nil
+}
+
+func earlierRuntimeAttempt(previous, requested fastletapi.SandboxIdentity) bool {
+	return previous.InstanceGeneration < requested.InstanceGeneration ||
+		(previous.InstanceGeneration == requested.InstanceGeneration && previous.AssignmentAttempt < requested.AssignmentAttempt)
+}
+
+// createAnchoredSandbox acquires the GPU/network resources and creates the container
 // only after the owner anchor is durably committed. The caller holds the
 // Sandbox UID lifecycle lock. Every failure after the anchor was written
 // converges through the shared teardown so no acquired resource outlives an
@@ -354,6 +430,7 @@ func (r *BackendRuntime) ensureSandboxMetadata(ctx context.Context, input *fastl
 func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	config := &input.Sandbox
 	identity := config.Identity
+	identity.RouteGeneration = max(1, identity.RouteGeneration)
 	store := r.anchorStore()
 	// A retained anchor records an unfinished teardown of this UID (an
 	// interrupted delete or a failed create whose cleanup did not converge).
@@ -365,6 +442,11 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 	if err := r.convergeRetainedAnchorLocked(ctx, identity.SandboxUID); err != nil {
 		return nil, err
 	}
+	if r.gpuManager != nil {
+		if err := r.reclaimStaleGPULease(ctx, identity); err != nil {
+			return nil, err
+		}
+	}
 	// The Creating anchor precedes slot acquisition: acquiring a slot is the
 	// first external side effect, and a crash after it must still record the
 	// owner of the bound slot.
@@ -373,6 +455,13 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 	}
 
 	var allocation fastletapi.RuntimeAllocation
+	if r.gpuManager != nil {
+		gpuAllocation, err := r.gpuManager.Acquire(identity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("reserve GPU: %w", err), r.removeOwnerAnchorBestEffort(identity.SandboxUID))
+		}
+		allocation.GPU = gpuAllocation
+	}
 	var owner fastletnetwork.Owner
 	if r.networkManager != nil {
 		owner = r.networkOwner(config)
@@ -380,18 +469,26 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 		slot, acquireErr := r.networkManager.Acquire(networkContext, owner)
 		finishNetwork(acquireErr)
 		if acquireErr != nil {
+			var cleanupErr error
+			if allocation.GPU != nil {
+				cleanupErr = r.releaseFailedCreateGPU(ctx, identity, allocation.GPU)
+			}
 			return nil, errors.Join(
 				fmt.Errorf("%w: %w", ErrNetworkUnavailable, acquireErr),
+				cleanupErr,
 				r.removeOwnerAnchorBestEffort(identity.SandboxUID),
 			)
 		}
-		allocation = allocationFromSlot(slot)
+		allocation.Network = allocationFromSlot(slot).Network
 	}
 	if err := store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 		Identity: identity, Allocation: allocation,
 	}); err != nil {
-		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), r.teardownFailedCreateLocked(ctx, identity, owner))
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+		defer cancel()
+		teardownErr := r.teardownSandboxLocked(cleanupCtx, &sandboxTeardown{sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner})
+		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), teardownErr)
 	}
 	hooks := runtimecontract.CreateHooksFromContext(ctx)
 	networkNotified := false
@@ -402,25 +499,19 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 
 	metadata, createErr := r.createSandbox(ctx, input, allocation)
 	if createErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+		defer cancel()
 		if networkNotified && hooks.BeforeNetworkRelease != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			retireErr := hooks.BeforeNetworkRelease(cleanupCtx)
-			cancel()
-			if retireErr != nil {
+			if retireErr := hooks.BeforeNetworkRelease(cleanupCtx); retireErr != nil {
 				return nil, errors.Join(createErr, retireErr)
 			}
 		}
-		return nil, errors.Join(createErr, r.teardownFailedCreateLocked(ctx, identity, owner))
+		teardownErr := r.teardownSandboxLocked(cleanupCtx, &sandboxTeardown{
+			sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
+		})
+		return nil, errors.Join(createErr, teardownErr)
 	}
 	return metadata, nil
-}
-
-func (r *BackendRuntime) teardownFailedCreateLocked(ctx context.Context, identity fastletapi.SandboxIdentity, owner fastletnetwork.Owner) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
-	defer cancel()
-	return r.teardownSandboxLocked(cleanupCtx, &sandboxTeardown{
-		sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
-	})
 }
 
 // ensureOwnerAnchor aligns the durable owner anchor with an already-created
@@ -439,7 +530,7 @@ func (r *BackendRuntime) ensureOwnerAnchor(existing *SandboxMetadata) error {
 		return fmt.Errorf("sandbox %q has a pending teardown owner anchor; the recorded delete must converge first", identity.SandboxUID)
 	}
 	if anchor != nil && anchor.Phase == ownerAnchorPhaseActive &&
-		sameAnchorAttempt(anchor.Identity, identity) && anchor.Allocation == existing.Allocation {
+		sameAnchorAttempt(anchor.Identity, identity) && reflect.DeepEqual(anchor.Allocation, existing.Allocation) {
 		return nil
 	}
 	if err := store.save(&ownerAnchor{
@@ -555,6 +646,7 @@ func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi
 	specOpts := []oci.SpecOpts{
 		oci.WithImageConfig(image),
 		oci.WithEnv(envMapToSlice(spec.Env)),
+		withNVIDIAEnvBaseline(),
 	}
 	if len(originalArgs) > 0 {
 		specOpts = append(specOpts, oci.WithProcessArgs(originalArgs...))
@@ -589,6 +681,11 @@ func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi
 	if len(mounts) > 0 {
 		specOpts = append(specOpts, oci.WithMounts(mounts))
 	}
+	if allocation.GPU != nil {
+		// Apply CDI edits before withSandboxInit zeroes spec.Process.User so device
+		// nodes inherit the image UID/GID and CDI AdditionalGIDs flow to the child.
+		specOpts = append(specOpts, gpuSpecOpt(allocation.GPU))
+	}
 	if infraInstance != nil && infraInstance.WrapperRequired {
 		specOpts = append(specOpts, withSandboxInit())
 	}
@@ -597,6 +694,27 @@ func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi
 	specOpts = append(specOpts, oci.WithLinuxNamespace(networkNamespace))
 
 	return specOpts, infraInstance, nil
+}
+
+// withNVIDIAEnvBaseline clears legacy nvidia-container-runtime env controls so
+// CUDA images and tenant env vars cannot expose host GPUs; GPU Sandboxes
+// receive only their leased devices via CDI.
+func withNVIDIAEnvBaseline() oci.SpecOpts {
+	return func(_ context.Context, _ oci.Client, _ *containers.Container, spec *oci.Spec) error {
+		if spec.Process == nil {
+			spec.Process = &specs.Process{}
+		}
+		filtered := make([]string, 0, len(spec.Process.Env)+1)
+		for _, entry := range spec.Process.Env {
+			key, _, _ := strings.Cut(entry, "=")
+			if key == "NVIDIA_VISIBLE_DEVICES" || key == "NVIDIA_DRIVER_CAPABILITIES" {
+				continue
+			}
+			filtered = append(filtered, entry)
+		}
+		spec.Process.Env = append(filtered, "NVIDIA_VISIBLE_DEVICES=void")
+		return nil
+	}
 }
 
 func (r *BackendRuntime) sandboxCgroupSpecOpt(sandboxID string) (oci.SpecOpts, error) {
@@ -674,7 +792,7 @@ func sandboxResourceSpecOpts(config *fastletapi.SandboxRuntimeLimits) ([]oci.Spe
 	return opts, nil
 }
 
-func (r *BackendRuntime) getRuntimeOptions() *runtimeoptions.Options {
+func (r *BackendRuntime) getRuntimeOptions() any {
 	// If OptionsType is set, include TypeUrl (required for gVisor)
 	if r.config.OptionsType != "" {
 		return &runtimeoptions.Options{
@@ -697,10 +815,6 @@ func (r *BackendRuntime) prepareLabels(config *fastletapi.RuntimeSandboxConfig, 
 	spec := config.Desired
 	limits := config.Limits
 	network := allocation.Network
-	routeGeneration := identity.RouteGeneration
-	if routeGeneration <= 0 {
-		routeGeneration = 1
-	}
 	labels := map[string]string{
 		"fast-sandbox.io/managed":               "true",
 		"fast-sandbox.io/fastlet-name":          r.fastletPodName,
@@ -718,12 +832,16 @@ func (r *BackendRuntime) prepareLabels(config *fastletapi.RuntimeSandboxConfig, 
 		"fast-sandbox.io/instance-generation":   strconv.FormatInt(identity.InstanceGeneration, 10),
 		"fast-sandbox.io/runtime-instance-id":   identity.RuntimeInstanceID,
 		"fast-sandbox.io/assignment-attempt":    strconv.FormatInt(identity.AssignmentAttempt, 10),
-		"fast-sandbox.io/route-generation":      strconv.FormatInt(routeGeneration, 10),
+		"fast-sandbox.io/route-generation":      strconv.FormatInt(max(1, identity.RouteGeneration), 10),
 		"fast-sandbox.io/network-slot-id":       network.SlotID,
 		"fast-sandbox.io/network-netns-path":    network.NamespacePath,
 		"fast-sandbox.io/network-ip":            network.IP,
 		"fast-sandbox.io/network-gateway":       network.Gateway,
 		"fast-sandbox.io/network-dns-path":      network.DNSPath,
+	}
+	if allocation.GPU != nil {
+		encoded, _ := json.Marshal(allocation.GPU.Devices)
+		labels["fast-sandbox.io/gpu-devices"] = string(encoded)
 	}
 	if network.PrivateCIDR != "" {
 		labels["fast-sandbox.io/network-private-cidr"] = network.PrivateCIDR
@@ -775,7 +893,7 @@ func (r *BackendRuntime) loadSandboxMetadata(ctx context.Context, sandboxID stri
 		}
 		return nil, fmt.Errorf("read sandbox container %q metadata: %w", sandboxID, err)
 	}
-	return sandboxMetadataFromInfo(sandboxID, info), nil
+	return sandboxMetadataFromInfo(sandboxID, info)
 }
 
 func (r *BackendRuntime) ensureResidualProcessAbsent(ctx context.Context, sandboxID string) error {
@@ -826,7 +944,13 @@ func (r *BackendRuntime) inspectSandboxByID(ctx context.Context, sandboxID strin
 // containerd objects. Any failed task observation is an error so callers
 // never mistake an unreadable live sandbox for an exited one.
 func inspectSandboxContainer(ctx context.Context, container containerd.Container, info containers.Container) (*SandboxMetadata, bool, error) {
-	metadata := sandboxMetadataFromInfo(container.ID(), info)
+	metadata, err := sandboxMetadataFromInfo(container.ID(), info)
+	if err != nil {
+		return nil, false, err
+	}
+	if metadata.Phase == gpuFailedPhase {
+		return metadata, false, nil
+	}
 	task, err := container.Task(ctx, nil)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
@@ -848,7 +972,7 @@ func inspectSandboxContainer(ctx context.Context, container containerd.Container
 	return metadata, false, nil
 }
 
-func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *SandboxMetadata {
+func sandboxMetadataFromInfo(sandboxID string, info containers.Container) (*SandboxMetadata, error) {
 	metadata := &SandboxMetadata{
 		Config: fastletapi.RuntimeSandboxConfig{
 			Desired: fastletapi.SandboxDesiredSpec{
@@ -860,11 +984,7 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 			Limits: fastletapi.SandboxRuntimeLimits{
 				CPU: info.Labels["fast-sandbox.io/resource-cpu"], Memory: info.Labels["fast-sandbox.io/resource-memory"],
 			},
-			Identity: fastletapi.SandboxIdentity{
-				SandboxUID: sandboxID, Namespace: info.Labels["fast-sandbox.io/sandbox-namespace"],
-				Name: info.Labels["fast-sandbox.io/sandbox-name"], FastletPodUID: info.Labels["fast-sandbox.io/fastlet-uid"],
-				RuntimeInstanceID: info.Labels["fast-sandbox.io/runtime-instance-id"],
-			},
+			Identity: containerdRuntimeIdentity(sandboxID, info.Labels),
 		},
 		Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{
 			SlotID: info.Labels["fast-sandbox.io/network-slot-id"], NamespacePath: info.Labels["fast-sandbox.io/network-netns-path"],
@@ -876,22 +996,44 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 		CreatedAt:   info.CreatedAt.Unix(),
 		Phase:       "stopped",
 	}
+	if raw := info.Labels["fast-sandbox.io/gpu-devices"]; raw != "" {
+		var devices []string
+		if err := json.Unmarshal([]byte(raw), &devices); err != nil {
+			return nil, fmt.Errorf("invalid GPU allocation label: %w", err)
+		}
+		metadata.Allocation.GPU = &fastletapi.GPUAllocation{Devices: devices}
+	}
 	metadata.Config.Limits.PIDs, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/resource-pids"], 10, 64)
-	metadata.Config.Identity.InstanceGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/instance-generation"], 10, 64)
-	metadata.Config.Identity.AssignmentAttempt, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/assignment-attempt"], 10, 64)
-	metadata.Config.Identity.RouteGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/route-generation"], 10, 64)
-	return metadata
+	if message := info.Labels[gpuFailureLabel]; metadata.Allocation.GPU != nil && message != "" {
+		metadata.Phase, metadata.RuntimeMessage = gpuFailedPhase, message
+	}
+	return metadata, nil
 }
 
-// recoverRuntimeResources reconciles the network slot pool against the
-// complete runtime inventory and the persisted owner anchors. Anchor evidence
-// is read fail-closed: one unreadable or corrupt record aborts recovery
+func containerdRuntimeIdentity(sandboxID string, labels map[string]string) fastletapi.SandboxIdentity {
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: sandboxID, Namespace: labels["fast-sandbox.io/sandbox-namespace"],
+		Name: labels["fast-sandbox.io/sandbox-name"], FastletPodUID: labels["fast-sandbox.io/fastlet-uid"],
+		RuntimeInstanceID: labels["fast-sandbox.io/runtime-instance-id"],
+	}
+	identity.InstanceGeneration, _ = strconv.ParseInt(labels["fast-sandbox.io/instance-generation"], 10, 64)
+	identity.AssignmentAttempt, _ = strconv.ParseInt(labels["fast-sandbox.io/assignment-attempt"], 10, 64)
+	identity.RouteGeneration, _ = strconv.ParseInt(labels["fast-sandbox.io/route-generation"], 10, 64)
+	return identity
+}
+
+// recoverRuntimeResources reconciles the GPU leases and network slot pool
+// against the complete runtime inventory and the persisted owner anchors. Anchor
+// evidence is read fail-closed: one unreadable or corrupt record aborts recovery
 // before destructive slot reconciliation. Anchors recording an unfinished
 // teardown converge through the shared teardown chain before Reconcile, so
 // their bound slots are released by owner instead of being destroyed as
 // orphans; live attempts are only re-anchored, never cleaned up, during
 // recovery.
 func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata) error {
+	if err := r.recoverGPUResources(ctx, managed); err != nil {
+		return err
+	}
 	store := r.anchorStore()
 	anchors, err := store.list()
 	if err != nil {
@@ -899,7 +1041,7 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 	}
 	liveByUID := make(map[string]*SandboxMetadata, len(managed))
 	for _, metadata := range managed {
-		if metadata == nil {
+		if metadata == nil || metadata.Phase == gpuFailedPhase {
 			continue
 		}
 		liveByUID[metadata.Config.Identity.SandboxUID] = metadata
@@ -940,6 +1082,26 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 
 	// Runtimes created before owner anchors existed keep working: backfill
 	// their anchors so a crash mid-teardown stays trackable after upgrade.
+	if err := r.backfillMissingOwnerAnchors(ctx, store, liveByUID, anchoredByUID); err != nil {
+		return err
+	}
+
+	if r.networkManager != nil {
+		if err := r.networkManager.Reconcile(ctx, owners); err != nil {
+			return err
+		}
+	}
+	if len(anchors) > 0 || convergedTeardowns > 0 {
+		klog.FromContext(ctx).Info("reconciled runtime resources with owner anchors",
+			"ownerAnchors", len(anchors), "convergedTeardowns", convergedTeardowns,
+			"liveSandboxes", len(owners))
+	}
+	return nil
+}
+
+func (r *BackendRuntime) backfillMissingOwnerAnchors(
+	ctx context.Context, store *ownerAnchorStore, liveByUID map[string]*SandboxMetadata, anchoredByUID map[string]struct{},
+) error {
 	for sandboxUID, metadata := range liveByUID {
 		if _, anchored := anchoredByUID[sandboxUID]; anchored {
 			continue
@@ -956,17 +1118,6 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 		if err != nil {
 			return fmt.Errorf("backfill owner anchor for sandbox %q: %w", sandboxUID, err)
 		}
-	}
-
-	if r.networkManager != nil {
-		if err := r.networkManager.Reconcile(ctx, owners); err != nil {
-			return err
-		}
-	}
-	if len(anchors) > 0 || convergedTeardowns > 0 {
-		klog.FromContext(ctx).Info("reconciled runtime resources with owner anchors",
-			"ownerAnchors", len(anchors), "convergedTeardowns", convergedTeardowns,
-			"liveSandboxes", len(owners))
 	}
 	return nil
 }
@@ -1055,7 +1206,8 @@ func (r *BackendRuntime) releaseStaleAnchorSlot(ctx context.Context, anchor *own
 }
 
 func (r *BackendRuntime) RuntimeResourceAvailable() bool {
-	return r.networkManager == nil || r.networkManager.Snapshot().Clean > 0
+	return (r.networkManager == nil || r.networkManager.Snapshot().Clean > 0) &&
+		(r.gpuManager == nil || r.gpuManager.Available())
 }
 
 func (r *BackendRuntime) networkOwner(config *fastletapi.RuntimeSandboxConfig) fastletnetwork.Owner {
@@ -1114,6 +1266,9 @@ func (r *BackendRuntime) observeManagedSandboxes(ctx context.Context) ([]sandbox
 		}
 		metadata, taskAbsent, err := inspectSandboxContainer(ctx, container, info)
 		if err != nil {
+			if errors.Is(err, ErrSandboxNotFound) {
+				continue
+			}
 			return nil, err
 		}
 		observations = append(observations, sandboxObservation{metadata: metadata, taskAbsent: taskAbsent})
@@ -1191,4 +1346,28 @@ func envMapToSlice(env map[string]string) []string {
 
 func snapShotName(containerID string) string {
 	return containerID + "-snapshot"
+}
+
+// gpuSnapshotName scopes a GPU Sandbox snapshot to one runtime attempt so a
+// stale DeleteSandbox from an earlier Fastlet never collides with a newer
+// attempt's snapshot in the shared containerd namespace.
+func gpuSnapshotName(sandboxID string, identity *fastletapi.SandboxIdentity) string {
+	if identity == nil || (identity.FastletPodUID == "" && identity.RuntimeInstanceID == "" && identity.InstanceGeneration == 0 && identity.AssignmentAttempt == 0) {
+		return snapShotName(sandboxID)
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf(
+		"%s\x00%s\x00%d\x00%d",
+		identity.FastletPodUID,
+		identity.RuntimeInstanceID,
+		identity.InstanceGeneration,
+		identity.AssignmentAttempt,
+	)))
+	return fmt.Sprintf("%s-%x-snapshot", sandboxID, sum[:8])
+}
+
+func sandboxSnapshotName(sandboxID string, identity *fastletapi.SandboxIdentity, gpuScoped bool) string {
+	if !gpuScoped {
+		return snapShotName(sandboxID)
+	}
+	return gpuSnapshotName(sandboxID, identity)
 }

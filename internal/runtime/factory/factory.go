@@ -132,6 +132,7 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			RegistryProvider: cfg.RegistryProvider,
 			NodeCleanup:      cfg.NodeCleanup,
 			OwnerAnchorRoot:  cfg.OwnerAnchorRoot,
+			GPU:              cfg.GPU,
 		})
 		if err != nil {
 			return AssembledBackend{}, err
@@ -142,6 +143,9 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			Close:   assembled.Close,
 		}, nil
 	case runtimecatalog.DriverKindFirecracker:
+		if cfg.GPU != nil && cfg.GPU.Profile.GPUs > 0 {
+			return AssembledBackend{}, fmt.Errorf("%w: GPU allocation requires the container runtime", ErrUnsupportedRuntime)
+		}
 		assembled, err := firecrackerdriver.OpenBackend(ctx, firecrackerdriver.BackendConfig{
 			Profile:           cfg.Profile,
 			FastletPodUID:     cfg.FastletPodUID,

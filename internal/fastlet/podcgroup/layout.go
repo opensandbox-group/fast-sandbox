@@ -53,7 +53,7 @@ func Discover(root, podUID string) (Layout, error) {
 	}
 
 	if _, err := os.Stat(filepath.Join(root, "cgroup.controllers")); err == nil {
-		path, err := discoverInHierarchy(root, podUID)
+		path, err := discoverInHierarchy(root, podUID, false)
 		if err != nil {
 			return Layout{}, err
 		}
@@ -66,7 +66,7 @@ func Discover(root, podUID string) (Layout, error) {
 	}
 	var found []string
 	for _, controllerRoot := range controllerRoots {
-		path, err := discoverInHierarchy(controllerRoot, podUID)
+		path, err := discoverInHierarchy(controllerRoot, podUID, false)
 		if err == nil {
 			found = append(found, path)
 			continue
@@ -173,8 +173,39 @@ func (l Layout) EnsureShimGroup(root string) error {
 		if info, statErr := os.Stat(podPath); statErr != nil || !info.IsDir() {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Join(podPath, shimGroup), 0o755); err != nil {
+		shimDir := filepath.Join(podPath, shimGroup)
+		if err := os.MkdirAll(shimDir, 0o755); err != nil {
 			return fmt.Errorf("create shim cgroup in %q: %w", controllerRoot, err)
+		}
+		if err := copyV1CpusetFromParent(podPath, shimDir); err != nil {
+			return fmt.Errorf("initialize shim cpuset in %q: %w", controllerRoot, err)
+		}
+	}
+	return nil
+}
+
+// copyV1CpusetFromParent populates empty cgroup v1 cpuset.cpus and cpuset.mems
+// files so runc can move shim processes into fast-sandbox-shims when clone_children is 0.
+func copyV1CpusetFromParent(parentDir, childDir string) error {
+	for _, file := range []string{"cpuset.cpus", "cpuset.mems"} {
+		parentData, err := os.ReadFile(filepath.Join(parentDir, file))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(parentData)) == "" {
+			continue
+		}
+		childPath := filepath.Join(childDir, file)
+		if childData, err := os.ReadFile(childPath); err == nil && strings.TrimSpace(string(childData)) != "" {
+			continue
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.WriteFile(childPath, parentData, 0o600); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -203,20 +234,26 @@ func validatePodUID(uid string) error {
 	return nil
 }
 
-func discoverInHierarchy(root, podUID string) (string, error) {
+func discoverInHierarchy(root, podUID string, strict bool) (string, error) {
 	for _, candidate := range standardPodPaths(podUID) {
 		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(candidate, "/"))))
 		if err == nil && info.IsDir() {
 			return candidate, nil
 		}
+		if strict && err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
 	}
 
 	var matches []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, fs.ErrPermission) {
-				return fs.SkipDir
-			}
+		switch {
+		case walkErr == nil:
+		case path != root && errors.Is(walkErr, fs.ErrNotExist):
+			return nil
+		case !strict && errors.Is(walkErr, fs.ErrPermission):
+			return fs.SkipDir
+		default:
 			return walkErr
 		}
 		if !entry.IsDir() {
@@ -229,7 +266,7 @@ func discoverInHierarchy(root, podUID string) (string, error) {
 		if relative == "." {
 			return nil
 		}
-		if pathDepth(relative) > 8 {
+		if !strict && pathDepth(relative) > 8 {
 			return fs.SkipDir
 		}
 		if matchesPodDirectory(entry.Name(), podUID) {
