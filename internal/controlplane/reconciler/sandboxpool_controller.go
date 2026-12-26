@@ -478,7 +478,7 @@ func (r *SandboxPoolReconciler) calculatePoolDemand(ctx context.Context, pool *a
 	now := r.now()
 	demand := poolDemand{
 		sandboxes:            sandboxes,
-		observedFastlets:     resourceFastletsForPoolChildren(r.Registry, pool, pods),
+		observedFastlets:     fastletsForPoolChildren(r.Registry, pool, pods),
 		blockedNodes:         make(map[string]struct{}),
 		observedAt:           now,
 		resourceAwareScaling: r.resourceAwarePoolScaling(pool),
@@ -537,8 +537,10 @@ func (r *SandboxPoolReconciler) buildPoolObservation(
 	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, prerequisites poolPrerequisites, demand poolDemand, inputs poolObservationInputs,
 ) poolObservation {
 	preparedFastlets := r.preparedFastletCount(pool, prerequisites.infraPlan.Revision)
-	warmImageStatuses := r.aggregateWarmImageStatus(pool, pods)
-	idleFastlets, busyFastlets := r.fastletUtilizationCounts(pool, pods)
+	// Re-read the final children to include surge Pods and heartbeats received during scaling.
+	observed := fastletsForPoolChildren(r.Registry, pool, pods)
+	warmImageStatuses := aggregateWarmImageStatus(pool, pods, observed)
+	idleFastlets, busyFastlets := fastletUtilizationCounts(observed)
 	fastletSummary, resourceSummary := summarizePoolFastlets(
 		pool, pods, inputs.desiredPods, inputs.readyPods, idleFastlets, busyFastlets, demand.observedFastlets, demand.blockedNodes, demand.observedAt,
 	)
@@ -583,14 +585,17 @@ func (r *SandboxPoolReconciler) removeRetiredFastlets(ctx context.Context, pool 
 	return active, nil
 }
 
-func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
+func aggregateWarmImageStatus(
 	pool *apiv1alpha2.SandboxPool,
 	pods []corev1.Pod,
+	fastlets map[string]placement.FastletInfo,
 ) []apiv1alpha2.WarmImageStatus {
-	children := childPodIdentities(pods)
-	totalFastlets := int32(len(children))
 	desired := uniqueWarmImages(pool.Spec.WarmImages)
 	result := make([]apiv1alpha2.WarmImageStatus, 0, len(desired))
+	if len(desired) == 0 {
+		return result
+	}
+	totalFastlets := int32(len(childPodIdentities(pods)))
 	byImage := make(map[string]*apiv1alpha2.WarmImageStatus, len(desired))
 	for _, image := range desired {
 		result = append(result, apiv1alpha2.WarmImageStatus{
@@ -598,16 +603,7 @@ func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
 		})
 		byImage[image] = &result[len(result)-1]
 	}
-	if r.Registry == nil {
-		return result
-	}
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
-			continue
-		}
+	for _, info := range fastlets {
 		for _, observed := range info.WarmImages {
 			status := byImage[observed.Image]
 			if status == nil {
@@ -632,21 +628,8 @@ func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
 	return result
 }
 
-func (r *SandboxPoolReconciler) fastletUtilizationCounts(
-	pool *apiv1alpha2.SandboxPool,
-	pods []corev1.Pod,
-) (idle int32, busy int32) {
-	if r.Registry == nil {
-		return 0, 0
-	}
-	children := childPodIdentities(pods)
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
-			continue
-		}
+func fastletUtilizationCounts(fastlets map[string]placement.FastletInfo) (idle int32, busy int32) {
+	for _, info := range fastlets {
 		if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested {
 			continue
 		}
@@ -777,7 +760,7 @@ func dominantDemandShare(demand, capacity placement.ResourceDemand) float64 {
 	)
 }
 
-func resourceFastletsForPoolChildren(
+func fastletsForPoolChildren(
 	registry placement.FastletRegistry,
 	pool *apiv1alpha2.SandboxPool,
 	pods []corev1.Pod,
