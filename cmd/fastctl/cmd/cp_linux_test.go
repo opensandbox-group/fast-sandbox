@@ -62,4 +62,27 @@ func TestDownloadAccessACL(t *testing.T) {
 		_, err = unix.Getxattr(local, access, nil)
 		require.ErrorIs(t, err, unix.ENODATA)
 	})
+
+	t.Run("default ACL removes owner write from new directories", func(t *testing.T) {
+		dir := t.TempDir()
+		existing := filepath.Join(dir, "existing")
+		require.NoError(t, os.WriteFile(existing, []byte("original"), 0o600))
+		setACL(t, dir, "system.posix_acl_default", acl(5))
+
+		fresh := filepath.Join(dir, "new")
+		require.NoError(t, downloadFile(t.Context(), client, "/ok", fresh))
+		want := acl(4) // Files inherit read access without the directory's execute bit.
+		got := make([]byte, len(want))
+		n, err := unix.Getxattr(fresh, access, got)
+		require.NoError(t, err)
+		require.Equal(t, want, got[:n])
+
+		require.NoError(t, downloadFile(t.Context(), client, "/ok", existing))
+		info, err := os.Stat(existing)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+	})
 }

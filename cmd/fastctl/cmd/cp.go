@@ -79,6 +79,17 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 		return err
 	}
 	defer os.RemoveAll(dir)
+	// A default ACL can strip owner access from MkdirTemp. Restore it on
+	// the private directory without changing what the download inherits.
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&0o700 != 0o700 {
+		if err := os.Chmod(dir, 0o700|dirInfo.Mode()&os.ModeSetgid); err != nil {
+			return err
+		}
+	}
 	staged := filepath.Join(dir, "download")
 	output, err := os.Create(staged)
 	if err != nil {
