@@ -409,3 +409,91 @@ func TestTemplateStateTransferCapabilityGated(t *testing.T) {
 		require.ErrorContains(t, manager.ExportTemplateState(context.Background(), "a", "bogus", "/tmp/x"), "unknown state kind")
 	})
 }
+
+func checkpointManager(t *testing.T) (*Manager, *fakeCaller, fastletapi.SandboxIdentity) {
+	t.Helper()
+	caller := &fakeCaller{instanceID: "handler-1", vaultTransfer: true, policyTransfer: true}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, caller)
+	manager.SetVaultHandler("egress")
+	id := fastletapi.SandboxIdentity{SandboxUID: "a", RuntimeInstanceID: "runtime-a", FastletPodUID: "pod", RouteGeneration: 1}
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	_, _, err := manager.Reconcile(context.Background(), att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	return manager, caller, id
+}
+
+func TestCheckpointExportWaitsForBindingReplay(t *testing.T) {
+	manager, caller, id := checkpointManager(t)
+	ctx := context.Background()
+	caller.instanceID = "handler-2"
+	_, err := manager.PlanCheckpointExport(ctx, id)
+	require.ErrorContains(t, err, "replay")
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	manager.probe(ctx)
+	_, _, err = manager.Reconcile(ctx, att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	plan, err := manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "handler-2", plan.HandlerInstanceID)
+	_, _, err = manager.Reconcile(ctx, att, 2, nil)
+	require.NoError(t, err)
+	plan, err = manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	require.True(t, plan.Vault && plan.Policy, "removing a live binding can leave state on egress")
+}
+
+func TestCheckpointAbortKeepsSourceFenceAndTransferKinds(t *testing.T) {
+	ctx := context.Background()
+	manager, caller, id := checkpointManager(t)
+	caller.exportEpoch = 7
+	caller.scopedStateTransfer = true
+	plan, err := manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	plan.UID = "checkpoint-a"
+	source := runtimecontract.StateTransferIdentity{Identity: id, Checkpoint: &plan}
+	exportCtx := runtimecontract.WithStateTransferIdentity(ctx, source)
+	require.NoError(t, manager.ExportState(exportCtx, "a", runtimecontract.StateKindVault, "/tmp/a.json"))
+	original := stateCalls(caller)[0].request
+	require.Equal(t, source.Identity.RuntimeInstanceID, original.Revision.RuntimeInstanceID)
+	require.Equal(t, AttachmentIDForIdentity(source.Identity), original.Revision.AttachmentID)
+	require.Equal(t, actionapi.SnapshotScopeCheckpoint, original.Snapshot.Scope)
+	require.Equal(t, &actionapi.CheckpointExport{UID: plan.UID, Epoch: 7, HandlerInstanceID: "handler-1"}, original.Snapshot.Checkpoint)
+
+	caller.instanceID = "handler-2"
+	require.Error(t, manager.ExportState(exportCtx, "a", runtimecontract.StateKindPolicy, "/tmp/b.json"))
+	caller.fail = map[actionapi.Operation]int{actionapi.OperationVaultAbortExport: 1}
+	require.ErrorContains(t, manager.AbortCheckpointExport(ctx, source, plan), "VAULT_ABORT_EXPORT")
+	calls := caller.snapshot()
+	a, b := calls[len(calls)-2].request, calls[len(calls)-1].request
+	require.Equal(t, actionapi.OperationVaultAbortExport, a.Operation)
+	require.Equal(t, actionapi.OperationPolicyAbortExport, b.Operation)
+	for _, req := range []actionapi.Request{a, b} {
+		require.Equal(t, original.Revision, req.Revision)
+		require.Equal(t, original.Snapshot.Checkpoint, req.Snapshot.Checkpoint)
+		require.Empty(t, req.Snapshot.Path)
+	}
+	require.NoError(t, manager.AbortCheckpointExport(ctx, source, plan))
+	retry := caller.snapshot()
+	require.Equal(t, a.InvocationID, retry[len(retry)-2].request.InvocationID)
+	caller.policyTransfer = false
+	require.ErrorContains(t, manager.AbortCheckpointExport(ctx, source, plan), "POLICY_ABORT_EXPORT")
+	caller.exportEpoch = 0
+	require.Error(t, manager.AbortCheckpointExport(ctx, source, plan))
+}
+
+func TestLegacyCheckpointTransferDoesNotClaimAbort(t *testing.T) {
+	manager, caller, id := checkpointManager(t)
+	plan, err := manager.PlanCheckpointExport(context.Background(), id)
+	require.NoError(t, err)
+	source := runtimecontract.StateTransferIdentity{Identity: id, Checkpoint: &plan}
+	ctx := runtimecontract.WithStateTransferIdentity(context.Background(), source)
+	require.NoError(t, manager.ExportState(ctx, "a", runtimecontract.StateKindVault, "/tmp/a.json"))
+	require.Nil(t, stateCalls(caller)[0].request.Snapshot.Checkpoint)
+	require.ErrorIs(t, manager.AbortCheckpointExport(ctx, source, plan), runtimecontract.ErrRuntimeCapabilityUnavailable)
+	manager.SetVaultHandler("")
+	plan, err = manager.PlanCheckpointExport(ctx, id)
+	require.NoError(t, err)
+	require.False(t, plan.Vault || plan.Policy)
+}

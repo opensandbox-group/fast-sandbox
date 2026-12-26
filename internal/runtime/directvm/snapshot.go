@@ -112,7 +112,7 @@ func (c *Coordinator) checkSnapshotEligibility(
 	if input.Identity != nil && !runtimecontract.SameRuntimeIdentity(record.Config.Identity, *input.Identity) {
 		return InstanceRecord{}, nil, fmt.Errorf("%w: %w", runtimecontract.ErrInvalidConfig, ErrIdentityMismatch)
 	}
-	if record.CaptureFenced {
+	if record.CaptureFenced || record.PendingCheckpointExport != nil {
 		return InstanceRecord{}, nil, ErrCaptureFenced
 	}
 	if record.BootRecoveryPending {
@@ -384,7 +384,15 @@ func (c *Coordinator) captureAndStage(
 	}
 	enrichBootArtifact(&artifact, record, input, mode, kind, stagingDir)
 
-	if err := c.exportSnapshotPlatformState(ctx, sandboxUID, kind, &artifact); err != nil {
+	exportCtx := ctx
+	if kind == fastletapi.SnapshotKindCheckpoint && input.KeepPaused {
+		var err error
+		exportCtx, err = c.prepareCheckpointExport(ctx, &record, snapshotCheckpointMarker(input))
+		if err != nil {
+			return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, err)
+		}
+	}
+	if err := c.exportSnapshotPlatformState(exportCtx, sandboxUID, kind, &artifact); err != nil {
 		if input.KeepPaused {
 			return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, err)
 		}
@@ -468,6 +476,30 @@ func (c *Coordinator) resolvePublishingRecorder() PublishingMetadataRecorder {
 		return recorder
 	}
 	return nil
+}
+
+// Persist the rollback identity before either export can take a seal.
+// An empty bundle says nothing about whether the source was sealed.
+func (c *Coordinator) prepareCheckpointExport(ctx context.Context, record *InstanceRecord, uid string) (context.Context, error) {
+	mover, ok := c.stateMover.(runtimecontract.CheckpointStateMover)
+	if !ok {
+		return ctx, nil
+	}
+	plan, err := mover.PlanCheckpointExport(ctx, record.Config.Identity)
+	if err != nil {
+		return ctx, err
+	}
+	if plan.Vault || plan.Policy {
+		plan.UID = uid
+		record.PendingCheckpointExport = &plan
+		if err := c.store.Commit(ctx, *record); err != nil {
+			record.PendingCheckpointExport = nil // No export has been sent.
+			return ctx, err
+		}
+	}
+	return runtimecontract.WithStateTransferIdentity(ctx, runtimecontract.StateTransferIdentity{
+		Identity: record.Config.Identity, Network: record.Allocation.Network, Checkpoint: &plan,
+	}), nil
 }
 
 // exportSnapshotPlatformState exports carried egress state for both Checkpoints
@@ -605,7 +637,7 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 		}
 	}
 
-	recErr := c.vmmState.RecoverCapture(cleanupCtx, record.Attempt)
+	recErr := c.recoverSourceCapture(cleanupCtx, &record)
 	if recErr != nil {
 		record.RecoveryRequired = true
 		record.CaptureFenced = true

@@ -31,7 +31,7 @@ func (c *Coordinator) GetAccessDescriptor(ctx context.Context, identity fastleta
 	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
 		return dataplane.AccessDescriptor{}, runtimecontract.ErrSandboxNotFound
 	}
-	if record.CaptureFenced {
+	if record.CaptureFenced || record.PendingCheckpointExport != nil {
 		return dataplane.AccessDescriptor{}, ErrCaptureFenced
 	}
 	if record.BootRecoveryPending {

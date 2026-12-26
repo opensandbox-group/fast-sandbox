@@ -21,8 +21,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
 
 	"k8s.io/klog/v2"
 
@@ -96,10 +99,120 @@ func VaultHandlerFromEnv() string {
 }
 
 var _ runtimecontract.StateMover = (*Manager)(nil)
+var _ runtimecontract.CheckpointStateMover = (*Manager)(nil)
+
+// PlanCheckpointExport freezes both capabilities before either export. A
+// restart may change the current Handler's advertised kinds during rollback.
+func (m *Manager) PlanCheckpointExport(ctx context.Context, source fastletapi.SandboxIdentity) (runtimecontract.CheckpointExport, error) {
+	m.mu.RLock()
+	name := m.vaultHandler
+	handler, declared := m.byName[name]
+	state := m.states[source.SandboxUID]
+	m.mu.RUnlock()
+	if name == "" || !declared {
+		return runtimecontract.CheckpointExport{}, nil
+	}
+	// Wait for any SET_BINDING in flight. After a live binding removal
+	// egress can still hold a Vault, so ask it even with no desired input.
+	if state == nil {
+		return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires registered Action state")
+	}
+	if !state.lockOperations(ctx) {
+		return runtimecontract.CheckpointExport{}, ctx.Err()
+	}
+	defer state.unlockOperations()
+	status, err := m.caller.Status(ctx, handler.TargetHTTPPort)
+	if err != nil {
+		return runtimecontract.CheckpointExport{}, fmt.Errorf("checkpoint export capability probe: %w", err)
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.terminating || state.desiredGeneration <= 0 || state.attachment.ID != AttachmentIDForIdentity(source) {
+		return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires a current source attachment")
+	}
+	binding := state.bindings[name]
+	if binding != nil || slices.ContainsFunc(state.desired, func(input DesiredInput) bool { return input.Handler == name }) {
+		if binding == nil || binding.appliedGeneration != state.desiredGeneration ||
+			binding.attachmentID != state.attachment.ID || binding.handlerInstanceID != status.InstanceID {
+			return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires Handler binding replay")
+		}
+	}
+	return runtimecontract.CheckpointExport{
+		Handler: name, HandlerInstanceID: status.InstanceID,
+		Vault: status.VaultTransfer, Policy: status.PolicyTransfer, Epoch: status.CheckpointExportEpoch,
+	}, nil
+}
+
+func (m *Manager) AbortCheckpointExport(ctx context.Context, source runtimecontract.StateTransferIdentity, export runtimecontract.CheckpointExport) error {
+	if export.Epoch == 0 {
+		return fmt.Errorf("cannot abort legacy checkpoint export: %w", runtimecontract.ErrRuntimeCapabilityUnavailable)
+	}
+	var result error
+	if export.Vault {
+		result = m.checkpointTransfer(ctx, source, export, actionapi.OperationVaultAbortExport, "")
+	}
+	if export.Policy {
+		result = errors.Join(result, m.checkpointTransfer(ctx, source, export, actionapi.OperationPolicyAbortExport, ""))
+	}
+	return result
+}
+
+// Use the durable source identity even when the current Action registration
+// is missing (startup) or belongs to a successor. No state bytes are sent.
+func (m *Manager) checkpointTransfer(ctx context.Context, source runtimecontract.StateTransferIdentity, export runtimecontract.CheckpointExport, op actionapi.Operation, path string) error {
+	m.mu.RLock()
+	handler, declared := m.byName[export.Handler]
+	m.mu.RUnlock()
+	if !declared || export.Handler == "" {
+		return fmt.Errorf("%s: checkpoint Handler unavailable", op)
+	}
+	status, err := m.caller.Status(ctx, handler.TargetHTTPPort)
+	if err != nil {
+		return fmt.Errorf("%s capability probe: %w", op, err)
+	}
+	abort := op == actionapi.OperationVaultAbortExport || op == actionapi.OperationPolicyAbortExport
+	if !stateTransferCapable(status, op) || (export.Epoch > 0 && status.CheckpointExportEpoch == 0) || (!abort && status.InstanceID != export.HandlerInstanceID) {
+		return fmt.Errorf("%s: checkpoint Handler changed or capability unavailable", op)
+	}
+	att := attachmentFromTransferIdentity(source)
+	id := stableInvocationID(op, export.Handler, export.HandlerInstanceID, 0, att, export.UID, strconv.FormatUint(export.Epoch, 10))
+	req := buildRequest(op, id, 0, att)
+	req.Snapshot = &actionapi.SnapshotTransfer{Path: path}
+	if export.Epoch > 0 {
+		req.Snapshot.Checkpoint = &actionapi.CheckpointExport{UID: export.UID, Epoch: export.Epoch, HandlerInstanceID: export.HandlerInstanceID}
+	}
+	if status.ScopedStateTransfer {
+		req.Snapshot.Scope = actionapi.SnapshotScopeCheckpoint
+	}
+	if err := m.caller.Invoke(ctx, handler.TargetHTTPPort, req); err != nil {
+		return fmt.Errorf("%s for Sandbox %s: %w", op, att.SandboxUID, err)
+	}
+	return nil
+}
 
 // ExportState copies the subject's state file of kind into the driver-provided
 // bundle target (the StateMover entry point the driver invokes per kind).
 func (m *Manager) ExportState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
+	if source, ok := runtimecontract.StateTransferIdentityFromContext(ctx); ok && source.Checkpoint != nil {
+		export := *source.Checkpoint
+		if source.Identity.SandboxUID != sandboxUID {
+			return errors.New("checkpoint export subject mismatch")
+		}
+		switch kind {
+		case runtimecontract.StateKindVault:
+			if !export.Vault {
+				return nil
+			}
+			return m.checkpointTransfer(ctx, source, export, actionapi.OperationVaultExport, bundlePath)
+		case runtimecontract.StateKindPolicy:
+			if !export.Policy {
+				return nil
+			}
+			return m.checkpointTransfer(ctx, source, export, actionapi.OperationPolicyExport, bundlePath)
+		default:
+			return fmt.Errorf("export state: unknown state kind %q", kind)
+		}
+	}
 	switch kind {
 	case runtimecontract.StateKindVault:
 		return m.ExportVault(ctx, sandboxUID, bundlePath)
@@ -253,9 +366,9 @@ func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionap
 // (and vice versa).
 func stateTransferCapable(status actionapi.HandlerStatus, operation actionapi.Operation) bool {
 	switch operation {
-	case actionapi.OperationVaultExport, actionapi.OperationVaultImport:
+	case actionapi.OperationVaultExport, actionapi.OperationVaultImport, actionapi.OperationVaultAbortExport:
 		return status.VaultTransfer
-	case actionapi.OperationPolicyExport, actionapi.OperationPolicyImport:
+	case actionapi.OperationPolicyExport, actionapi.OperationPolicyImport, actionapi.OperationPolicyAbortExport:
 		return status.PolicyTransfer
 	default:
 		return false
@@ -266,9 +379,9 @@ func stateTransferCapable(status actionapi.HandlerStatus, operation actionapi.Op
 // (log lines use it; unknown operations degrade to the operation string).
 func stateKindOfOperation(operation actionapi.Operation) string {
 	switch operation {
-	case actionapi.OperationVaultExport, actionapi.OperationVaultImport:
+	case actionapi.OperationVaultExport, actionapi.OperationVaultImport, actionapi.OperationVaultAbortExport:
 		return string(runtimecontract.StateKindVault)
-	case actionapi.OperationPolicyExport, actionapi.OperationPolicyImport:
+	case actionapi.OperationPolicyExport, actionapi.OperationPolicyImport, actionapi.OperationPolicyAbortExport:
 		return string(runtimecontract.StateKindPolicy)
 	default:
 		return string(operation)

@@ -548,6 +548,21 @@ var (
 	_ directvm.TemplateStateMover = (*firecrackerTemplateStateMover)(nil)
 )
 
+func (m *firecrackerStateMover) PlanCheckpointExport(ctx context.Context, source fastletapi.SandboxIdentity) (runtimecontract.CheckpointExport, error) {
+	if mover, ok := m.inner.(runtimecontract.CheckpointStateMover); ok {
+		return mover.PlanCheckpointExport(ctx, source)
+	}
+	return runtimecontract.CheckpointExport{}, nil
+}
+
+func (m *firecrackerStateMover) AbortCheckpointExport(ctx context.Context, source runtimecontract.StateTransferIdentity, export runtimecontract.CheckpointExport) error {
+	mover, ok := m.inner.(runtimecontract.CheckpointStateMover)
+	if !ok {
+		return runtimecontract.ErrRuntimeCapabilityUnavailable
+	}
+	return mover.AbortCheckpointExport(ctx, source, export)
+}
+
 func (m *firecrackerStateMover) ExportState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
 	return m.inner.ExportState(ctx, sandboxUID, kind, bundlePath)
 }
