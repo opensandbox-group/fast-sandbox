@@ -2,6 +2,7 @@ package containerd
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,7 +168,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 		containerID,
 		instrumentContainerOption(string(r.runtimeName), "container_image_opt", containerd.WithImage(image)),
 		instrumentContainerOption(string(r.runtimeName), "container_snapshotter_opt", containerd.WithSnapshotter(r.snapshotter())),
-		instrumentContainerOption(string(r.runtimeName), "snapshot_prepare_opt", containerd.WithNewSnapshot(snapShotName(containerID), image)),
+		instrumentContainerOption(string(r.runtimeName), "snapshot_prepare_opt", containerd.WithNewSnapshot(sandboxSnapshotName(containerID, &config.Identity, allocation.GPU != nil), image)),
 		instrumentContainerOption(string(r.runtimeName), "container_runtime_opt", containerd.WithRuntime(r.config.Handler, r.getRuntimeOptions())),
 		instrumentContainerOption(string(r.runtimeName), "spec_generate_opt", containerd.WithNewSpec(specOpts...)),
 		instrumentContainerOption(string(r.runtimeName), "container_labels_opt", containerd.WithContainerLabels(labels)),
@@ -1345,4 +1346,28 @@ func envMapToSlice(env map[string]string) []string {
 
 func snapShotName(containerID string) string {
 	return containerID + "-snapshot"
+}
+
+// gpuSnapshotName scopes a GPU Sandbox snapshot to one runtime attempt so a
+// stale DeleteSandbox from an earlier Fastlet never collides with a newer
+// attempt's snapshot in the shared containerd namespace.
+func gpuSnapshotName(sandboxID string, identity *fastletapi.SandboxIdentity) string {
+	if identity == nil || (identity.FastletPodUID == "" && identity.RuntimeInstanceID == "" && identity.InstanceGeneration == 0 && identity.AssignmentAttempt == 0) {
+		return snapShotName(sandboxID)
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf(
+		"%s\x00%s\x00%d\x00%d",
+		identity.FastletPodUID,
+		identity.RuntimeInstanceID,
+		identity.InstanceGeneration,
+		identity.AssignmentAttempt,
+	)))
+	return fmt.Sprintf("%s-%x-snapshot", sandboxID, sum[:8])
+}
+
+func sandboxSnapshotName(sandboxID string, identity *fastletapi.SandboxIdentity, gpuScoped bool) string {
+	if !gpuScoped {
+		return snapShotName(sandboxID)
+	}
+	return gpuSnapshotName(sandboxID, identity)
 }

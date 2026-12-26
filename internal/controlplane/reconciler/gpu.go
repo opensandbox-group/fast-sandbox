@@ -101,11 +101,9 @@ func validateActiveGPUAllocation(pool *apiv1alpha2.SandboxPool, pods []corev1.Po
 		if !metav1.IsControlledBy(pod, pool) || len(pod.Spec.Containers) == 0 {
 			continue
 		}
-		var existing int64
-		for j := range pod.Spec.Containers {
-			qty := pod.Spec.Containers[j].Resources.Requests[nvidiaGPU]
-			existing += qty.Value()
-		}
+		owner := fastletContainerForPod(pool, pod)
+		qty := owner.Resources.Requests[nvidiaGPU]
+		existing := qty.Value()
 		if existing != wanted && (existing > 0 || wanted > 0) {
 			return fmt.Errorf(
 				"cannot change per-Pod GPU allocation from %d to %d while Fastlet Pods are active; revert the Pool spec, scale to zero first, or create a new Pool",
@@ -113,7 +111,7 @@ func validateActiveGPUAllocation(pool *apiv1alpha2.SandboxPool, pods []corev1.Po
 			)
 		}
 		if existing > 0 && wanted > 0 {
-			if raw, ok := containerEnvValue(fastletContainerForPod(pool, pod).Env, "FASTLET_CAPACITY"); ok {
+			if raw, ok := containerEnvValue(owner.Env, "FASTLET_CAPACITY"); ok {
 				capVal, err := strconv.ParseInt(raw, 10, 64)
 				if err == nil && capVal == int64(pool.Spec.MaxSandboxesPerPod) {
 					continue
