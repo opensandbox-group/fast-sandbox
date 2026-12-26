@@ -249,6 +249,31 @@ func TestParseCPUIdentityAMD(t *testing.T) {
 	}
 }
 
+func TestParseCPUIdentityFirstProcessor(t *testing.T) {
+	const cpu = "vendor_id\t: AuthenticAMD\ncpu family\t: 26\nmodel\t\t: 17\n"
+	identity := parseCPUIdentity([]byte("processor\t: 0\n" + cpu + "stepping\t: 0\n\n" +
+		"processor\t: 1\n" + cpu + "stepping\t: 1\n"))
+	if got := CPUSteppingLabel(identity); got != "0" {
+		t.Errorf("cpu-stepping = %q, want 0", got)
+	}
+
+	compat := SnapshotCompatibility{
+		Vendor: VendorAuthenticAMD, CPUFamily: 26, CPUModel: 17, CPUStepping: 0,
+		CPUTemplate: CPUTemplateNone, FirecrackerVersion: "1.17.0",
+	}
+	require.NoError(t, MatchRestoreCompatibility(compat, identity, compat.FirecrackerVersion))
+	compat.CPUStepping = 1
+	require.ErrorIs(t, MatchRestoreCompatibility(compat, identity, compat.FirecrackerVersion), ErrCPUIncompatible)
+}
+
+func TestParseCPUIdentityIncompleteFirstBlock(t *testing.T) {
+	const second = "vendor_id: AuthenticAMD\ncpu family: 26\nmodel: 17\nstepping: 1\n"
+	require.Equal(t, CPUIdentity{Vendor: unknownProvenanceValue},
+		parseCPUIdentity([]byte("processor: 0\nprocessor: 1\n"+second)))
+	require.Equal(t, CPUIdentity{Vendor: VendorAuthenticAMD},
+		parseCPUIdentity([]byte("\nvendor_id: AuthenticAMD\n \t\n"+second)))
+}
+
 // TestParseCPUIdentityUnparsable: missing fields keep the unknown
 // provenance placeholders instead of failing.
 func TestParseCPUIdentityUnparsable(t *testing.T) {
@@ -257,8 +282,9 @@ func TestParseCPUIdentityUnparsable(t *testing.T) {
 		t.Fatalf("identity = %+v, want unknown vendor and zeroed identity", identity)
 	}
 	// The first processor block wins over later ones.
-	duplicated := parseCPUIdentity([]byte("vendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 85\nmodel name\t: first\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 17\nmodel name\t: second\n"))
-	if duplicated.Vendor != "GenuineIntel" || duplicated.Family != 6 || duplicated.Model != 85 || duplicated.ModelName != "first" {
+	duplicated := parseCPUIdentity([]byte("vendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 85\nmodel name\t: first\nstepping\t: 0\n" +
+		"vendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 17\nmodel name\t: second\nstepping\t: 1\n"))
+	if duplicated.Vendor != "GenuineIntel" || duplicated.Family != 6 || duplicated.Model != 85 || duplicated.ModelName != "first" || duplicated.Stepping != 0 {
 		t.Fatalf("identity = %+v, want the first block only", duplicated)
 	}
 }
