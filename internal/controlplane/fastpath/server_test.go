@@ -952,6 +952,72 @@ func TestIdempotentRetryAssignsPreexistingUnassignedIntent(t *testing.T) {
 	require.Equal(t, candidate.PodName, envelope.FastletName)
 }
 
+func TestCreateReplayAfterReleaseKeepsAdvancedFences(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := context.Background()
+	request := createRequest("replay-after-release")
+	_, err := server.CreateSandbox(ctx, request)
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: request.RequestId}
+	projected, err := assignment.ProjectAssignmentToStatus(ctx, k8sClient, key)
+	require.NoError(t, err)
+	released, err := server.Orchestrator.ClearAssignment(ctx, projected, true)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), released.Status.Runtime.Generation)
+
+	_, err = server.CreateSandbox(ctx, request)
+	require.NoError(t, err)
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Client.Get(ctx, key, &persisted))
+	envelope, err := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, err)
+	require.NotNil(t, envelope)
+	require.Equal(t, released.Status.Runtime.Generation, envelope.InstanceGeneration)
+	require.Equal(t, released.Status.Placement.Attempt+1, envelope.Attempt)
+	require.Equal(t, released.Status.DataPlane.RouteGeneration, envelope.RouteGeneration)
+}
+
+func TestCreateReplayDoesNotAssignReleasingOrExpiredSandbox(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		release func(*testing.T, *Server, *countingUIDClient, *apiv1alpha2.Sandbox)
+		code    codes.Code
+	}{
+		{"status fences not advanced yet", func(t *testing.T, _ *Server, k8sClient *countingUIDClient, sandbox *apiv1alpha2.Sandbox) {
+			envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+			require.NoError(t, err)
+			_, _, err = assignment.RemoveAssignmentAnnotation(context.Background(), k8sClient, client.ObjectKeyFromObject(sandbox), *envelope)
+			require.NoError(t, err)
+		}, codes.Unavailable},
+		{"expired", func(t *testing.T, server *Server, k8sClient *countingUIDClient, sandbox *apiv1alpha2.Sandbox) {
+			released, err := server.Orchestrator.ClearAssignment(context.Background(), sandbox, false)
+			require.NoError(t, err)
+			released.Spec.ExpireTime = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+			require.NoError(t, k8sClient.Update(context.Background(), released))
+		}, codes.FailedPrecondition},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, k8sClient, _, _ := newV2Server(t)
+			ctx := context.Background()
+			request := createRequest("replay-refused")
+			_, err := server.CreateSandbox(ctx, request)
+			require.NoError(t, err)
+			key := types.NamespacedName{Namespace: "default", Name: request.RequestId}
+			projected, err := assignment.ProjectAssignmentToStatus(ctx, k8sClient, key)
+			require.NoError(t, err)
+			test.release(t, server, k8sClient, projected)
+
+			_, err = server.CreateSandbox(ctx, request)
+			require.Equal(t, test.code, status.Code(err), "%v", err)
+
+			var persisted apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Client.Get(ctx, key, &persisted))
+			require.Empty(t, persisted.Annotations[assignment.AnnotationAssignment])
+		})
+	}
+}
+
 func TestExplicitRejectionCASesToSecondCandidate(t *testing.T) {
 	server, k8sClient, registry, fastlet := newV2Server(t)
 	second := testCandidate("fastlet-b", "pod-b", "10.0.0.2")

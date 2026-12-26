@@ -1036,26 +1036,11 @@ func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreat
 		return nil, true, status.Errorf(codes.Unavailable, "read existing Sandbox assignment: %v", err)
 	}
 	if existingEnvelope == nil && len(plan.candidates) > 0 {
-		if plan.affinity.Mode == placement.AffinityRequired {
-			updated, affinityErr := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(&existing), assignment.PlacementAffinity{
-				Mode:               assignment.PlacementAffinityModeRequired,
-				FastletName:        plan.affinity.FastletName,
-				FastletPodUID:      plan.affinity.PodUID,
-				SourceSnapshotName: plan.sourceSnapshotName,
-				SourceManifestRef:  existing.Spec.Image,
-			})
-			if affinityErr != nil {
-				return nil, true, grpcKubernetesError(affinityErr)
-			}
-			existing = *updated
+		assigned, assignErr := s.assignExistingIntent(ctx, &existing, plan)
+		if assignErr != nil {
+			return nil, true, assignErr
 		}
-		initialized, _, initializeErr := assignment.InitializeAssignmentAnnotation(
-			ctx, s.K8sClient, client.ObjectKeyFromObject(&existing), plan.assignment,
-		)
-		if initializeErr != nil {
-			return nil, true, grpcKubernetesError(initializeErr)
-		}
-		existing = *initialized
+		existing = *assigned
 		existingEnvelope, err = assignment.AssignmentFromAnnotation(&existing)
 		if err != nil {
 			return nil, true, status.Errorf(codes.Unavailable, "read initialized Sandbox assignment: %v", err)
@@ -1071,6 +1056,41 @@ func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreat
 	return &acceptedCreate{
 		sandbox: existing.DeepCopy(), candidates: []placement.FastletInfo{selected}, assignment: *existingEnvelope, parameters: plan.parameters, poolRuntime: plan.poolRuntime,
 	}, true, nil
+}
+
+// assignExistingIntent places a persisted Sandbox that has no assignment on the
+// planned candidate. The Sandbox may have run before, so its fences come from
+// status and not from the plan for a new Sandbox.
+func (s *Server) assignExistingIntent(ctx context.Context, existing *apiv1alpha2.Sandbox, plan plannedCreate) (*apiv1alpha2.Sandbox, error) {
+	if sandboxExpirationPending(existing, time.Now(), s.retentionConfig()) {
+		return nil, status.Errorf(codes.FailedPrecondition, "Sandbox %q has expired", existing.Name)
+	}
+	if existing.Status.Placement.FastletName != "" {
+		// ClearAssignment removes the annotation before it advances the fences
+		// in status, so they cannot be used yet.
+		return nil, status.Error(codes.Unavailable, "Sandbox assignment is being released")
+	}
+	desired, err := orchestration.AssignmentForUnassigned(existing, plan.candidates[0], plan.assignment.RuntimeInstanceID)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", err)
+	}
+	key := client.ObjectKeyFromObject(existing)
+	if plan.affinity.Mode == placement.AffinityRequired {
+		if _, err := s.persistPlacementAffinity(ctx, key, assignment.PlacementAffinity{
+			Mode:               assignment.PlacementAffinityModeRequired,
+			FastletName:        plan.affinity.FastletName,
+			FastletPodUID:      plan.affinity.PodUID,
+			SourceSnapshotName: plan.sourceSnapshotName,
+			SourceManifestRef:  existing.Spec.Image,
+		}); err != nil {
+			return nil, grpcKubernetesError(err)
+		}
+	}
+	assigned, _, err := assignment.InitializeAssignmentAnnotation(ctx, s.K8sClient, key, desired)
+	if err != nil {
+		return nil, grpcKubernetesError(err)
+	}
+	return assigned, nil
 }
 
 func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate, completion fastletapi.CreateCompletion) (*fastletapi.SandboxStatus, error) {
