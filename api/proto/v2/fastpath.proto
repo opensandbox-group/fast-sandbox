@@ -241,7 +241,8 @@ message SandboxInfo {
   // Persistent virtio-blk volumes attached to the Sandbox.
   repeated SandboxVolume volumes = 14;
   // Caller-supplied annotations persisted on the Sandbox (system-owned
-  // prefixes such as sandbox.fast.io/ and kubectl.kubernetes.io/ are omitted).
+  // domains such as sandbox.fast.io, fast-sandbox.io, kubernetes.io, and
+  // k8s.io, including subdomains, are omitted).
   map<string, string> annotations = 15;
 }
 
@@ -306,8 +307,8 @@ message CreateSandboxRequest {
   // Immutable after creation.
   repeated SandboxVolume volumes = 17;
   // annotations persists caller-supplied Kubernetes annotations atomically on
-  // the Sandbox at creation time. Reserved system prefixes (sandbox.fast.io/,
-  // kubectl.kubernetes.io/) are rejected.
+  // the Sandbox at creation time. Reserved system domains (sandbox.fast.io,
+  // fast-sandbox.io, kubernetes.io, k8s.io, and their subdomains) are rejected.
   map<string, string> annotations = 18;
 }
 
@@ -459,7 +460,8 @@ message ResolveEndpointResponse {
   int64 route_generation = 5;
   int64 expires_at_unix_seconds = 6;
   // Caller-supplied annotations persisted on the Sandbox (system-owned
-  // prefixes such as sandbox.fast.io/ and kubectl.kubernetes.io/ are omitted).
+  // domains such as sandbox.fast.io, fast-sandbox.io, kubernetes.io, and
+  // k8s.io, including subdomains, are omitted).
   map<string, string> annotations = 7;
 }
 

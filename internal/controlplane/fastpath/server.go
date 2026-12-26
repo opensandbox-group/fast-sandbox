@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -2512,18 +2513,26 @@ const (
 	maxCallerAnnotations      = 32
 	maxCallerAnnotationValue  = 4 << 10
 	maxCallerAnnotationsTotal = 16 << 10
-	reservedFastSandboxPrefix = "sandbox.fast.io/"
-	reservedFastSandboxDomain = "sandbox.fast.io"
-	reservedKubectlPrefix     = "kubectl.kubernetes.io/"
-	reservedKubectlDomain     = "kubectl.kubernetes.io"
 )
 
+var reservedAnnotationDomains = [...]string{
+	"sandbox.fast.io",
+	"fast-sandbox.io",
+	"kubernetes.io",
+	"k8s.io",
+}
+
 func isReservedAnnotationKey(key string) bool {
-	return key == reservedFastSandboxDomain ||
-		strings.HasPrefix(key, reservedFastSandboxPrefix) ||
-		strings.HasSuffix(strings.SplitN(key, "/", 2)[0], "."+reservedFastSandboxDomain) ||
-		key == reservedKubectlDomain ||
-		strings.HasPrefix(key, reservedKubectlPrefix)
+	domain := key
+	if prefix, _, hasSlash := strings.Cut(key, "/"); hasSlash {
+		domain = prefix
+	}
+	for _, root := range reservedAnnotationDomains {
+		if domain == root || strings.HasSuffix(domain, "."+root) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateAnnotations(annotations map[string]string) error {
@@ -2536,7 +2545,10 @@ func validateAnnotations(annotations map[string]string) error {
 			return fmt.Errorf("annotation key %q is invalid: %s", key, problems[0])
 		}
 		if isReservedAnnotationKey(key) {
-			return fmt.Errorf("annotation key %q uses a reserved system prefix", key)
+			return fmt.Errorf("annotation key %q uses a reserved system domain", key)
+		}
+		if !utf8.ValidString(value) {
+			return fmt.Errorf("annotation value for %q must be valid UTF-8", key)
 		}
 		if len(value) > maxCallerAnnotationValue {
 			return fmt.Errorf("annotation value for %q exceeds %d bytes", key, maxCallerAnnotationValue)

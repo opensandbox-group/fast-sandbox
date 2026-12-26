@@ -3,6 +3,8 @@ package fastpath
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,7 +177,11 @@ func TestResolveEndpointAndSandboxInfoPropagateCallerAnnotations(t *testing.T) {
 			Name: "sandbox-sec", Namespace: "tenant-a", UID: types.UID("uid-sec"),
 			Annotations: map[string]string{
 				"opensandbox.io/secure-access":            "v1:k",
+				"fast-sandbox.io/rootfs-boot-digest":      "sha256:deadbeef",
+				"fast-sandbox.io/resource-policy-hash":    "hash-1",
+				"fast-sandbox.io/resolved-request-cpu":    "250m",
 				"kubectl.kubernetes.io/last-applied-conf": "ignored",
+				"custom.k8s.io/internal":                  "ignored",
 			},
 		},
 		Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
@@ -218,11 +224,17 @@ func TestResolveEndpointAndSandboxInfoPropagateCallerAnnotations(t *testing.T) {
 	crdInfo := server.sandboxInfoFromCRD(sandbox)
 	require.Equal(t, expectedAnns, crdInfo.GetAnnotations())
 
-	// Reserved system prefixes must be rejected at create validation.
+	// Reserved system domains must be rejected at create validation.
 	for _, badKey := range []string{
 		"sandbox.fast.io/assignment",
 		"metadata.sandbox.fast.io/foo",
+		"fast-sandbox.io/rootfs-boot-digest",
+		"fast-sandbox.io/resolved-limit-cpu",
+		"sub.fast-sandbox.io/internal",
+		"kubernetes.io/change-cause",
 		"kubectl.kubernetes.io/last-applied-configuration",
+		"k8s.io/system",
+		"custom.k8s.io/internal",
 		"bad key with spaces",
 	} {
 		err = server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
@@ -234,4 +246,32 @@ func TestResolveEndpointAndSandboxInfoPropagateCallerAnnotations(t *testing.T) {
 		})
 		require.Equal(t, codes.InvalidArgument, status.Code(err), "key=%q", badKey)
 	}
+
+	// Quota and UTF-8 bounds.
+	tooMany := make(map[string]string, maxCallerAnnotations+1)
+	for i := range maxCallerAnnotations + 1 {
+		tooMany[fmt.Sprintf("opensandbox.io/k-%d", i)] = "v"
+	}
+	require.Equal(t, codes.InvalidArgument, status.Code(server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
+		RequestId: "sb-too-many", Namespace: "tenant-a", Image: "alpine:latest", PoolRef: "pool-a",
+		Annotations: tooMany,
+	})))
+	require.Equal(t, codes.InvalidArgument, status.Code(server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
+		RequestId: "sb-big-val", Namespace: "tenant-a", Image: "alpine:latest", PoolRef: "pool-a",
+		Annotations: map[string]string{"opensandbox.io/big": strings.Repeat("a", maxCallerAnnotationValue+1)},
+	})))
+	require.Equal(t, codes.InvalidArgument, status.Code(server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
+		RequestId: "sb-big-total", Namespace: "tenant-a", Image: "alpine:latest", PoolRef: "pool-a",
+		Annotations: map[string]string{
+			"opensandbox.io/a": strings.Repeat("a", maxCallerAnnotationValue),
+			"opensandbox.io/b": strings.Repeat("b", maxCallerAnnotationValue),
+			"opensandbox.io/c": strings.Repeat("c", maxCallerAnnotationValue),
+			"opensandbox.io/d": strings.Repeat("d", maxCallerAnnotationValue),
+			"opensandbox.io/e": "overflow",
+		},
+	})))
+	require.Equal(t, codes.InvalidArgument, status.Code(server.validateCreateRequest(&fastpathv2.CreateSandboxRequest{
+		RequestId: "sb-bad-utf8", Namespace: "tenant-a", Image: "alpine:latest", PoolRef: "pool-a",
+		Annotations: map[string]string{"opensandbox.io/raw": string([]byte{0xff, 0xfe})},
+	})))
 }
