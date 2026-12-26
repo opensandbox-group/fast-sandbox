@@ -554,11 +554,11 @@ type countingOrphanDriver struct {
 	calls atomic.Int32
 }
 
-func (*countingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+func (*countingOrphanDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
 	return volumecontract.VolumeClaimReconcileResult{}, nil
 }
 
-func (c *countingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+func (c *countingOrphanDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc, volumecontract.FastletPodLivenessFunc) error {
 	c.calls.Add(1)
 	return nil
 }
