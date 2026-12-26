@@ -232,6 +232,9 @@ func (c *Coordinator) recoverActiveLocked(
 	// for that checkpoint. Fail closed on handle lookup errors; if the crash
 	// occurred before any handle was persisted, fall through to RecoverCapture
 	// so the source VM resumes instead of stranding paused without a task.
+	if unexpectedCheckpointObservation(record, obs, inspectErr) {
+		return c.holdFencedAttemptLocked(ctx, record, obs, ErrCaptureFenced)
+	}
 	if isIntentionalCheckpointPause(record, obs, inspectErr) {
 		hasHandle, handleErr := c.hasCheckpointRecoveryHandle(ctx, record.Config.Identity, record.PausedForCheckpoint)
 		if handleErr != nil {
@@ -267,6 +270,28 @@ func (c *Coordinator) hasCaptureEvidence(record InstanceRecord, obs VMObservatio
 	return record.CaptureFenced || (inspectErr == nil && (obs.CaptureInFlight || obs.State == VMProcessPaused))
 }
 
+// recoverSourceCapture is only for an abandoned capture on the original
+// VM. The caller holds the lifecycle lock and has reacquired volume leases.
+// Never thaw on a partial/unknown abort. A crash before the next Commit
+// simply repeats the same idempotent abort.
+func (c *Coordinator) recoverSourceCapture(ctx context.Context, record *InstanceRecord) error {
+	if pending := record.PendingCheckpointExport; pending != nil {
+		mover, ok := c.stateMover.(runtimecontract.CheckpointStateMover)
+		if !ok {
+			return fmt.Errorf("abort checkpoint export: %w", runtimecontract.ErrRuntimeCapabilityUnavailable)
+		}
+		source := runtimecontract.StateTransferIdentity{Identity: record.Config.Identity, Network: record.Allocation.Network}
+		if err := mover.AbortCheckpointExport(ctx, source, *pending); err != nil {
+			return fmt.Errorf("abort checkpoint export %s: %w", pending.UID, err)
+		}
+	}
+	if err := c.vmmState.RecoverCapture(ctx, record.Attempt); err != nil {
+		return err
+	}
+	record.PendingCheckpointExport = nil
+	return nil
+}
+
 func (c *Coordinator) recoverInterruptedCaptureLocked(
 	ctx context.Context,
 	record *InstanceRecord,
@@ -283,7 +308,7 @@ func (c *Coordinator) recoverInterruptedCaptureLocked(
 		record.CaptureFenced = true
 		return obs, err, true, nil
 	}
-	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+	if recErr := c.recoverSourceCapture(ctx, record); recErr != nil {
 		record.CaptureFenced = true
 		return obs, recErr, true, nil
 	}
@@ -342,14 +367,23 @@ func (c *Coordinator) hasCheckpointRecoveryHandle(
 	return checker.HasCheckpointRecoveryHandle(ctx, identity, checkpointID)
 }
 
+// A process observation cannot authorize aborting an accepted checkpoint.
+// Leave unexpected states to explicit, checkpoint-scoped reconciliation.
+func unexpectedCheckpointObservation(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	return record.PendingCheckpointExport != nil && record.PausedForCheckpoint != "" && !record.CaptureFenced &&
+		(inspectErr != nil || (obs.State != VMProcessExited && !isIntentionalCheckpointPause(record, obs, inspectErr)))
+}
+
 func isIntentionalCheckpointPause(record InstanceRecord, obs VMObservation, inspectErr error) bool {
 	// Do not require !record.RecoveryRequired: a prior startup attempt may have
 	// set RecoveryRequired=true on a transient Inspect/handle error while
 	// retaining PausedForCheckpoint, and repeated startup recovery must still
 	// revalidate the handle instead of falling through to RecoverCapture.
-	return record.PausedForCheckpoint != "" &&
-		!record.CaptureFenced &&
-		!record.BootRecoveryPending &&
+	return !record.BootRecoveryPending && observedCheckpointPause(record, obs, inspectErr)
+}
+
+func observedCheckpointPause(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	return record.PausedForCheckpoint != "" && !record.CaptureFenced &&
 		inspectErr == nil &&
 		obs.State == VMProcessPaused &&
 		!obs.CaptureInFlight
@@ -440,7 +474,7 @@ func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr err
 		return false
 	}
 	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
-		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced
+		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced && record.PendingCheckpointExport == nil
 }
 
 func (c *Coordinator) adoptVerifiedRunningLocked(
@@ -686,7 +720,10 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 	// accepted checkpoint after a transient Inspect or handle-read failure:
 	// re-verify handle ownership first and only fall through to RecoverCapture
 	// when no durable recovery handle exists on disk.
-	if record.PausedForCheckpoint != "" && !record.CaptureFenced && inspectErr == nil && obs.State == VMProcessPaused && !obs.CaptureInFlight {
+	if unexpectedCheckpointObservation(record, obs, inspectErr) {
+		return ErrCaptureFenced
+	}
+	if observedCheckpointPause(record, obs, inspectErr) {
 		hasHandle, handleErr := c.hasCheckpointRecoveryHandle(ctx, record.Config.Identity, record.PausedForCheckpoint)
 		if handleErr != nil {
 			return handleErr
@@ -748,12 +785,15 @@ func (c *Coordinator) ReconcileCheckpointPause(ctx context.Context, identity fas
 		return fmt.Errorf("%w: reconcile target %s does not match durable attempt",
 			ErrIdentityMismatch, identity.SandboxUID)
 	}
-	if record.Phase == InstancePhaseTerminalFailed || record.PausedForCheckpoint != checkpointID {
+	// Rollback clears the intentional-pause marker before recovering
+	// volumes. A failed abort still belongs to the same checkpoint.
+	retrying := record.CaptureFenced && record.PendingCheckpointExport != nil && record.PendingCheckpointExport.UID == checkpointID
+	if record.Phase == InstancePhaseTerminalFailed || (record.PausedForCheckpoint != checkpointID && !retrying) {
 		return nil
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
-	if c.hasCaptureEvidence(record, obs, inspectErr) {
+	if c.hasCaptureEvidence(record, obs, inspectErr) || (record.PendingCheckpointExport != nil && inspectErr == nil && obs.State == VMProcessRunning) {
 		var exitedWithoutState bool
 		obs, inspectErr, exitedWithoutState, err = c.reconcileCaptureFenceLocked(ctx, &record, obs, inspectErr)
 		if err != nil {
@@ -780,7 +820,7 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 	case VMProcessExited:
 		return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
 	case VMProcessRunning:
-		if !obs.BootVerified || obs.CaptureInFlight {
+		if !obs.BootVerified || obs.CaptureInFlight || record.PendingCheckpointExport != nil {
 			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
 		}
 		if _, err := c.restoreProtectionLocked(ctx, &record, false); err != nil {
@@ -843,7 +883,7 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 		_ = c.store.Commit(ctx, *record)
 		return obs, inspectErr, false, err
 	}
-	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+	if recErr := c.recoverSourceCapture(ctx, record); recErr != nil {
 		record.RecoveryRequired = true
 		_ = c.store.Commit(ctx, *record)
 		return obs, inspectErr, false, recErr
@@ -869,7 +909,7 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 // clears persisted PausedVolumes before returning to RecoverCapture.
 func (c *Coordinator) ensureVolumeLocksBeforeRecoverCapture(ctx context.Context, record *InstanceRecord) error {
 	hadPausedVolumes := len(record.PausedVolumes) > 0
-	if hadPausedVolumes && (!record.CaptureFenced || record.PausedForCheckpoint != "") {
+	if (hadPausedVolumes || record.PendingCheckpointExport != nil) && (!record.CaptureFenced || record.PausedForCheckpoint != "") {
 		record.CaptureFenced = true
 		record.PausedForCheckpoint = ""
 		if err := c.store.Commit(ctx, *record); err != nil {

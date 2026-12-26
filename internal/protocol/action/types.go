@@ -32,8 +32,10 @@ const (
 	// authoritative over later binding replays. The envelope shape is the
 	// vault transfer's (SnapshotTransfer{Path}, registered fence), served by
 	// the same egress Handler.
-	OperationPolicyExport Operation = "POLICY_EXPORT"
-	OperationPolicyImport Operation = "POLICY_IMPORT"
+	OperationPolicyExport      Operation = "POLICY_EXPORT"
+	OperationPolicyImport      Operation = "POLICY_IMPORT"
+	OperationVaultAbortExport  Operation = "VAULT_ABORT_EXPORT"
+	OperationPolicyAbortExport Operation = "POLICY_ABORT_EXPORT"
 )
 
 type LifecycleHook string
@@ -86,13 +88,20 @@ const (
 	SnapshotScopeTemplate   = "template"
 )
 
+type CheckpointExport struct {
+	UID               string `json:"uid"`
+	Epoch             uint64 `json:"epoch"`
+	HandlerInstanceID string `json:"handlerInstanceId"`
+}
+
 // SnapshotTransfer names the driver-provided staging file for one subject's
 // state snapshot: the export target inside the snapshot bundle, or the
 // bundle source at restore. One file per invocation; the path is Pod-local
 // and validated by the Handler (absolute, no parent traversal). The bytes
 // never cross the envelope: the Handler copies/reads the file itself.
 type SnapshotTransfer struct {
-	Path string `json:"path"`
+	Path       string            `json:"path,omitempty"`
+	Checkpoint *CheckpointExport `json:"checkpoint,omitempty"`
 	// Seal governs the subject latch on export (absent = sealed, the
 	// checkpoint semantics): a sealed subject answers its relay surface
 	// with 409 until an import re-owns the record — the pause window must
@@ -139,6 +148,8 @@ type HandlerStatus struct {
 	// only — the pre-transfer semantics, where SET_BINDING is the only
 	// policy channel.
 	PolicyTransfer bool `json:"policyTransfer,omitempty"`
+	// Echo a positive epoch with the Handler instance on checkpoint exports and aborts.
+	CheckpointExportEpoch uint64 `json:"checkpointExportEpoch,omitempty"`
 	// TemplateStateExport reports that the Handler supports the TEMPLATE
 	// state-carry semantics on top of the transfer operations: seal-free
 	// exports (SnapshotTransfer.Seal=false — the source keeps its relay

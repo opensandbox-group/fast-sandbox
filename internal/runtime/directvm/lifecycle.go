@@ -704,7 +704,7 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	// volume locks, never resume/thaw the guest or block deletion waiting for
 	// leases that the orphan reconciler may already have reclaimed: kill the
 	// paused VMM directly and release volumes with NeedsRecovery=true.
-	if record.CaptureFenced && len(record.PausedVolumes) > 0 {
+	if record.CaptureFenced && (len(record.PausedVolumes) > 0 || record.PendingCheckpointExport != nil) {
 		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
 			alreadyExited:         false,
 			quiesceVolumes:        false,
@@ -782,7 +782,7 @@ func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletap
 	// paused VMM directly without resuming/thawing and clear PausedVolumes so
 	// ReapSandbox releases any remaining leases rather than preserving them.
 	abortedPausedVolumes := record.CaptureFenced && len(record.PausedVolumes) > 0
-	if !abortedPausedVolumes {
+	if !abortedPausedVolumes && record.PendingCheckpointExport == nil {
 		if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
 			return err
 		}
@@ -791,6 +791,7 @@ func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletap
 		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
 	}
 	record.Phase = InstancePhaseReaping
+	record.PendingCheckpointExport = nil
 	record.PID = 0
 	record.CaptureFenced = false
 	record.PausedForCheckpoint = ""

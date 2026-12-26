@@ -76,13 +76,32 @@ type StateMover interface {
 	ImportState(ctx context.Context, sandboxUID string, kind StateKind, bundlePath string) error
 }
 
+// CheckpointExport pins the source and the kinds that can take a seal.
+// No bundle path survives here: absence of a file does not imply no seal.
+type CheckpointExport struct {
+	UID               string `json:"uid"`
+	Epoch             uint64 `json:"epoch"`
+	Handler           string `json:"handler"`
+	HandlerInstanceID string `json:"handlerInstanceId"`
+	Vault             bool   `json:"vault,omitempty"`
+	Policy            bool   `json:"policy,omitempty"`
+}
+
+// CheckpointStateMover extends StateMover for a source that stays paused.
+// Planning has no side effects. The caller persists the plan before exporting.
+type CheckpointStateMover interface {
+	PlanCheckpointExport(ctx context.Context, source fastletapi.SandboxIdentity) (CheckpointExport, error)
+	AbortCheckpointExport(ctx context.Context, source StateTransferIdentity, export CheckpointExport) error
+}
+
 // StateTransferIdentity carries durable runtime identity and network metadata
 // on ctx for StateMover invocations that run before the Action Manager's
 // in-memory per-sandbox table is populated (e.g. Fastlet startup Recover()).
 type StateTransferIdentity struct {
-	Identity fastletapi.SandboxIdentity
-	Network  fastletapi.NetworkAllocation
-	Restored bool
+	Identity   fastletapi.SandboxIdentity
+	Network    fastletapi.NetworkAllocation
+	Restored   bool
+	Checkpoint *CheckpointExport
 }
 
 type stateTransferIdentityKey struct{}

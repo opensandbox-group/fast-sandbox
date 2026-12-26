@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -892,4 +893,150 @@ func TestKeepPausedCheckpointStaysPausedAndRollsBackOnSyncFailure(t *testing.T) 
 		})
 		require.ErrorIs(t, err, runtimecontract.ErrInvalidConfig)
 	})
+}
+
+type checkpointMover struct {
+	*fakeStateMover
+	beforeExport func(runtimecontract.StateTransferIdentity)
+	aborts       []runtimecontract.CheckpointExport
+	abortErr     error
+}
+
+func (*checkpointMover) PlanCheckpointExport(context.Context, fastletapi.SandboxIdentity) (runtimecontract.CheckpointExport, error) {
+	return runtimecontract.CheckpointExport{Handler: "egress", HandlerInstanceID: "handler", Vault: true, Policy: true, Epoch: 7}, nil
+}
+
+func (m *checkpointMover) ExportState(ctx context.Context, uid string, kind runtimecontract.StateKind, path string) error {
+	source, _ := runtimecontract.StateTransferIdentityFromContext(ctx)
+	m.beforeExport(source)
+	return m.fakeStateMover.ExportState(ctx, uid, kind, path)
+}
+
+func (m *checkpointMover) AbortCheckpointExport(ctx context.Context, source runtimecontract.StateTransferIdentity, export runtimecontract.CheckpointExport) error {
+	m.events.add("abort:" + export.UID)
+	m.aborts = append(m.aborts, export)
+	return errors.Join(ctx.Err(), m.abortErr)
+}
+
+func TestCheckpointExportRollback(t *testing.T) {
+	for _, scenario := range []string{"cancel", "partial", "restart", "late-cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			var m *checkpointMover
+			h := newTestHarness(t, func(cfg *directvm.Config) {
+				m = &checkpointMover{fakeStateMover: cfg.StateMover.(*fakeStateMover)}
+				cfg.StateMover = m
+			})
+			h.store.jsonRoundTrip = true
+			ctx := context.Background()
+			id := makeIdentity("source", 1, 1)
+			_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+			require.NoError(t, err)
+			m.beforeExport = func(source runtimecontract.StateTransferIdentity) {
+				rec, ok := h.store.get(id.SandboxUID)
+				require.True(t, ok && rec.CaptureFenced)
+				require.Equal(t, id, source.Identity)
+				require.NotNil(t, source.Checkpoint)
+				require.Equal(t, source.Checkpoint, rec.PendingCheckpointExport)
+			}
+			if scenario == "partial" {
+				m.exportErrKind = runtimecontract.StateKindPolicy
+				m.exportErr = errors.New("policy export acknowledgement lost")
+			}
+			if scenario == "restart" || scenario == "late-cancel" {
+				m.abortErr = errors.New("abort acknowledgement lost")
+			}
+			pubctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			input := &runtimecontract.SnapshotInput{
+				SandboxID: id.SandboxUID, Identity: &id, SnapshotID: "local-a", Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+				SnapshotIdentity: &fastletapi.SnapshotIdentity{SnapshotUID: "checkpoint-a", Sandbox: id},
+				OnPublishing:     func(runtimecontract.SnapshotPublishingInfo) { cancel(runtimecontract.ErrPublishingCanceled) },
+			}
+			h.events.reset()
+			_, err = h.coord.CreateSnapshot(pubctx, input)
+			require.Error(t, err)
+			require.Len(t, m.aborts, 1)
+			require.Equal(t, "checkpoint-a", m.aborts[0].UID)
+			if m.abortErr != nil {
+				require.ErrorIs(t, err, m.abortErr)
+				rec, ok := h.store.get(id.SandboxUID)
+				require.True(t, ok && rec.CaptureFenced && rec.RecoveryRequired)
+				require.Equal(t, &m.aborts[0], rec.PendingCheckpointExport)
+				require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+				_, err = h.coord.GetAccessDescriptor(ctx, id)
+				require.Error(t, err)
+				require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "another"))
+				require.Len(t, m.aborts, 1)
+				m.abortErr = nil
+				if scenario == "restart" {
+					_, err = h.coord.Recover(ctx)
+					require.NoError(t, err)
+					require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+				} else {
+					require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "checkpoint-a"))
+				}
+				require.Len(t, m.aborts, 2)
+				require.Equal(t, m.aborts[0], m.aborts[1])
+			}
+			events := h.events.snapshot()
+			abort := slices.Index(events, "abort:checkpoint-a")
+			require.GreaterOrEqual(t, abort, 0)
+			require.Greater(t, slices.Index(events, "vmm.RecoverCapture"), abort)
+			require.Empty(t, m.imported)
+			rec, _ := h.store.get(id.SandboxUID)
+			require.Nil(t, rec.PendingCheckpointExport)
+			require.False(t, rec.CaptureFenced)
+			_, err = h.coord.GetAccessDescriptor(ctx, id)
+			require.NoError(t, err)
+
+			m.exportErr = nil
+			input.OnPublishing = nil
+			input.SnapshotID = "local-b"
+			input.SnapshotIdentity.SnapshotUID = "checkpoint-b"
+			h.events.reset()
+			_, err = h.coord.CreateSnapshot(ctx, input)
+			require.NoError(t, err)
+			require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "checkpoint-a"))
+			require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+			require.NotContains(t, h.events.snapshot(), "abort:checkpoint-b")
+			require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+			rec, _ = h.store.get(id.SandboxUID)
+			require.NotNil(t, rec.PendingCheckpointExport)
+			require.Equal(t, "checkpoint-b", rec.PendingCheckpointExport.UID)
+			require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "checkpoint-b"))
+			require.Contains(t, h.events.snapshot(), "abort:checkpoint-b")
+		})
+	}
+}
+
+func TestCheckpointExportNeedsExplicitAbortOnUnexpectedRunning(t *testing.T) {
+	var m *checkpointMover
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		m = &checkpointMover{fakeStateMover: cfg.StateMover.(*fakeStateMover)}
+		cfg.StateMover = m
+	})
+	ctx := context.Background()
+	id := makeIdentity("source", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+	m.beforeExport = func(runtimecontract.StateTransferIdentity) {}
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID: id.SandboxUID, Identity: &id, SnapshotID: "a", Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+	})
+	require.NoError(t, err)
+	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessRunning, bootVerified: true})
+	require.ErrorIs(t, h.coord.ReconcileSandbox(ctx, id), directvm.ErrCaptureFenced)
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.Error(t, err)
+	require.Empty(t, m.aborts)
+	h.vmm.recoverCaptureErr = errors.New("uncertain thaw")
+	require.ErrorIs(t, h.coord.ReconcileCheckpointPause(ctx, id, "a"), h.vmm.recoverCaptureErr)
+	rec, _ := h.store.get(id.SandboxUID)
+	require.NotNil(t, rec.PendingCheckpointExport)
+	h.vmm.recoverCaptureErr = nil
+	require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "a"))
+	require.Len(t, m.aborts, 2)
+	require.Equal(t, m.aborts[0], m.aborts[1])
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.NoError(t, err)
 }
