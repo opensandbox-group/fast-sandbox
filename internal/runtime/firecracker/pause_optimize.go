@@ -115,6 +115,23 @@ func shouldOptimizeBeforePause(spec directvm.CaptureSpec, kind fastletapi.Snapsh
 	return spec.Optimize && kind == fastletapi.SnapshotKindCheckpoint && fastletapi.NormalizeSnapshotMode(spec.Mode) == fastletapi.SnapshotModeFull
 }
 
+func (e *VMMEngine) maybeOptimizeCapture(
+	ctx context.Context,
+	spec directvm.CaptureSpec,
+	kind fastletapi.SnapshotKind,
+	sandboxID string,
+	state *SandboxState,
+	pid int,
+	endpoint string,
+	isDiff bool,
+) error {
+	if !shouldOptimizeBeforePause(spec, kind) {
+		return nil
+	}
+	_, err := e.maybeOptimizeBeforePause(ctx, sandboxID, state, pid, endpoint, isDiff)
+	return err
+}
+
 func buildPauseOptimizeOptions(isDiff bool) guestcontrol.PauseOptimizeOptions {
 	opts := guestcontrol.PauseOptimizeOptions{
 		FreezeWorkloadsMs: pauseOptimizeFreezeWorkloadsMs,

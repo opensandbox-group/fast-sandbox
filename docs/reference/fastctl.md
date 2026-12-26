@@ -76,10 +76,13 @@ Reset, pause, resume, and delete:
 ```bash
 fastctl run my-sandbox --image alpine --pool default-pool --paused-retention 24h
 fastctl pause my-sandbox
+fastctl pause my-sandbox --optimize
 fastctl resume my-sandbox --expires-at 1785380400
 fastctl reset my-sandbox
 fastctl delete my-sandbox
 ```
+
+`fastctl pause --optimize` (default `false`) requests single-use, best-effort pre-pause memory reclamation (clean guest page cache and reclaimable slabs) before capturing a Full Firecracker checkpoint. It does not persist to subsequent pauses and is skipped without error on older Fastlets, non-FPR VMs, or legacy templates that do not advertise `optimize_pause`.
 
 ## OpenSandbox adapter
 
