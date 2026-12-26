@@ -16,6 +16,12 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
+type reconciledSandbox struct {
+	metadata   *SandboxMetadata
+	identity   fastletapi.SandboxIdentity
+	hasActions bool
+}
+
 // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
 // the volatile RouteStore from runtime-backed manager state and is the only
 // operation that restores route readiness after a proxy control disconnect.
@@ -91,45 +97,57 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		m.MarkProxyRouteUnavailable()
 		return err
 	}
-	var completed []*SandboxMetadata
-	var completedWithActions []bool
+	completed := m.completeReconciledSandboxes(publishedOwners)
+	m.routeMu.Unlock()
+	routeLocked = false
+	m.runReconciledCompletionHooks(ctx, completed)
+	return nil
+}
+
+func (m *SandboxManager) completeReconciledSandboxes(publishedOwners []*SandboxMetadata) []reconciledSandbox {
+	var completed []reconciledSandbox
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	readinessChanged := !m.routeReady
 	for _, sandbox := range publishedOwners {
 		uid := sandbox.Config.Identity.SandboxUID
-		if m.sandboxes[uid] == sandbox && m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
-			hasActions := len(sandbox.ActionBindingStatuses) > 0
-			if !hasActions {
-				sandbox.Phase = sandboxStateRunning
-				m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
-				klog.InfoS("sandbox data plane ready; route published", "sandboxID", uid)
-				readinessChanged = true
-			} else {
-				sandbox.Phase = sandboxStatePublishingRoute
-			}
-			completed = append(completed, sandbox)
-			completedWithActions = append(completedWithActions, hasActions)
+		if m.sandboxes[uid] != sandbox || !m.runtimeWorkAllowedLocked(sandbox) || (sandbox.Phase != sandboxStateRoutePending && sandbox.Phase != sandboxStateRouteUnavailable) {
+			continue
 		}
+		hasActions := len(sandbox.ActionBindingStatuses) > 0
+		if !hasActions {
+			sandbox.Phase = sandboxStateRunning
+			m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
+			klog.InfoS("sandbox data plane ready; route published", "sandboxID", uid)
+			readinessChanged = true
+		} else {
+			sandbox.Phase = sandboxStatePublishingRoute
+		}
+		completed = append(completed, reconciledSandbox{
+			metadata:   sandbox,
+			identity:   sandbox.Config.Identity,
+			hasActions: hasActions,
+		})
 	}
 	m.routeReady = true
 	if readinessChanged {
 		m.signalReadinessChangedLocked()
 	}
-	m.mu.Unlock()
-	m.routeMu.Unlock()
-	routeLocked = false
-	for i, sandbox := range completed {
+	return completed
+}
+
+func (m *SandboxManager) runReconciledCompletionHooks(ctx context.Context, completed []reconciledSandbox) {
+	for _, entry := range completed {
 		hookCtx, cancel := context.WithTimeout(
-			observability.WithIdentity(context.WithoutCancel(ctx), runtimeIdentity(sandbox.Config.Identity)),
+			observability.WithIdentity(context.WithoutCancel(ctx), runtimeIdentity(entry.identity)),
 			5*time.Second,
 		)
-		m.recordActionHook(hookCtx, sandbox, actionapi.LifecycleHookDataPlaneReady, 2)
+		m.recordActionHook(hookCtx, entry.metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 		cancel()
-		if completedWithActions[i] {
-			m.promoteDataPlaneReadyActions(sandbox)
+		if entry.hasActions {
+			m.promoteDataPlaneReadyActions(entry.metadata)
 		}
 	}
-	return nil
 }
 
 func (m *SandboxManager) MarkProxyRouteUnavailable() {
