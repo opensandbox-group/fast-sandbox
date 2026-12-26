@@ -58,6 +58,12 @@ type commandResult struct {
 	ErrorValue string
 }
 
+func validFailureCode(code *int) bool {
+	// Execd uses -1 for signals. Other process statuses must fit in a byte
+	// since a value like 256 would make the CLI exit successfully on Unix.
+	return code != nil && (*code == -1 || (*code > 0 && *code <= 255))
+}
+
 func runOpenSandboxCommand(ctx context.Context, adapter *sandboxclient.OpenSandboxExecd, sandbox sandboxclient.SandboxRef, command string, timeout time.Duration) (commandResult, error) {
 	client, _, err := adapter.Client(ctx, sandbox)
 	if err != nil {
@@ -76,8 +82,9 @@ func runOpenSandboxCommand(ctx context.Context, adapter *sandboxclient.OpenSandb
 			EName    string `json:"ename,omitempty"`
 			EValue   string `json:"evalue,omitempty"`
 			Error    *struct {
-				EName  string `json:"ename,omitempty"`
-				EValue string `json:"evalue,omitempty"`
+				EName    string `json:"ename,omitempty"`
+				EValue   string `json:"evalue,omitempty"`
+				ExitCode *int   `json:"exit_code,omitempty"`
 			} `json:"error,omitempty"`
 		}
 		if json.Unmarshal([]byte(event.Data), &payload) != nil {
@@ -96,20 +103,26 @@ func runOpenSandboxCommand(ctx context.Context, adapter *sandboxclient.OpenSandb
 			return writeErr
 		case "error":
 			result.ErrorName, result.ErrorValue = payload.EName, payload.EValue
+			result.ExitCode = payload.ExitCode
 			if payload.Error != nil {
 				result.ErrorName, result.ErrorValue = payload.Error.EName, payload.Error.EValue
-			}
-			result.ExitCode = payload.ExitCode
-			if result.ExitCode == nil {
-				if code, parseErr := strconv.Atoi(result.ErrorValue); parseErr == nil {
-					result.ExitCode = &code
+				if validFailureCode(payload.Error.ExitCode) {
+					result.ExitCode = payload.Error.ExitCode
 				}
 			}
+			if !validFailureCode(result.ExitCode) {
+				code, parseErr := strconv.Atoi(result.ErrorValue)
+				if parseErr != nil || !validFailureCode(&code) {
+					code = 1
+				}
+				result.ExitCode = &code
+			}
 		case "execution_complete":
-			result.ExitCode = payload.ExitCode
-			if result.ExitCode == nil && result.ErrorName == "" {
-				zero := 0
-				result.ExitCode = &zero
+			if result.ExitCode == nil || validFailureCode(payload.ExitCode) {
+				result.ExitCode = payload.ExitCode
+			}
+			if result.ExitCode == nil {
+				result.ExitCode = new(int)
 			}
 		}
 		return nil
