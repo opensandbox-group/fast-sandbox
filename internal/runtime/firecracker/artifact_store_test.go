@@ -612,6 +612,7 @@ type artifactStoreTestAgent struct {
 	leaseCalls   int
 	releaseCalls []string
 	unpinCalls   []string
+	unpinReqs    []string
 	publishCalls []struct {
 		kind string
 		key  string
@@ -693,10 +694,11 @@ func (a *artifactStoreTestAgent) PinCheckpoint(context.Context, string, string, 
 	return "", nil
 }
 
-func (a *artifactStoreTestAgent) UnpinImage(_ context.Context, _, image string) error {
+func (a *artifactStoreTestAgent) UnpinImage(_ context.Context, requestID, image string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.unpinCalls = append(a.unpinCalls, image)
+	a.unpinReqs = append(a.unpinReqs, requestID)
 	return nil
 }
 
@@ -1350,6 +1352,33 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 	err = store2.ReleaseBoot(context.Background(), testVMRef(unowned))
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 	assert.DirExists(t, unownedHome)
+}
+
+// The node agent binds a completed request ID to the Fastlet Pod that sent it,
+// so a Sandbox that moves to another Pod on the same node must not be
+// released under the request ID its first Pod already used.
+func TestArtifactStoreNativeUnpinRequestIDIsScopedToFastletPod(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
+
+	for attempt, podUID := range []string{"pod-a", "pod-b"} {
+		store := h.newStore(func(c *ArtifactStoreConfig) { c.PodUID = podUID })
+		id := artifactTestIdentity("sb-moved", 1, int64(attempt+1))
+		id.FastletPodUID = podUID
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		source, err := store.ResolveBoot(context.Background(), cfg)
+		require.NoError(t, err)
+		_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
+		require.NoError(t, err)
+		require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id)))
+	}
+
+	require.Len(t, h.agent.unpinReqs, 2)
+	assert.NotEqual(t, h.agent.unpinReqs[0], h.agent.unpinReqs[1])
 }
 
 func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t *testing.T) {
