@@ -28,6 +28,10 @@ var updateCmd = &cobra.Command{
 	Short: "Update sandbox configuration",
 	Long: `Update sandbox properties such as expiration, failure policy, or metadata.
 
+Choose at most one of --expire-time, --failure-policy, --recovery-timeout,
+--action, or --clear-actions. You can repeat --action and combine metadata
+changes with any one of these options.
+
 Examples:
   # Extend expiration to 1 hour from now
   fastctl update my-sandbox --expire-time $(($(date +%s) + 3600))
@@ -44,6 +48,23 @@ Examples:
   # Update recovery timeout
   fastctl update my-sandbox --recovery-timeout 120`,
 	Args: cobra.ExactArgs(1),
+	PreRunE: func(cmd *cobra.Command, _ []string) error {
+		// UpdateSandboxRequest.update is a oneof. Metadata is independent.
+		selected := ""
+		if clearActionBindings {
+			selected = "clear-actions"
+		}
+		for _, name := range []string{"expire-time", "failure-policy", "recovery-timeout", "action"} {
+			if !cmd.Flags().Changed(name) {
+				continue
+			}
+			if selected != "" {
+				return fmt.Errorf("use separate update commands for --%s and --%s", selected, name)
+			}
+			selected = name
+		}
+		return nil
+	},
 	Run: func(cmd *cobra.Command, args []string) {
 		sandboxName := args[0]
 		namespace := viper.GetString("namespace")
@@ -91,9 +112,6 @@ Examples:
 		}
 
 		if cmd.Flags().Changed("action") || clearActionBindings {
-			if cmd.Flags().Changed("action") && clearActionBindings {
-				exitWithErrorf("--action and --clear-actions cannot be used together")
-			}
 			bindings, err := parseActionBindings(updateActionBindings)
 			if err != nil {
 				exitWithError(err)
