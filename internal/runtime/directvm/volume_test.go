@@ -2926,6 +2926,7 @@ func TestCheckpointVaultImportFailureBeforeVMMRestoreRePausesRWOVolume(t *testin
 	}
 	_, err = h.coord.EnsureSandbox(context.Background(), in2)
 	require.ErrorContains(t, err, "unknown vault key id")
+	require.ErrorIs(t, err, runtimecontract.ErrCheckpointPreserved, "pre-launch vault import abort must signal CheckpointPreserved for cold-resume workers")
 	require.NotContains(t, h.events.snapshot(), "store.Commit:Starting", "VAULT_IMPORT must run while Phase is still Preparing so crashes re-pause RWO volumes cleanly")
 	require.NotContains(t, h.events.snapshot(), "vmm.Restore", "VAULT_IMPORT must abort before thawing RWO checkpoint vCPUs")
 	_, exists := h.store.get(id2.SandboxUID)

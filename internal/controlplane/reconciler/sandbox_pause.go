@@ -1296,6 +1296,133 @@ func projectResumeFromCheckpoint(status *apiv1alpha2.SandboxStatus, sandbox *api
 	setSandboxSuspendedCondition(status, sandbox.Generation, false, "Resuming", "Sandbox is resuming from its checkpoint")
 }
 
+// rollbackPreLaunchColdResumeFailure recovers from a cold-resume background
+// boot failure that aborted strictly before VMM launch/thaw (e.g., pre-launch
+// VAULT_IMPORT failure inside runImageBootWorker). It tombstones/deletes the
+// failed attempt on Fastlet, advances consumed fences, restores Paused or
+// Publishing status with the one-shot checkpoint intact, and reverts
+// spec.state=Paused so operators can remediate and retry ResumeSandbox.
+func (r *SandboxReconciler) rollbackPreLaunchColdResumeFailure(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	assigned *apiv1alpha2.Sandbox,
+	observed *fastletapi.SandboxStatus,
+) (ctrl.Result, error) {
+	if err := orchestrator.DeleteRuntime(ctx, assigned); err != nil {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, err
+	}
+	gone, err := orchestrator.RuntimeGone(ctx, assigned)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, err
+	}
+	if !gone {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+	}
+	msg := strings.TrimSpace(observed.Runtime.Message)
+	if msg == "" {
+		msg = "Sandbox resume aborted before runtime launch; remaining paused"
+	}
+	rolledBack, err := r.rollbackPreLaunchColdResumeStatus(ctx, assigned, observed, msg)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !rolledBack {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if err := r.rollbackPreLaunchColdResumeSpec(ctx, assigned, observed); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *SandboxReconciler) rollbackPreLaunchColdResumeStatus(
+	ctx context.Context,
+	assigned *apiv1alpha2.Sandbox,
+	observed *fastletapi.SandboxStatus,
+	msg string,
+) (bool, error) {
+	key := client.ObjectKeyFromObject(assigned)
+	rolledBack := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := r.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != assigned.UID || current.DeletionTimestamp != nil || current.Spec.State == apiv1alpha2.SandboxStatePaused {
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if !observedMatchesAssignment(&current, envelope, observed) {
+			return nil
+		}
+		if current.Status.Runtime.Checkpoint == nil {
+			return nil
+		}
+		targetState := apiv1alpha2.RuntimePaused
+		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) {
+			targetState = apiv1alpha2.RuntimePublishing
+		}
+		current.Status.Placement = apiv1alpha2.PlacementStatus{
+			Attempt: max(current.Status.Placement.Attempt, envelope.Attempt),
+		}
+		current.Status.Runtime.Generation = max(current.Status.Runtime.Generation, envelope.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+		current.Status.DataPlane.RouteGeneration = max(current.Status.DataPlane.RouteGeneration, envelope.RouteGeneration+1)
+		setControllerStates(&current.Status, targetState, apiv1alpha2.DataPlaneUnavailable, msg)
+		apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+			Type: apiv1alpha2.SandboxConditionReady, Status: metav1.ConditionFalse,
+			Reason: "ResumeFailed", Message: msg,
+			ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now(),
+		})
+		setSandboxSuspendedCondition(&current.Status, current.Generation, true, "ResumeFailed", msg)
+		if current.Status.Runtime.PausedExpireTime == nil {
+			current.Status.Runtime.PausedExpireTime = lifecycle.PausedExpiration(&current, r.retentionConfig())
+		}
+		current.Status.ObservedGeneration = current.Generation
+		if err := r.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		rolledBack = true
+		return nil
+	})
+	return rolledBack, err
+}
+
+func (r *SandboxReconciler) rollbackPreLaunchColdResumeSpec(
+	ctx context.Context,
+	assigned *apiv1alpha2.Sandbox,
+	observed *fastletapi.SandboxStatus,
+) error {
+	key := client.ObjectKeyFromObject(assigned)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := r.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != assigned.UID || current.DeletionTimestamp != nil || current.Spec.State == apiv1alpha2.SandboxStatePaused {
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if !observedMatchesAssignment(&current, envelope, observed) {
+			return nil
+		}
+		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		if current.Annotations != nil {
+			delete(current.Annotations, assignment.AnnotationAssignment)
+			delete(current.Annotations, assignment.AnnotationTraceParent)
+			delete(current.Annotations, assignment.AnnotationTraceState)
+			delete(current.Annotations, assignment.AnnotationTraceTarget)
+			delete(current.Annotations, lifecycle.AnnotationResume)
+		}
+		return r.Update(ctx, &current)
+	})
+}
+
 // setSandboxSuspendedCondition maintains the pause lifecycle condition.
 func setSandboxSuspendedCondition(status *apiv1alpha2.SandboxStatus, generation int64, suspended bool, reason, message string) {
 	conditionStatus := metav1.ConditionFalse

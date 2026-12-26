@@ -2934,3 +2934,116 @@ func TestProjectResumeFromCheckpointTerminalFailureSurfacesRuntimeFailed(t *test
 	require.Zero(t, sbx.Status.Runtime.PauseAttempt)
 	require.True(t, sbx.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
 }
+
+func TestReconcileEnsureRollsBackPreLaunchColdResumeFailurePreservingCheckpoint(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	// First let controller reconcile once to populate resolved resources & assignment.
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	assign, err := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, err)
+	require.NotNil(t, assign)
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[lifecycle.AnnotationResume] = `{"pauseID":"p1","checkpointID":"ckpt-cold-vault"}`
+	require.NoError(t, reconciler.Update(ctx, current))
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	now := metav1.Now()
+	current.Status.Placement = assign.StatusPlacement()
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimeResuming,
+		Generation: assign.InstanceGeneration,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-cold-vault",
+			ManifestRef:    "s3://bucket/ckpt-cold-vault/manifest.json",
+			ArtifactDigest: "sha256:coldvault1",
+			PausedAt:       &now,
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+		},
+	}
+	current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+
+	fastlet.mu.Lock()
+	fastlet.ensurePhase = "failed-checkpoint-preserved"
+	fastlet.runtimes[string(current.UID)] = "failed-checkpoint-preserved"
+	fastlet.mu.Unlock()
+
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+
+	updated := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, updated.Spec.State, "pre-launch cold resume failure must revert spec.state to Paused for retry")
+	require.Equal(t, apiv1alpha2.RuntimePaused, updated.Status.Runtime.State)
+	require.True(t, updated.Status.Runtime.CheckpointActive(), "checkpoint must remain active and protected from GC")
+	require.NotNil(t, updated.Status.Runtime.Checkpoint)
+	require.Equal(t, "ckpt-cold-vault", updated.Status.Runtime.Checkpoint.CheckpointID)
+	require.Empty(t, updated.Status.Placement.FastletName)
+	require.Equal(t, assign.Attempt, updated.Status.Placement.Attempt)
+	require.Equal(t, assign.RouteGeneration+1, updated.Status.DataPlane.RouteGeneration, "consumed route generation must advance")
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "ResumeFailed"))
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "ResumeFailed"))
+	env, envErr := assignment.AssignmentFromAnnotation(updated)
+	require.NoError(t, envErr)
+	require.Nil(t, env, "consumed assignment annotation must be cleared")
+	require.Empty(t, updated.Annotations[lifecycle.AnnotationResume], "resume annotation must be cleared for clean retry")
+
+	fastlet.mu.Lock()
+	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "failed pre-launch attempt must be deleted/tombstoned on Fastlet")
+	require.Zero(t, fastlet.snapshotDeleteCall, "preserved checkpoint must not be canceled or deleted")
+	fastlet.mu.Unlock()
+}
+
+func TestReconcileEnsureCancelsPublishingUploadOnTerminalResumeFailure(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	assign, err := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, err)
+	require.NotNil(t, assign)
+
+	now := metav1.Now()
+	current.Status.Placement = assign.StatusPlacement()
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimeResuming,
+		Generation: assign.InstanceGeneration,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-pub-term",
+			ManifestRef:    "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("e", 64),
+			ArtifactDigest: strings.Repeat("e", 64),
+			PausedAt:       &now,
+			FastletName:    "fastlet-a",
+			FastletPodUID:  "pod-a",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+		},
+	}
+	current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectPhase = fastletapi.SnapshotPhasePublishing
+	fastlet.ensurePhase = "failed"
+	fastlet.runtimes[string(current.UID)] = "failed"
+	fastlet.mu.Unlock()
+
+	_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	updated := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
+	require.Nil(t, updated.Status.Runtime.Checkpoint, "terminal resume failure must clear Checkpoint")
+
+	fastlet.mu.Lock()
+	require.GreaterOrEqual(t, fastlet.snapshotDeleteCall, 1, "terminal resume failure must cancel superseded Publishing upload")
+	require.NotNil(t, fastlet.lastSnapshotDelete)
+	require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "ckpt-pub-term", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+	fastlet.mu.Unlock()
+}

@@ -253,6 +253,11 @@ func controllerObservation(sandboxID, phase string) *fastletapi.SandboxStatus {
 		status.Runtime.State = fastletapi.RuntimeStateFailed
 		status.Runtime.Message = "runtime exited unexpectedly"
 		status.DataPlane.State = fastletapi.DataPlaneStateFailed
+	case "failed-checkpoint-preserved":
+		status.Runtime.State = fastletapi.RuntimeStateFailed
+		status.Runtime.Message = "import vault state: unknown vault key id"
+		status.Runtime.CheckpointPreserved = true
+		status.DataPlane.State = fastletapi.DataPlaneStateFailed
 	default:
 		status.Runtime.State = fastletapi.RuntimeStateCreating
 		status.DataPlane.State = fastletapi.DataPlaneStatePending
@@ -442,7 +447,7 @@ func TestTerminalRuntimeFailureDoesNotCrossAssignmentFence(t *testing.T) {
 	require.NoError(t, assignment.SetAssignmentAnnotation(current, next))
 	require.NoError(t, reconciler.Update(t.Context(), current))
 
-	persisted, err := reconciler.persistTerminalRuntimeFailure(t.Context(), current, observed)
+	persisted, _, err := reconciler.persistTerminalRuntimeFailure(t.Context(), current, observed)
 	require.NoError(t, err)
 	require.False(t, persisted)
 	current = getControllerSandbox(t, reconciler, sandbox.Name)

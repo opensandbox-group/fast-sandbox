@@ -1008,6 +1008,16 @@ func (s *Server) executeFastPathResume(
 	if err != nil {
 		return nil, err
 	}
+	if observed.Runtime.State == fastletapi.RuntimeStateFailed && observed.Runtime.CheckpointPreserved {
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume aborted before VM launch"
+		}
+		if rbErr := s.rollbackRejectedResume(ctx, orchestrator, accepted, errors.New(msg)); rbErr != nil {
+			return nil, rbErr
+		}
+		return nil, status.Error(codes.FailedPrecondition, msg)
+	}
 	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, orchestrator, accepted.sandbox, accepted.assignment, observed)
 	if err != nil {
 		return nil, err

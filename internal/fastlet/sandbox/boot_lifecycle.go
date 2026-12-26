@@ -18,6 +18,7 @@ import (
 
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -252,11 +253,13 @@ func (m *SandboxManager) failImageBoot(ctx context.Context, metadata *SandboxMet
 		return
 	}
 	phase := sandboxStateCreateFailed
+	checkpointPreserved := metadata.Config.Desired.Restore != nil && errors.Is(cause, runtimecontract.ErrCheckpointPreserved)
 	if err := m.cleanupFailedCreate(ctx, metadata); err != nil {
 		phase = sandboxStateCreateCleanupFailed
+		checkpointPreserved = false
 		cause = fmt.Errorf("%w; cleanup failed: %w", cause, err)
 	}
-	m.markCreateFailed(metadata, phase, cause)
+	m.markCreateFailedWithPreservation(metadata, phase, cause, checkpointPreserved)
 }
 
 // markCreateFailed reports a cold Sandbox whose background boot cannot
@@ -264,6 +267,10 @@ func (m *SandboxManager) failImageBoot(ctx context.Context, metadata *SandboxMet
 // and the regular delete path removes it. Only create-failed releases its
 // admission capacity; create-cleanup-failed keeps it.
 func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase string, cause error) {
+	m.markCreateFailedWithPreservation(metadata, phase, cause, false)
+}
+
+func (m *SandboxManager) markCreateFailedWithPreservation(metadata *SandboxMetadata, phase string, cause error, checkpointPreserved bool) {
 	uid := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -273,6 +280,7 @@ func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase strin
 	if metadata.Phase == sandboxStateTerminating {
 		return
 	}
+	metadata.CheckpointPreserved = checkpointPreserved
 	m.setCommitmentPhaseLocked(metadata, phase)
 	m.runtimeMessages[uid] = cause.Error()
 	m.cacheProtection.ProtectHotUntil(metadata.Config.Desired.Image, m.clock.Now().Add(time.Hour))

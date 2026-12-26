@@ -29,7 +29,11 @@ type Metadata struct {
 	// by an Action Handler FailSandbox policy (as opposed to an unexpected VMM
 	// or container exit), so CreateSandbox only returns ErrorActionFailed for
 	// true action failures.
-	ActionTerminalFailed   bool
+	ActionTerminalFailed bool
+	// CheckpointPreserved records that a background cold-resume attempt aborted
+	// strictly before VMM launch/thaw and cleaned up cleanly, leaving the
+	// one-shot checkpoint unconsumed and retryable.
+	CheckpointPreserved    bool
 	Config                 fastletapi.RuntimeSandboxConfig
 	Allocation             fastletapi.RuntimeAllocation
 	ContainerID            string

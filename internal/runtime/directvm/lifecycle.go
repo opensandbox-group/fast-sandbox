@@ -111,20 +111,20 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	prepared, err := c.artifacts.PrepareBoot(ctx, vmRef, source, cfg)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 	record.Prepared = &prepared
 
 	if err := c.validatePreparedBoot(prepared, cfg); err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 4: Prepare shared resources (disk, network slot, cgroup, Infra).
 	res, err := c.prepareResourcesLocked(ctx, &record, prepared)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 4.5: Import carried platform state (vault / policy) while Phase on
@@ -140,7 +140,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		record.PendingPlatformStateImport = true
 		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
 			c.rollbackPreLaunch(ctx, record, res)
-			return nil, err
+			return nil, wrapPreLaunchCheckpointErr(cfg, err)
 		}
 	}
 
@@ -148,12 +148,15 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	record.Phase = InstancePhaseStarting
 	if err := c.store.Commit(ctx, record); err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
 	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res, expectEntrypointRestart)
 	if err != nil {
+		if cfg.Desired.Restore != nil && errors.Is(err, ErrRestoreBeforeVMResume) {
+			return nil, fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
+		}
 		return nil, err
 	}
 
@@ -167,6 +170,13 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	return projectSandbox(record, runtimeObservationFromVM(record, obs, nil), false), nil
+}
+
+func wrapPreLaunchCheckpointErr(cfg fastletapi.RuntimeSandboxConfig, err error) error {
+	if err == nil || cfg.Desired.Restore == nil || errors.Is(err, runtimecontract.ErrCheckpointPreserved) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
 }
 
 func (c *Coordinator) prepareResourcesLocked(
