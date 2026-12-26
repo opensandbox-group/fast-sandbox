@@ -115,6 +115,22 @@ func writeSnapfilesConfig(ctx context.Context, home string, image resolvedImage)
 
 // writeConfig serializes a config to path.
 func writeConfig(path string, config OverlayBDBSConfig) (string, error) {
+	// Background download requires a writable lower.dir. Keep it with the
+	// device config so teardown releases the device before removing its blobs.
+	for i := range config.Lowers {
+		lower := &config.Lowers[i]
+		if lower.File != "" || lower.Dir != "" || lower.Digest == "" {
+			continue
+		}
+		sum := digest.Digest(lower.Digest)
+		if err := sum.Validate(); err != nil {
+			return "", fmt.Errorf("invalid lower digest: %w", err)
+		}
+		lower.Dir = filepath.Join(filepath.Dir(path), ".download-blobs", sum.Algorithm().String(), sum.Encoded())
+		if err := os.MkdirAll(lower.Dir, 0o700); err != nil {
+			return "", fmt.Errorf("create lower download directory: %w", err)
+		}
+	}
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal overlaybd config: %w", err)
