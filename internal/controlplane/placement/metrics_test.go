@@ -6,7 +6,76 @@ import (
 
 	"github.com/stretchr/testify/require"
 	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+func noCandidateCount(t *testing.T, reason string) float64 {
+	t.Helper()
+	registryNoCandidate.WithLabelValues(reason)
+	return gatheredCounterValue(t, "fast_sandbox_registry_no_candidate_total", map[string]string{"reason": reason})
+}
+
+func TestNoCandidateCountsEachPoolReasonOncePerFailedSelection(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	other := readyFastlet("other", 0, 2)
+	other.PoolName = "different"
+	other.RuntimeReady = false
+	seedFastlet(t, registry, other)
+	request := candidate("", "request")
+	noPool := noCandidateCount(t, "no_matching_pool")
+	unavailable := noCandidateCount(t, "runtime_unavailable")
+	require.Empty(t, registry.TopK(request, 1))
+	require.Equal(t, noPool+1, noCandidateCount(t, "no_matching_pool"))
+
+	seedFastlet(t, registry, readyFastlet("full-a", 2, 2))
+	seedFastlet(t, registry, readyFastlet("full-b", 2, 2))
+	draining := readyFastlet("draining", 2, 2)
+	draining.Draining = true
+	seedFastlet(t, registry, draining)
+	full := noCandidateCount(t, "no_slots")
+	drain := noCandidateCount(t, "draining")
+	request.Affinity = FastletAffinity{Mode: AffinityPreferred, FastletName: "full-a"}
+	require.Empty(t, registry.TopK(request, 1))
+	require.Equal(t, full+1, noCandidateCount(t, "no_slots"))
+	require.Equal(t, drain+1, noCandidateCount(t, "draining"))
+	require.Equal(t, unavailable, noCandidateCount(t, "runtime_unavailable"))
+	require.Equal(t, noPool+1, noCandidateCount(t, "no_matching_pool"))
+
+	seedFastlet(t, registry, readyFastlet("fallback", 0, 2))
+	require.Len(t, registry.TopK(request, 1), 1)
+	request.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: "full-a", PodUID: "uid-full-a"}
+	_, err := registry.SelectCandidates(request, 1)
+	require.Error(t, err)
+	require.Equal(t, full+1, noCandidateCount(t, "no_slots"))
+	require.Equal(t, drain+1, noCandidateCount(t, "draining"))
+}
+
+func TestNoCandidateClassifiesRankedRejections(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		mutate func(*FastletInfo)
+	}{
+		{"stale_heartbeat", func(f *FastletInfo) { f.LastHeartbeat = registryNow.Add(-time.Minute) }},
+		{"runtime_unavailable", func(f *FastletInfo) { f.RuntimeReady = false }},
+		{"incompatible_profile", func(f *FastletInfo) { f.ResourceProfileHash = "old" }},
+		{"resource_admission_closed", func(f *FastletInfo) { f.Admission.Resources.State = fastletapi.AdmissionStateBlocked }},
+		{"insufficient_cpu", func(f *FastletInfo) { f.Admission.Resources.Committed.CPU = "4" }},
+		{"insufficient_cpu", func(f *FastletInfo) { f.Admission.Resources.Committed.CPU = "3500m" }},
+		{"insufficient_memory", func(f *FastletInfo) { f.Admission.Resources.Committed.Memory = "8Gi" }},
+		{"insufficient_memory", func(f *FastletInfo) { f.Admission.Resources.Committed.Memory = "7Gi" }},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			info := resourceAwareFastlet("target", 1, fastletapi.AdmissionStateOpen, 1)
+			tc.mutate(&info)
+			seedFastlet(t, registry, info)
+			before := noCandidateCount(t, tc.reason)
+			require.Empty(t, registry.TopK(resourceAwareCandidate("app"), 1))
+			require.Equal(t, before+1, noCandidateCount(t, tc.reason))
+		})
+	}
+}
 
 func TestTopKMetricsClassifyImageAffinityWithoutIdentityLabels(t *testing.T) {
 	hit := imageAffinityResult.WithLabelValues("hit")

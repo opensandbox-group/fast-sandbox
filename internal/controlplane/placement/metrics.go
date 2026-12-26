@@ -20,6 +20,10 @@ var (
 		Help:    "Number of Fastlet candidates before and after hard filtering.",
 		Buckets: []float64{0, 1, 2, 3, 5, 10, 20, 50, 100, 250, 500, 1000, 2500, 5000},
 	}, []string{"state"})
+	registryNoCandidate = controlPlaneMetricFactory.NewCounterVec(prometheus.CounterOpts{
+		Name: "fast_sandbox_registry_no_candidate_total",
+		Help: "Ranked selections with no eligible Fastlet, counted once per distinct rejection reason in the requested Pool.",
+	}, []string{"reason"})
 	imageAffinityResult = controlPlaneMetricFactory.NewCounterVec(prometheus.CounterOpts{
 		Name: "fast_sandbox_image_affinity_result_total",
 		Help: "Image-affinity outcome for Top-K selections.",
@@ -29,6 +33,63 @@ var (
 		Help: "Fastlet placement-affinity outcome by mode and result.",
 	}, []string{"mode", "result"})
 )
+
+type filterResult uint8
+
+const (
+	filterPass filterResult = iota
+	outsidePool
+	missingCapability
+	excludedFastlet
+	missingHeartbeat
+	staleHeartbeat
+	drainingFastlet
+	unavailableRuntime
+	notReady
+	rejectionCooldown
+	noFreeSlots
+	incompatibleProfile
+	hostMemoryPressure
+	resourceAdmissionClosed
+	invalidDemand
+	insufficientCPU
+	insufficientMemory
+)
+
+var rejectionLabels = [...]string{
+	missingCapability:       "missing_capability",
+	excludedFastlet:         "excluded",
+	missingHeartbeat:        "missing_heartbeat",
+	staleHeartbeat:          "stale_heartbeat",
+	drainingFastlet:         "draining",
+	unavailableRuntime:      "runtime_unavailable",
+	notReady:                "not_ready",
+	rejectionCooldown:       "cooldown",
+	noFreeSlots:             "no_slots",
+	incompatibleProfile:     "incompatible_profile",
+	hostMemoryPressure:      "host_memory_pressure",
+	resourceAdmissionClosed: "resource_admission_closed",
+	invalidDemand:           "invalid_demand",
+	insufficientCPU:         "insufficient_cpu",
+	insufficientMemory:      "insufficient_memory",
+}
+
+// Collect flags while scanning slots so metric updates stay outside slot
+// locks and the number of updates is independent of the size of the Pool.
+type rejectionSummary [len(rejectionLabels)]bool
+
+func (s rejectionSummary) recordNoCandidate() {
+	matched := false
+	for reason, label := range rejectionLabels {
+		if label != "" && s[reason] {
+			registryNoCandidate.WithLabelValues(label).Inc()
+			matched = true
+		}
+	}
+	if !matched {
+		registryNoCandidate.WithLabelValues("no_matching_pool").Inc()
+	}
+}
 
 type heartbeatAgeState struct {
 	seen bool

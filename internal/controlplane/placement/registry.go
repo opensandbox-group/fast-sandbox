@@ -832,6 +832,7 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	r.mu.RUnlock()
 
 	heartbeats := heartbeatAgeSummary{}
+	var rejected rejectionSummary
 	var blockedNodes map[string]struct{}
 	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
 		blockedNodes = resourceBlockedNodes(slots, request.Now, staleAfter)
@@ -843,8 +844,9 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		slot.mu.RLock()
 		info := slot.info
 		heartbeats.observe(info.LastHeartbeat, request.Now, staleAfter)
-		if !hardFilter(info, request, staleAfter, blockedNodes, runtimeBlocked) {
+		if reason := hardFilter(&info, &request, staleAfter, blockedNodes, runtimeBlocked); reason != filterPass {
 			slot.mu.RUnlock()
+			rejected[reason] = true
 			continue
 		}
 		load := dominantResourceLoad(info, request)
@@ -908,57 +910,70 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		ranked[index].slot.mu.RUnlock()
 	}
 	recordTopK(len(slots), eligibleCount, request.Image, selectedImageHit)
+	if eligibleCount == 0 {
+		rejected.recordNoCandidate()
+	}
 	return selected
 }
 
-func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) bool {
-	if request.RequiredCapability != "" && !info.SupportsCapability(request.RequiredCapability) {
-		return false
+func hardFilter(info *FastletInfo, request *CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) filterResult {
+	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
+		return outsidePool
 	}
 	if _, excluded := request.ExcludedFastlets[info.ID]; excluded {
-		return false
+		return excludedFastlet
 	}
-	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
-		return false
+	if info.LastHeartbeat.IsZero() {
+		return missingHeartbeat
 	}
-	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || info.NodeRuntimeUnavailable || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {
-		return false
+	if request.Now.Sub(info.LastHeartbeat) > staleAfter {
+		return staleHeartbeat
+	}
+	if request.RequiredCapability != "" && !info.SupportsCapability(request.RequiredCapability) {
+		return missingCapability
+	}
+	if info.Draining {
+		return drainingFastlet
+	}
+	if !info.RuntimeReady || info.NodeRuntimeUnavailable {
+		return unavailableRuntime
+	}
+	if info.AwaitingSurgeAdmission || !info.PodReady || !info.InfraReady {
+		return notReady
 	}
 	if info.NodeName != "" {
 		if _, blocked := runtimeBlockedNodes[nodeRuntimeKey{nodeName: info.NodeName, runtimeName: info.RuntimeName}]; blocked {
-			return false
+			return unavailableRuntime
 		}
 	}
-	if request.Now.Sub(info.LastHeartbeat) > staleAfter || request.Now.Before(info.RejectedUntil) {
-		return false
+	if request.Now.Before(info.RejectedUntil) {
+		return rejectionCooldown
 	}
 	if info.Capacity() <= 0 || info.SchedulingUsed() >= info.Capacity() {
-		return false
+		return noFreeSlots
 	}
-	if request.RuntimeName != "" && info.RuntimeName != request.RuntimeName {
-		return false
-	}
-	if request.RuntimeProfileHash != "" && info.RuntimeProfileHash != request.RuntimeProfileHash {
-		return false
-	}
-	if request.ResourceProfileHash != "" && info.ResourceProfileHash != request.ResourceProfileHash {
-		return false
-	}
-	if request.InfraRevision != "" && info.InfraRevision != request.InfraRevision {
-		return false
-	}
-	if request.FastletRevision != "" && info.FastletRevision != request.FastletRevision {
-		return false
+	if !matchesProfile(info, request) {
+		return incompatibleProfile
 	}
 	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
 		if _, blocked := blockedNodes[info.NodeName]; blocked {
-			return false
+			return hostMemoryPressure
 		}
-		if !resourceEligible(info, request, staleAfter) {
-			return false
+		view, reason := resourceSchedulability(info, request.Now, staleAfter)
+		if reason != filterPass {
+			return reason
 		}
+		return view.fitResult(request.Demand)
 	}
-	return true
+	return filterPass
+}
+
+func matchesProfile(info *FastletInfo, request *CandidateRequest) bool {
+	return (request.RuntimeName == "" || info.RuntimeName == request.RuntimeName) &&
+		(request.RuntimeProfileHash == "" || info.RuntimeProfileHash == request.RuntimeProfileHash) &&
+		(request.ResourceProfileHash == "" || info.ResourceProfileHash == request.ResourceProfileHash) &&
+		(request.InfraRevision == "" || info.InfraRevision == request.InfraRevision) &&
+		(request.FastletRevision == "" || info.FastletRevision == request.FastletRevision)
 }
 
 // HasFreshNodeRuntimeUnavailable reports whether a fresh heartbeat indicates
@@ -1064,11 +1079,6 @@ func HasFreshHostMemoryPressure(info FastletInfo, now time.Time, staleAfter time
 		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter
 }
 
-func resourceEligible(info FastletInfo, request CandidateRequest, staleAfter time.Duration) bool {
-	view := ResourceSchedulability(info, request.Now, staleAfter)
-	return view.Fits(request.Demand)
-}
-
 type SchedulabilityView struct {
 	Schedulable   bool
 	FreeSlots     int32
@@ -1076,8 +1086,20 @@ type SchedulabilityView struct {
 }
 
 func (v SchedulabilityView) Fits(demand ResourceDemand) bool {
-	return v.Schedulable && demand.CPU.Sign() > 0 && demand.Memory.Sign() > 0 &&
-		demand.CPU.Cmp(v.FreeResources.CPU) <= 0 && demand.Memory.Cmp(v.FreeResources.Memory) <= 0
+	return v.Schedulable && v.fitResult(demand) == filterPass
+}
+
+func (v SchedulabilityView) fitResult(demand ResourceDemand) filterResult {
+	switch {
+	case demand.CPU.Sign() <= 0 || demand.Memory.Sign() <= 0:
+		return invalidDemand
+	case demand.CPU.Cmp(v.FreeResources.CPU) > 0:
+		return insufficientCPU
+	case demand.Memory.Cmp(v.FreeResources.Memory) > 0:
+		return insufficientMemory
+	default:
+		return filterPass
+	}
 }
 
 // ResourceAdmissionHealthy reports whether a Fastlet has a fresh, open
@@ -1094,8 +1116,13 @@ func ResourceAdmissionHealthy(info FastletInfo, now time.Time, staleAfter time.D
 // Pool scaling, and the operator summary. Profile and node-pressure filters are
 // deliberately applied by their callers.
 func ResourceSchedulability(info FastletInfo, now time.Time, staleAfter time.Duration) SchedulabilityView {
-	if !ResourceAdmissionHealthy(info, now, staleAfter) {
-		return SchedulabilityView{}
+	view, _ := resourceSchedulability(&info, now, staleAfter)
+	return view
+}
+
+func resourceSchedulability(info *FastletInfo, now time.Time, staleAfter time.Duration) (SchedulabilityView, filterResult) {
+	if !ResourceAdmissionHealthy(*info, now, staleAfter) {
+		return SchedulabilityView{}, resourceAdmissionClosed
 	}
 	free := ResourceDemand{CPU: info.ResourceCapacity.CPU.DeepCopy(), Memory: info.ResourceCapacity.Memory.DeepCopy()}
 	free.CPU.Sub(info.ResourceCommitted.CPU)
@@ -1103,10 +1130,15 @@ func ResourceSchedulability(info FastletInfo, now time.Time, staleAfter time.Dur
 	free.Memory.Sub(info.ResourceCommitted.Memory)
 	free.Memory.Sub(info.InFlightResources.Memory)
 	freeSlots := int32(max(0, info.Capacity()-info.SchedulingUsed()))
-	if freeSlots <= 0 || free.CPU.Sign() <= 0 || free.Memory.Sign() <= 0 {
-		return SchedulabilityView{}
+	switch {
+	case freeSlots <= 0:
+		return SchedulabilityView{}, noFreeSlots
+	case free.CPU.Sign() <= 0:
+		return SchedulabilityView{}, insufficientCPU
+	case free.Memory.Sign() <= 0:
+		return SchedulabilityView{}, insufficientMemory
 	}
-	return SchedulabilityView{Schedulable: true, FreeSlots: freeSlots, FreeResources: free}
+	return SchedulabilityView{Schedulable: true, FreeSlots: freeSlots, FreeResources: free}, filterPass
 }
 
 // EffectiveFreeCapacity returns the immediately schedulable Sandbox count for
