@@ -60,7 +60,7 @@ Diagnostics show CRD state, assignment identity, Fastlet reachability, and
 bounded lifecycle events. They do not depend on an Infra Component and do not
 show user process stdout.
 
-Update:
+Each `fastctl update` accepts at most one of `--expire-time`, `--failure-policy`, `--recovery-timeout`, `--action`, or `--clear-actions`. Repeat `--action` to supply multiple bindings. You can use `--metadata` and `--delete-metadata` alone or with any one of these options.
 
 ```bash
 fastctl update my-sandbox --expire-time 1785376800
