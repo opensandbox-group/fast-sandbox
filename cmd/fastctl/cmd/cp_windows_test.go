@@ -30,7 +30,7 @@ func TestDownloadRejectsWindowsSymlinkInfo(t *testing.T) {
 	info, err := links.Lstat("link")
 	require.NoError(t, err)
 	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
+	root, err := openDownloadRoot(dir)
 	require.NoError(t, err)
 	defer root.Close()
 	stream := downloadReadHook(func() { t.Fatal("read payload for a symlink") })
@@ -39,6 +39,40 @@ func TestDownloadRejectsWindowsSymlinkInfo(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestDownloadWithoutWindowsDirectoryListing(t *testing.T) {
+	dir := t.TempDir()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	sid := user.User.Sid.String()
+	// Deny only FILE_LIST_DIRECTORY on this directory. Its children inherit
+	// the caller's normal file permissions.
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;0x1;;;" + sid + ")(A;OICI;FA;;;" + sid + ")")
+	require.NoError(t, err)
+	acl, _, err := sd.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	defer func() {
+		allow, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + sid + ")")
+		require.NoError(t, err)
+		acl, _, err := allow.DACL()
+		require.NoError(t, err)
+		require.NoError(t, windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	}()
+	_, err = os.ReadDir(dir)
+	require.ErrorIs(t, err, os.ErrPermission)
+	path := filepath.Join(dir, "target")
+	for _, content := range []string{"created", "replaced"} {
+		require.NoError(t, saveDownload(strings.NewReader(content), path))
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, content, string(got))
+	}
+	_, err = os.ReadDir(dir)
+	require.ErrorIs(t, err, os.ErrPermission)
 }
 
 func TestDownloadStopsOnWindowsDACLChange(t *testing.T) {
@@ -103,7 +137,7 @@ func TestNewDownloadInheritsParentDACL(t *testing.T) {
 	want := dacl(direct)
 	require.Contains(t, want, ";;;SY)")
 	t.Run("private at creation", func(t *testing.T) {
-		root, err := os.OpenRoot(parent)
+		root, err := openDownloadRoot(parent)
 		require.NoError(t, err)
 		defer root.Close()
 		var dst downloadAccess
@@ -118,7 +152,7 @@ func TestNewDownloadInheritsParentDACL(t *testing.T) {
 		require.NotEmpty(t, private.String())
 		require.Equal(t, private.String(), got.String())
 		require.NoError(t, out.Close())
-		require.NoError(t, root.Remove("stage"))
+		require.NoError(t, os.Remove(filepath.Join(parent, "stage")))
 	})
 
 	target := filepath.Join(parent, "target")

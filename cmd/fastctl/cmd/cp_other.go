@@ -9,11 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 )
 
 func stageDownload(download io.Reader, parent, name string) error {
-	root, err := os.OpenRoot(parent)
+	root, err := openDownloadRoot(parent)
 	if err != nil {
 		return err
 	}
@@ -23,60 +22,44 @@ func stageDownload(download io.Reader, parent, name string) error {
 		return err
 	}
 	temp := ".fastctl-cp-" + rand.Text()
-	// Windows creates a private file directly under the pinned parent so
-	// restoring inheritance uses the destination's actual directory.
-	if runtime.GOOS == "windows" {
-		return writeStagedDownload(download, root, root, temp, name, info)
-	}
-	if err := root.Mkdir(temp, 0o700); err != nil {
-		return err
-	}
-	dir, err := root.OpenRoot(temp)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	original, err := dir.Stat(".")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if info, err := root.Lstat(temp); err == nil && os.SameFile(info, original) {
-			_ = dir.Close()
-			_ = root.Remove(temp)
-		}
-	}()
-	return writeStagedDownload(download, root, dir, filepath.Join(temp, "download"), name, info)
+	return root.stage(download, temp, name, info)
 }
 
-func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name string, info os.FileInfo) error {
+type downloadStage struct {
+	dir    *downloadRoot
+	source string
+	out    *os.File
+	info   os.FileInfo
+}
+
+func writeStagedDownload(download io.Reader, root, dir *downloadRoot, source, name string, info os.FileInfo) error {
 	staged := filepath.Base(source)
 	var dst downloadAccess
 	out, err := dst.createStage(dir, staged)
 	if err != nil {
 		return err
 	}
-	file, err := out.Stat()
-	if err != nil {
+	stage := downloadStage{dir: dir, source: source, out: out}
+	published := false
+	defer func() {
+		if !published {
+			stage.discard()
+		}
 		_ = out.Close()
+	}()
+	stage.info, err = out.Stat()
+	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = out.Close()
-		if info, err := dir.Lstat(staged); err == nil && os.SameFile(info, file) {
-			_ = dir.Remove(staged)
-		}
-	}()
-	// Keep the original file open so both access checks refer to the same
-	// object, even when the download takes a long time.
 	if err := dst.checkStage(out); err != nil {
 		return err
 	}
+	// Keep the original file open so the access checks refer to the same object.
 	if info != nil {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("cannot replace non-regular file %q", name)
 		}
-		dst.file, err = root.OpenFile(name, os.O_WRONLY, 0)
+		dst.file, err = root.openTarget(name)
 		if err != nil {
 			return err
 		}
@@ -93,25 +76,11 @@ func writeStagedDownload(download io.Reader, root, dir *os.Root, source, name st
 		// payload while the Windows handle still denies sharing.
 		return errors.Join(fmt.Errorf("restore access for %q: %w", name, err), out.Truncate(0))
 	}
-	if err := out.Close(); err != nil {
+	if err := dst.publish(root, &stage, name, info); err != nil {
 		return err
 	}
-	if dir != root {
-		original, err := dir.Stat(".")
-		if err != nil {
-			return err
-		}
-		if info, err := root.Lstat(filepath.Dir(source)); err != nil || !os.SameFile(info, original) {
-			return errors.New("download staging directory changed")
-		}
-	}
-	if info, err := dir.Lstat(staged); err != nil || !os.SameFile(info, file) {
-		return errors.New("download staging file changed")
-	}
-	if err := dst.recheck(root, name, info); err != nil {
-		return err
-	}
-	return root.Rename(source, name)
+	published = true
+	return nil
 }
 
 type downloadAccess struct {
@@ -134,7 +103,7 @@ func (dst *downloadAccess) preserve(info os.FileInfo, out *os.File) error {
 	return out.Chmod(opened.Mode().Perm())
 }
 
-func (dst *downloadAccess) recheck(root *os.Root, name string, info os.FileInfo) error {
+func (dst *downloadAccess) recheck(root *downloadRoot, name string, info os.FileInfo) error {
 	current, err := root.Lstat(name)
 	if (info == nil && !errors.Is(err, os.ErrNotExist)) ||
 		(info != nil && (err != nil || !os.SameFile(info, current))) {
