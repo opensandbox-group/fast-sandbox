@@ -85,6 +85,26 @@ go test ./test/e2e/suites/drain/... \
   -run '^TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain$' -v -count=1
 ```
 
+## Native raw image importer
+
+The opt-in importer suite uses the pinned OverlayBD libraries and real e2fsprogs tools. It checks sparse and dense inputs, seek failures, missing or unexpected LSMT mappings, and an offline ext4 → LSMT → zfile → ext4 round trip with an 8 GiB logical / 136 MiB populated memory file. It verifies the zfile digest, the entire decoded virtual disk, filesystem consistency, file contents, permissions, and ownership. It requires Linux and about 12 GiB of free temporary disk space, but no KVM, ublk daemon, or kernel mounts.
+
+```bash
+mkdir -p .dev
+go test -c -o .dev/oci-native.test ./build/oci
+docker build --target importer-test -f build/Dockerfile.oci-tools -t fsb-importer-test .
+docker run --rm \
+  -v "$PWD/.dev/oci-native.test:/tests/oci.test:ro" \
+  -e PATH=/out/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -e FAST_SANDBOX_TEST_NATIVE_OCI=1 \
+  -e FAST_SANDBOX_TEST_SEEK_LIBRARY=/out/lib/importer-seek-test.so \
+  fsb-importer-test /tests/oci.test -test.run Native -test.v -test.timeout 5m
+```
+
+Compile the test binary for the container's Linux architecture when running from another platform. Keep system `mke2fs`, `debugfs`, and `e2fsck` on their matching system libraries; globally setting `LD_LIBRARY_PATH=/out/lib` loads OverlayBD's patched ext2fs library into those tools. The node bundle's OverlayBD wrappers scope that library override to the OverlayBD commands.
+
+These checks exercise the raw importer and offline file format only. Full checkpoint capture still uses the existing ublk path; this suite does not establish spill admission, crash recovery, or Firecracker restore behavior.
+
 ## Environment preparation
 
 Prepare a profile without running a test:
