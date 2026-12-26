@@ -838,7 +838,13 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	}
 	runtimeBlocked := r.runtimeBlockedNodes(slots, request.Now, staleAfter)
 	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
-	ranked := make([]rankedFastlet, 0, len(slots))
+	bounded := k > 0 && k < len(slots)
+	rankLimit := len(slots)
+	if bounded {
+		rankLimit = k
+	}
+	ranked := make([]rankedFastlet, 0, rankLimit)
+	eligibleCount := 0
 	for _, slot := range slots {
 		slot.mu.RLock()
 		info := slot.info
@@ -855,7 +861,7 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		affinityHit := wantPreferred &&
 			info.PodName == request.Affinity.FastletName &&
 			(request.Affinity.PodUID == "" || info.PodUID == request.Affinity.PodUID)
-		ranked = append(ranked, rankedFastlet{
+		candidate := rankedFastlet{
 			slot:        slot,
 			id:          info.ID,
 			affinityHit: affinityHit,
@@ -863,30 +869,32 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 			loadBucket:  int(load * 10),
 			serverOrder: serverOrder,
 			stableOrder: stableOrder(request.StableKey, info.ID),
-		})
+		}
 		slot.mu.RUnlock()
+
+		eligibleCount++
+		if !bounded {
+			ranked = append(ranked, candidate)
+			continue
+		}
+		if len(ranked) < rankLimit {
+			ranked = append(ranked, candidate)
+		} else if !rankedFastletLess(candidate, ranked[len(ranked)-1]) {
+			continue
+		}
+		index := len(ranked) - 1
+		for index > 0 && rankedFastletLess(candidate, ranked[index-1]) {
+			ranked[index] = ranked[index-1]
+			index--
+		}
+		ranked[index] = candidate
 	}
 	recordHeartbeatAgeSummary(heartbeats)
-	sort.Slice(ranked, func(i, j int) bool {
-		left, right := ranked[i], ranked[j]
-		if left.affinityHit != right.affinityHit {
-			return left.affinityHit
-		}
-		if left.imageHit != right.imageHit {
-			return left.imageHit
-		}
-		if left.loadBucket != right.loadBucket {
-			return left.loadBucket < right.loadBucket
-		}
-		if left.serverOrder != right.serverOrder {
-			return left.serverOrder < right.serverOrder
-		}
-		if left.stableOrder != right.stableOrder {
-			return left.stableOrder < right.stableOrder
-		}
-		return left.id < right.id
-	})
-	eligibleCount := len(ranked)
+	if !bounded {
+		sort.Slice(ranked, func(i, j int) bool {
+			return rankedFastletLess(ranked[i], ranked[j])
+		})
+	}
 	selectedImageHit := eligibleCount > 0 && ranked[0].imageHit
 	if wantPreferred {
 		if eligibleCount > 0 && ranked[0].affinityHit {
@@ -894,9 +902,6 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 		} else {
 			RecordPlacementAffinity(AffinityPreferred, "miss")
 		}
-	}
-	if k > 0 && len(ranked) > k {
-		ranked = ranked[:k]
 	}
 	selected := make([]FastletInfo, len(ranked))
 	for index := range ranked {
@@ -909,6 +914,25 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	}
 	recordTopK(len(slots), eligibleCount, request.Image, selectedImageHit)
 	return selected
+}
+
+func rankedFastletLess(left, right rankedFastlet) bool {
+	if left.affinityHit != right.affinityHit {
+		return left.affinityHit
+	}
+	if left.imageHit != right.imageHit {
+		return left.imageHit
+	}
+	if left.loadBucket != right.loadBucket {
+		return left.loadBucket < right.loadBucket
+	}
+	if left.serverOrder != right.serverOrder {
+		return left.serverOrder < right.serverOrder
+	}
+	if left.stableOrder != right.stableOrder {
+		return left.stableOrder < right.stableOrder
+	}
+	return left.id < right.id
 }
 
 func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) bool {
