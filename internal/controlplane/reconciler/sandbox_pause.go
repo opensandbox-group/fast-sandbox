@@ -1298,25 +1298,21 @@ func projectResumeFromCheckpoint(status *apiv1alpha2.SandboxStatus, sandbox *api
 
 // rollbackPreLaunchColdResumeFailure recovers from a cold-resume background
 // boot failure that aborted strictly before VMM launch/thaw (e.g., pre-launch
-// VAULT_IMPORT failure inside runImageBootWorker). It tombstones/deletes the
-// failed attempt on Fastlet, advances consumed fences, restores Paused or
-// Publishing status with the one-shot checkpoint intact, and reverts
-// spec.state=Paused so operators can remediate and retry ResumeSandbox.
+// VAULT_IMPORT failure inside runImageBootWorker). It durably persists the
+// Paused/Publishing status and spec.state=Paused rollback decision BEFORE
+// dispatching asynchronous Fastlet deletion (keeping AnnotationAssignment until
+// deletion finishes), so any subsequent reconcile or controller restart after a
+// Stopping/RuntimeGone=false poll finishes cleanup via
+// cleanupSupersededResumeAssignment without losing the preserved checkpoint.
+// Both CAS writes are fenced against concurrent spec.resetRevision advances.
 func (r *SandboxReconciler) rollbackPreLaunchColdResumeFailure(
 	ctx context.Context,
 	orchestrator *orchestration.Orchestrator,
 	assigned *apiv1alpha2.Sandbox,
 	observed *fastletapi.SandboxStatus,
 ) (ctrl.Result, error) {
-	if err := orchestrator.DeleteRuntime(ctx, assigned); err != nil {
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, err
-	}
-	gone, err := orchestrator.RuntimeGone(ctx, assigned)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, err
-	}
-	if !gone {
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+	if resetPending(assigned) {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	msg := strings.TrimSpace(observed.Runtime.Message)
 	if msg == "" {
@@ -1329,8 +1325,15 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeFailure(
 	if !rolledBack {
 		return ctrl.Result{Requeue: true}, nil
 	}
-	if err := r.rollbackPreLaunchColdResumeSpec(ctx, assigned, observed); err != nil {
+	paused, err := r.rollbackPreLaunchColdResumeSpec(ctx, assigned, observed)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if paused == nil {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if handled, res, cleanupErr := r.cleanupSupersededResumeAssignment(ctx, orchestrator, paused); handled {
+		return res, cleanupErr
 	}
 	return ctrl.Result{}, nil
 }
@@ -1348,7 +1351,9 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeStatus(
 		if err := r.Get(ctx, key, &current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if current.UID != assigned.UID || current.DeletionTimestamp != nil || current.Spec.State == apiv1alpha2.SandboxStatePaused {
+		if current.UID != assigned.UID || current.DeletionTimestamp != nil ||
+			current.Spec.State == apiv1alpha2.SandboxStatePaused ||
+			resetPending(&current) || sandboxResetRevisionAdvanced(assigned, &current) {
 			return nil
 		}
 		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
@@ -1365,11 +1370,11 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeStatus(
 		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) {
 			targetState = apiv1alpha2.RuntimePublishing
 		}
-		current.Status.Placement = apiv1alpha2.PlacementStatus{
-			Attempt: max(current.Status.Placement.Attempt, envelope.Attempt),
+		// Keep status.Placement pointing at the consumed assignment until
+		// cleanupSupersededResumeAssignment confirms RuntimeGone and clears it.
+		if current.Status.Placement.FastletName == "" {
+			current.Status.Placement = envelope.StatusPlacement()
 		}
-		current.Status.Runtime.Generation = max(current.Status.Runtime.Generation, envelope.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
-		current.Status.DataPlane.RouteGeneration = max(current.Status.DataPlane.RouteGeneration, envelope.RouteGeneration+1)
 		setControllerStates(&current.Status, targetState, apiv1alpha2.DataPlaneUnavailable, msg)
 		apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 			Type: apiv1alpha2.SandboxConditionReady, Status: metav1.ConditionFalse,
@@ -1394,14 +1399,17 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeSpec(
 	ctx context.Context,
 	assigned *apiv1alpha2.Sandbox,
 	observed *fastletapi.SandboxStatus,
-) error {
+) (*apiv1alpha2.Sandbox, error) {
 	key := client.ObjectKeyFromObject(assigned)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	var updated *apiv1alpha2.Sandbox
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := r.Get(ctx, key, &current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if current.UID != assigned.UID || current.DeletionTimestamp != nil || current.Spec.State == apiv1alpha2.SandboxStatePaused {
+		if current.UID != assigned.UID || current.DeletionTimestamp != nil ||
+			current.Spec.State == apiv1alpha2.SandboxStatePaused ||
+			resetPending(&current) || sandboxResetRevisionAdvanced(assigned, &current) {
 			return nil
 		}
 		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
@@ -1412,15 +1420,22 @@ func (r *SandboxReconciler) rollbackPreLaunchColdResumeSpec(
 			return nil
 		}
 		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		// Keep AnnotationAssignment intact until Fastlet confirms deletion so
+		// reconcilePause -> cleanupSupersededResumeAssignment can resume
+		// cleanup across async Stopping polls or controller restarts.
 		if current.Annotations != nil {
-			delete(current.Annotations, assignment.AnnotationAssignment)
 			delete(current.Annotations, assignment.AnnotationTraceParent)
 			delete(current.Annotations, assignment.AnnotationTraceState)
 			delete(current.Annotations, assignment.AnnotationTraceTarget)
 			delete(current.Annotations, lifecycle.AnnotationResume)
 		}
-		return r.Update(ctx, &current)
+		if err := r.Update(ctx, &current); err != nil {
+			return err
+		}
+		updated = current.DeepCopy()
+		return nil
 	})
+	return updated, err
 }
 
 // setSandboxSuspendedCondition maintains the pause lifecycle condition.

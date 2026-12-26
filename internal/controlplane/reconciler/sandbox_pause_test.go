@@ -2975,7 +2975,7 @@ func TestReconcileEnsureRollsBackPreLaunchColdResumeFailurePreservingCheckpoint(
 
 	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Zero(t, res.RequeueAfter)
+	require.True(t, res.Requeue || res.RequeueAfter == 0)
 
 	updated := getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.SandboxStatePaused, updated.Spec.State, "pre-launch cold resume failure must revert spec.state to Paused for retry")
@@ -2997,6 +2997,131 @@ func TestReconcileEnsureRollsBackPreLaunchColdResumeFailurePreservingCheckpoint(
 	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "failed pre-launch attempt must be deleted/tombstoned on Fastlet")
 	require.Zero(t, fastlet.snapshotDeleteCall, "preserved checkpoint must not be canceled or deleted")
 	fastlet.mu.Unlock()
+}
+
+func TestRollbackPreLaunchColdResumePersistsBeforeAsyncDeleteAndFencesConcurrentReset(t *testing.T) {
+	t.Run("async Stopping poll after Delete continues rollback via reconcilePause without losing checkpoint", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := newControllerHarness(t)
+		ctx := context.Background()
+
+		reconcileTwice(t, reconciler, sandbox.Name)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		assign, err := assignment.AssignmentFromAnnotation(current)
+		require.NoError(t, err)
+		require.NotNil(t, assign)
+
+		now := metav1.Now()
+		current.Status.Placement = assign.StatusPlacement()
+		current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:      apiv1alpha2.RuntimeResuming,
+			Generation: assign.InstanceGeneration,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-cold-async-del",
+				ManifestRef:    "s3://bucket/ckpt-cold-async-del/manifest.json",
+				ArtifactDigest: "sha256:coldasync1",
+				PausedAt:       &now,
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+		require.NoError(t, reconciler.Status().Update(ctx, current))
+
+		// Simulate Fastlet Delete failing transiently on the first call (runtime still present,
+		// so RuntimeGone would be false / Stopping on subsequent polls).
+		fastlet.mu.Lock()
+		fastlet.ensurePhase = "failed-checkpoint-preserved"
+		fastlet.runtimes[string(current.UID)] = "failed-checkpoint-preserved"
+		fastlet.deleteErr = errors.New("async delete still stopping")
+		fastlet.mu.Unlock()
+
+		res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+		require.ErrorContains(t, err, "async delete still stopping")
+		require.Equal(t, DeletionPollInterval, res.RequeueAfter)
+
+		// Durable rollback intent is ALREADY persisted before deletion finished!
+		mid := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, mid.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimePaused, mid.Status.Runtime.State)
+		require.NotNil(t, mid.Status.Runtime.Checkpoint)
+		midEnv, envErr := assignment.AssignmentFromAnnotation(mid)
+		require.NoError(t, envErr)
+		require.NotNil(t, midEnv, "assignment annotation must stay persisted until async delete confirms gone")
+
+		// Even if Fastlet now reports Stopping (no CheckpointPreserved), the next
+		// reconcile enters reconcilePause -> cleanupSupersededResumeAssignment and completes cleanly.
+		fastlet.mu.Lock()
+		fastlet.deleteErr = nil
+		fastlet.runtimes[string(current.UID)] = "stopping"
+		fastlet.mu.Unlock()
+
+		_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+		require.NoError(t, err)
+		final := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, final.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimePaused, final.Status.Runtime.State)
+		require.True(t, final.Status.Runtime.CheckpointActive())
+		require.NotNil(t, final.Status.Runtime.Checkpoint)
+		require.Equal(t, "ckpt-cold-async-del", final.Status.Runtime.Checkpoint.CheckpointID)
+		require.Empty(t, final.Status.Placement.FastletName)
+		finalEnv, envErr := assignment.AssignmentFromAnnotation(final)
+		require.NoError(t, envErr)
+		require.Nil(t, finalEnv)
+	})
+
+	t.Run("concurrent spec.resetRevision fences both rollback CAS writes", func(t *testing.T) {
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		ctx := context.Background()
+
+		reconcileTwice(t, reconciler, sandbox.Name)
+		assigned := getControllerSandbox(t, reconciler, sandbox.Name)
+		assign, err := assignment.AssignmentFromAnnotation(assigned)
+		require.NoError(t, err)
+		require.NotNil(t, assign)
+
+		now := metav1.Now()
+		assigned.Status.Placement = assign.StatusPlacement()
+		assigned.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:      apiv1alpha2.RuntimeResuming,
+			Generation: assign.InstanceGeneration,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-cold-reset-race",
+				ManifestRef:    "s3://bucket/ckpt-cold-reset-race/manifest.json",
+				ArtifactDigest: "sha256:coldreset1",
+				PausedAt:       &now,
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, reconciler.Status().Update(ctx, assigned))
+		assignedSnapshot := getControllerSandbox(t, reconciler, sandbox.Name)
+
+		// Concurrently advance spec.resetRevision while the old failed resume is observed.
+		resetAt := metav1.NewTime(time.Now().Add(time.Second))
+		live := assignedSnapshot.DeepCopy()
+		live.Spec.State = apiv1alpha2.SandboxStateRunning
+		live.Spec.ResetRevision = &resetAt
+		require.NoError(t, reconciler.Update(ctx, live))
+
+		obs := controllerObservation(string(assignedSnapshot.UID), "failed-checkpoint-preserved")
+		setControllerObservationIdentity(obs, fastletapi.SandboxIdentity{
+			SandboxUID:         string(assignedSnapshot.UID),
+			InstanceGeneration: assign.InstanceGeneration,
+			RuntimeInstanceID:  assign.RuntimeInstanceID,
+			AssignmentAttempt:  assign.Attempt,
+			RouteGeneration:    assign.RouteGeneration,
+		})
+
+		rolledBack, err := reconciler.rollbackPreLaunchColdResumeStatus(ctx, assignedSnapshot, obs, obs.Runtime.Message)
+		require.NoError(t, err)
+		require.False(t, rolledBack, "status rollback must abort when spec.resetRevision advanced")
+
+		paused, err := reconciler.rollbackPreLaunchColdResumeSpec(ctx, assignedSnapshot, obs)
+		require.NoError(t, err)
+		require.Nil(t, paused, "spec rollback must not overwrite Running reset intent with Paused")
+
+		after := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStateRunning, after.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimeResuming, after.Status.Runtime.State)
+	})
 }
 
 func TestReconcileEnsureCancelsPublishingUploadOnTerminalResumeFailure(t *testing.T) {
