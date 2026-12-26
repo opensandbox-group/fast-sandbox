@@ -107,6 +107,9 @@ func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, 
 		if err := preserveDownloadOwnership(staged, info); err != nil {
 			return err
 		}
+		if err := preserveDownloadAccessACL(staged, local); err != nil {
+			return fmt.Errorf("preserve access ACL for %q: %w", local, err)
+		}
 		if err := os.Chmod(staged, info.Mode().Perm()); err != nil {
 			return err
 		}
