@@ -33,17 +33,7 @@ var cpCmd = &cobra.Command{
 			if err != nil {
 				exitWithError(err)
 			}
-			output, err := os.Create(args[1])
-			if err != nil {
-				exitWithError(err)
-			}
-			defer output.Close()
-			download, err := client.DownloadFile(ctx, sourceRemote.Path, "")
-			if err != nil {
-				exitWithError(err)
-			}
-			defer download.Close()
-			if _, err := io.Copy(output, download); err != nil {
+			if err := downloadFile(ctx, client, sourceRemote.Path, args[1]); err != nil {
 				exitWithError(err)
 			}
 			return
@@ -64,6 +54,27 @@ var cpCmd = &cobra.Command{
 			exitWithError(err)
 		}
 	},
+}
+
+func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, local string) error {
+	download, err := client.DownloadFile(ctx, remote, "")
+	if err != nil {
+		return err
+	}
+	defer download.Close()
+	return saveDownload(download, local)
+}
+
+func saveDownload(download io.Reader, local string) error {
+	// Open the actual parent before any lexical cleaning of link/..
+	parent, name := filepath.Split(local)
+	if parent == "" {
+		parent = "."
+	}
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid download destination %q", local)
+	}
+	return stageDownload(download, parent, name)
 }
 
 func parseSandboxPath(value string) (sandboxPath, bool) {
