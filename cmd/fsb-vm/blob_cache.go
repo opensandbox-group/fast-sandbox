@@ -17,6 +17,13 @@ import (
 const blobCacheMaxFiles = 4096
 const blobCacheMinFreeBytes = 1 << 30
 
+type blobCacheTrimMode uint8
+
+const (
+	trimForAdmission blobCacheTrimMode = iota
+	trimForRecovery
+)
+
 // Capacity recovery also reclaims retained entries after admission is disabled.
 func newTrimBlobCacheCommand() *cobra.Command {
 	var minFree uint64
@@ -35,7 +42,7 @@ func newTrimBlobCacheCommand() *cobra.Command {
 				return err
 			}
 			defer unlock()
-			return trimBlobCache(global.blobCacheMaxBytes, blobCacheMaxFiles, minFree)
+			return trimBlobCache(global.blobCacheMaxBytes, blobCacheMaxFiles, minFree, trimForRecovery)
 		}}
 	command.Flags().Uint64Var(&minFree, "min-free-bytes", 0, "required free bytes on the cache/staging filesystem")
 	_ = command.MarkFlagRequired("min-free-bytes")
@@ -83,7 +90,7 @@ func retainBlobWithMode(source string, sum digest.Digest, size int64, link bool)
 	if size > global.blobCacheMaxBytes {
 		return fmt.Errorf("checkpoint blob exceeds local cache budget")
 	}
-	if err := trimBlobCache(global.blobCacheMaxBytes-size, blobCacheMaxFiles-1, blobCacheMinFreeBytes); err != nil {
+	if err := trimBlobCache(global.blobCacheMaxBytes-size, blobCacheMaxFiles-1, blobCacheMinFreeBytes, trimForAdmission); err != nil {
 		return err
 	}
 	if link {
@@ -103,7 +110,7 @@ func retainBlobWithMode(source string, sum digest.Digest, size int64, link bool)
 // to count against the budget. A busy cache rejects new admission rather than
 // unlinking live files whose disk space would not actually be reclaimed.
 // Callers hold the cache lock, shared with pin creation and other publishers.
-func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
+func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64, mode blobCacheTrimMode) error {
 	root := filepath.Join(blobCacheRoot(), "sha256")
 	items, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
@@ -117,7 +124,8 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 		info os.FileInfo
 	}
 	var entries []entry
-	var total int64
+	var total, pinnedBytes int64
+	var pinnedFiles int
 	for _, item := range items {
 		info, err := item.Info()
 		if err != nil {
@@ -126,11 +134,23 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		entries = append(entries, entry{filepath.Join(root, item.Name()), info})
 		total += info.Size()
+		// Pin creation holds the cache lock. Concurrent teardown can only
+		// make this snapshot conservative for one pass.
+		if info.Sys().(*syscall.Stat_t).Nlink > 1 {
+			pinnedBytes += info.Size()
+			pinnedFiles++
+			continue
+		}
+		entries = append(entries, entry{filepath.Join(root, item.Name()), info})
+	}
+	// Admission cannot benefit from partial eviction if the pins alone
+	// exceed the remaining budget. Staging recovery still needs every byte.
+	if mode == trimForAdmission && (pinnedBytes > maxBytes || pinnedFiles > maxFiles) {
+		return fmt.Errorf("local blob cache budget exhausted; live device files retained")
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].info.ModTime().Before(entries[j].info.ModTime()) })
-	count := len(entries)
+	count := len(entries) + pinnedFiles
 	withinBudget := func() (bool, error) {
 		var stat unix.Statfs_t
 		if err := unix.Statfs(root, &stat); err != nil {
@@ -142,11 +162,6 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 		ok, err := withinBudget()
 		if err != nil || ok {
 			return err
-		}
-		// Links are created only under the same lock; teardown may remove a
-		// link concurrently, making this snapshot conservative for one pass.
-		if item.info.Sys().(*syscall.Stat_t).Nlink > 1 {
-			continue
 		}
 		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
 			return err
