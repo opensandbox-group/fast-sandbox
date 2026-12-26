@@ -27,7 +27,13 @@ func stageDownload(download io.Reader, parent, name string) error {
 	if err := unix.Mkdirat(pfd, temp, 0o700); err != nil {
 		return err
 	}
-	dfd, err := unix.Openat(pfd, temp, downloadDirFlags|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	const flags = unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	dfd, err := unix.Openat(pfd, temp, downloadDirFlags|flags, 0)
+	// A umask of 0400 leaves search but no read access. Keep the
+	// no-follow handle for ownership checks and permission restoration.
+	if errors.Is(err, unix.EACCES) && downloadParentFlags != downloadDirFlags {
+		dfd, err = unix.Openat(pfd, temp, downloadParentFlags|flags, 0)
+	}
 	if err != nil {
 		return err
 	}

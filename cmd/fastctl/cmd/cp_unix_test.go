@@ -5,6 +5,7 @@ package cmd
 import (
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,6 +13,31 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDownloadWithOwnerReadMasked(t *testing.T) {
+	if downloadParentFlags == os.O_RDONLY {
+		t.Skip("no search-only directory handles on this platform")
+	}
+	if os.Getenv("FASTCTL_TEST_MASK_READ") == "1" {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+		defer syscall.Umask(syscall.Umask(0o400))
+		require.NoError(t, saveDownload(strings.NewReader("complete"), target))
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "complete", string(got))
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		return
+	}
+	// The umask is process-wide. Keep it out of the other tests.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDownloadWithOwnerReadMasked$")
+	cmd.Env = append(os.Environ(), "FASTCTL_TEST_MASK_READ=1")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+}
 
 func TestDownloadWithoutDirectoryListing(t *testing.T) {
 	if downloadParentFlags == os.O_RDONLY {

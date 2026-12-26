@@ -10,6 +10,34 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestNewDownloadInheritsParentDACL(t *testing.T) {
+	parent := t.TempDir()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	// SYSTEM gets read access on immediate files only, not grandchildren.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OINP;FR;;;SY)")
+	require.NoError(t, err)
+	acl, _, err := sd.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+
+	direct := filepath.Join(parent, "direct")
+	require.NoError(t, os.WriteFile(direct, nil, 0o666))
+	dacl := func(path string) string {
+		t.Helper()
+		got, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		require.NoError(t, err)
+		require.NotEmpty(t, got.String())
+		return got.String()
+	}
+	want := dacl(direct)
+	require.Contains(t, want, ";;;SY)")
+	target := filepath.Join(parent, "target")
+	require.NoError(t, saveDownload(strings.NewReader("complete"), target))
+	require.Equal(t, want, dacl(target))
+}
+
 func TestDownloadPreservesWindowsDACL(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	require.NoError(t, err)
