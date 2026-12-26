@@ -21,6 +21,16 @@ func stageDownload(download io.Reader, parent, name string) error {
 	}
 	defer unix.Close(pfd)
 
+	// Keep the original inode alive through publication. Never take the
+	// download's permissions from an entry introduced during the transfer.
+	dst, err := openDownloadDestination(pfd, name)
+	if err != nil {
+		return err
+	}
+	if dst.fd >= 0 {
+		defer unix.Close(dst.fd)
+	}
+
 	// Keep both directories pinned. A writable parent lets other users move
 	// even a private directory while the download is in progress.
 	temp := ".fastctl-cp-" + rand.Text()
@@ -51,6 +61,9 @@ func stageDownload(download io.Reader, parent, name string) error {
 		}
 	}()
 
+	if err := secureDownloadDir(dfd); err != nil {
+		return fmt.Errorf("secure download staging directory: %w", err)
+	}
 	out, err := createStagedDownload(pfd, dfd, uint32(dir.Mode))
 	if err != nil {
 		return err
@@ -65,10 +78,14 @@ func stageDownload(download io.Reader, parent, name string) error {
 			_ = unix.Unlinkat(dfd, stagedName, 0)
 		}
 	}()
-	if _, err := io.Copy(out, download); err != nil {
-		return err
+	if dst.fd >= 0 {
+		if err := dst.applyMetadata(out, &staged); err != nil {
+			return fmt.Errorf("preserve access for %q: %w", name, err)
+		}
+	} else if err := inheritDownloadAccess(pfd, int(out.Fd())); err != nil {
+		return fmt.Errorf("inherit access for %q: %w", name, err)
 	}
-	if err := preserveDownloadMetadata(pfd, name, out, &staged); err != nil {
+	if _, err := io.Copy(out, download); err != nil {
 		return err
 	}
 	if err := out.Close(); err != nil {
@@ -76,6 +93,20 @@ func stageDownload(download io.Reader, parent, name string) error {
 	}
 	if !sameDownloadEntry(pfd, temp, &dir) || !sameDownloadEntry(dfd, stagedName, &staged) {
 		return fmt.Errorf("download staging entry changed")
+	}
+	if dst.fd < 0 {
+		return publishNewDownload(dfd, pfd, name)
+	}
+	// Also reject in-place metadata changes: the original ACL or mode may
+	// have become more restrictive since we copied it.
+	var current unix.Stat_t
+	if err := unix.Fstatat(pfd, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if current.Dev != dst.stat.Dev || current.Ino != dst.stat.Ino ||
+		current.Ctim != dst.stat.Ctim || current.Mode != dst.stat.Mode ||
+		current.Uid != dst.stat.Uid || current.Gid != dst.stat.Gid {
+		return fmt.Errorf("download destination %q changed", name)
 	}
 	return unix.Renameat(dfd, stagedName, pfd, name)
 }
@@ -109,37 +140,48 @@ func createStagedDownload(parent, dir int, mode uint32) (*os.File, error) {
 	return os.NewFile(uintptr(fd), stagedName), nil
 }
 
-func preserveDownloadMetadata(parent int, name string, out *os.File, staged *unix.Stat_t) error {
+type downloadDestination struct {
+	fd   int // -1 if the name was absent before the transfer.
+	stat unix.Stat_t
+}
+
+func openDownloadDestination(parent int, name string) (downloadDestination, error) {
 	var target unix.Stat_t
 	if err := unix.Fstatat(parent, name, &target, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil
+			return downloadDestination{fd: -1}, nil
 		}
-		return err
+		return downloadDestination{}, err
 	}
 	if target.Mode&unix.S_IFMT != unix.S_IFREG {
-		return fmt.Errorf("cannot replace non-regular file %q", name)
+		return downloadDestination{}, fmt.Errorf("cannot replace non-regular file %q", name)
 	}
 	// Check write access without truncating. Read the ACL from the same file.
 	fd, err := unix.Openat(parent, name, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return downloadDestination{}, err
 	}
-	defer unix.Close(fd)
 	var existing unix.Stat_t
 	if err := unix.Fstat(fd, &existing); err != nil {
-		return err
+		_ = unix.Close(fd)
+		return downloadDestination{}, err
 	}
 	if existing.Dev != target.Dev || existing.Ino != target.Ino {
-		return fmt.Errorf("download destination %q changed", name)
+		_ = unix.Close(fd)
+		return downloadDestination{}, fmt.Errorf("download destination %q changed", name)
 	}
+	return downloadDestination{fd: fd, stat: existing}, nil
+}
+
+func (dst *downloadDestination) applyMetadata(out *os.File, staged *unix.Stat_t) error {
+	existing := &dst.stat
 	if staged.Uid != existing.Uid || staged.Gid != existing.Gid {
 		if err := out.Chown(int(existing.Uid), int(existing.Gid)); err != nil {
 			return err
 		}
 	}
-	if err := preserveDownloadAccessACL(int(out.Fd()), fd); err != nil {
-		return fmt.Errorf("preserve access ACL for %q: %w", name, err)
+	if err := preserveDownloadAccessACL(int(out.Fd()), dst.fd); err != nil {
+		return err
 	}
 	return out.Chmod(os.FileMode(existing.Mode & 0o777))
 }

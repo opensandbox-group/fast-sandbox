@@ -14,6 +14,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Run a synchronous check at a specific point in a synthetic data stream.
+type downloadReadHook func()
+
+func (hook downloadReadHook) Read([]byte) (int, error) {
+	hook()
+	return 0, io.EOF
+}
+
+func TestDownloadDestinationChanges(t *testing.T) {
+	t.Run("permissions tightened", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "target")
+		require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+		require.NoError(t, os.Chmod(target, 0o644))
+		stream := io.MultiReader(strings.NewReader("partial"), downloadReadHook(func() {
+			require.NoError(t, os.Chmod(target, 0o600))
+		}))
+		require.Error(t, saveDownload(stream, target))
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, "original", string(got))
+	})
+
+	for _, change := range []string{"replaced", "removed", "created"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target")
+			original := filepath.Join(dir, "original")
+			if change != "created" {
+				require.NoError(t, os.WriteFile(target, []byte("before"), 0o600))
+			}
+			stream := io.MultiReader(strings.NewReader("partial"), downloadReadHook(func() {
+				if change != "created" {
+					require.NoError(t, os.Rename(target, original))
+				}
+				if change != "removed" {
+					require.NoError(t, os.WriteFile(target, []byte("independent"), 0o644))
+				}
+			}), strings.NewReader("end"))
+			require.Error(t, saveDownload(stream, target))
+			if change != "created" {
+				got, err := os.ReadFile(original)
+				require.NoError(t, err)
+				require.Equal(t, "before", string(got))
+			}
+			if change == "removed" {
+				require.NoFileExists(t, target)
+			} else {
+				got, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.Equal(t, "independent", string(got))
+			}
+			left, err := filepath.Glob(filepath.Join(dir, ".fastctl-cp-*"))
+			require.NoError(t, err)
+			require.Empty(t, left)
+		})
+	}
+}
+
 func TestDownloadWithOwnerReadMasked(t *testing.T) {
 	if downloadParentFlags == os.O_RDONLY {
 		t.Skip("no search-only directory handles on this platform")

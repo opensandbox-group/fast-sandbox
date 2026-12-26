@@ -12,6 +12,10 @@ import (
 const downloadDirFlags = unix.O_PATH
 const downloadParentFlags = unix.O_PATH
 
+func publishNewDownload(dir, parent int, name string) error {
+	return unix.Renameat2(dir, stagedName, parent, name, unix.RENAME_NOREPLACE)
+}
+
 func restoreDownloadAccess(dir int, mode uint32) error {
 	err := unix.Fchmodat(dir, "", mode, unix.AT_EMPTY_PATH)
 	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {

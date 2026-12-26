@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,49 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDownloadPrivateDarwinACLBeforeWrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "parent")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+	require.NoError(t, exec.Command("/bin/chmod", "+a",
+		"everyone allow read,execute,file_inherit,directory_inherit,only_inherit", dir).Run())
+
+	check := downloadReadHook(func() {
+		dirs, err := filepath.Glob(filepath.Join(dir, ".fastctl-cp-*"))
+		require.NoError(t, err)
+		require.Len(t, dirs, 1)
+		file := filepath.Join(dirs[0], "download")
+		for _, path := range []string{dirs[0], file} {
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Zero(t, info.Mode().Perm()&0o077)
+		}
+		acl, err := exec.Command("/bin/ls", "-lden", dirs[0], file).Output()
+		require.NoError(t, err)
+		require.NotContains(t, string(acl), "inherited allow")
+	})
+	require.NoError(t, saveDownload(io.MultiReader(check, strings.NewReader("complete")), target))
+}
+
+func TestDownloadInheritsDirectDarwinACL(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, exec.Command("/bin/chmod", "+a",
+		"everyone deny append,file_inherit,directory_inherit,only_inherit,limit_inherit", dir).Run())
+	control := filepath.Join(dir, "control")
+	require.NoError(t, os.WriteFile(control, nil, 0o666))
+	target := filepath.Join(dir, "target")
+	require.NoError(t, saveDownload(strings.NewReader("complete"), target))
+	for _, path := range []string{control, target} {
+		acl, err := exec.Command("/bin/ls", "-len", path).Output()
+		require.NoError(t, err)
+		require.Contains(t, string(acl), "inherited deny append")
+	}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+}
 
 func TestDownloadClearsStagingOnlyDarwinACL(t *testing.T) {
 	dir := t.TempDir()
