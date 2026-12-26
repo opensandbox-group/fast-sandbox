@@ -32,6 +32,8 @@ type fakePauseOptimizeGuest struct {
 	optCalls         int
 	unfreezeCalls    int
 	lastOpts         *guestcontrol.PauseOptimizeOptions
+	lastOptOpID      string
+	lastUnfreezeOpID string
 }
 
 func (f *fakePauseOptimizeGuest) Call(_ context.Context, _ guestcontrol.Request) (guestcontrol.Response, error) {
@@ -51,6 +53,7 @@ func (f *fakePauseOptimizeGuest) Call(_ context.Context, _ guestcontrol.Request)
 
 func (f *fakePauseOptimizeGuest) OptimizePause(ctx context.Context, req guestcontrol.Request, opts *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
 	f.optCalls++
+	f.lastOptOpID = req.OperationID
 	if opts != nil {
 		cp := *opts
 		f.lastOpts = &cp
@@ -63,6 +66,7 @@ func (f *fakePauseOptimizeGuest) OptimizePause(ctx context.Context, req guestcon
 
 func (f *fakePauseOptimizeGuest) UnfreezeWorkloads(ctx context.Context, req guestcontrol.Request) (guestcontrol.Response, error) {
 	f.unfreezeCalls++
+	f.lastUnfreezeOpID = req.OperationID
 	if f.onUnfreeze != nil {
 		return f.onUnfreeze(ctx, req)
 	}
@@ -627,4 +631,22 @@ func TestPauseOptimizeSanitizesUntrustedGuestStepsAndBucketsCoverTail(t *testing
 		}
 	}
 	require.GreaterOrEqual(t, maxFiniteBucket, 10.0, "duration histogram must cover ~6s total and ~7.25s thaw lease tail")
+}
+
+func TestPauseOptimizeCorrelatesOperationIDAcrossOptimizeAndUnfreeze(t *testing.T) {
+	guest := &fakePauseOptimizeGuest{
+		optErr: context.DeadlineExceeded,
+	}
+	e, server, state := newPauseOptimizeTestEngine(t, &BalloonConfigResponse{FreePageReporting: true}, &pauseOptimizeHooks{
+		readVMMRSS: func(int) (uint64, error) { return 512 << 20, nil },
+		resolveGuest: func(context.Context, int, *artifacts.VMGuestControl, *Client) (pauseOptimizeGuestCaller, error) {
+			return guest, nil
+		},
+	})
+	got := e.maybeOptimizeBeforePause(t.Context(), "sb-opid", state, state.PID, server.socket, false)
+	require.Equal(t, pauseOptimizeOutcomeGuestError, got)
+	require.Equal(t, 1, guest.optCalls)
+	require.Equal(t, 1, guest.unfreezeCalls)
+	require.NotEmpty(t, guest.lastOptOpID)
+	require.Equal(t, guest.lastOptOpID, guest.lastUnfreezeOpID, "unfreeze_workloads must carry the same OperationID as optimize_pause")
 }

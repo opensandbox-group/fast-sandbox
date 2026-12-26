@@ -1643,6 +1643,29 @@ func TestCreateSnapshotSetsKeepPausedOnlyForCheckpoints(t *testing.T) {
 		require.True(t, runtime.lastInput.Optimize)
 		runtime.mu.Unlock()
 	})
+
+	t.Run("checkpoint_replay_rejects_mismatched_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-replay")
+		req.Snapshot.Optimize = false
+		first, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+
+		sameReplay, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, sameReplay.Disposition)
+
+		mismatch := checkpointRequest("ckpt-optimize-replay")
+		mismatch.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), mismatch)
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorConflict, failure.Code)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+	})
 }
 
 func TestCheckpointRollbackPromotesUnavailableSandboxAndCancelPublishingReconcilesLiveVM(t *testing.T) {

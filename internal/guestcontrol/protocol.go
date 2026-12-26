@@ -172,8 +172,8 @@ type Service struct {
 	optimizeMu             sync.Mutex
 	optimizeDone           chan struct{}
 	freezePending          int
-	optimizePauseFn        func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error)
-	unfreezeWorkloadsFn    func() error
+	optimizePauseFn        func(PauseOptimizeOptions, uint64, string, *sync.WaitGroup) (optimizePauseResult, error)
+	unfreezeWorkloadsFn    func(string) error
 	optimizeBarrierTimeout time.Duration
 }
 
@@ -196,8 +196,8 @@ func NewService(manager *Manager) (*Service, error) {
 		helperVersion:  version,
 		volumes:        newVolumeState(),
 		workloadFreeze: wf,
-		optimizePauseFn: func(opts PauseOptimizeOptions, attemptEpoch uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
-			return runOptimizePause(wf, opts, attemptEpoch, bgWG)
+		optimizePauseFn: func(opts PauseOptimizeOptions, attemptEpoch uint64, opID string, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(wf, opts, attemptEpoch, opID, bgWG)
 		},
 		optimizeBarrierTimeout: defaultOptimizeBarrierTimeout,
 	}, nil
@@ -247,14 +247,25 @@ func (s *Service) baseResponse(generation uint64) Response {
 	return out
 }
 
+func (s *Service) currentWorkloadThawEpoch() uint64 {
+	if s.workloadFreeze == nil {
+		return 0
+	}
+	return s.workloadFreeze.currentThawEpoch()
+}
+
 func (s *Service) Handle(r Request) Response {
+	return s.handleWithAdmission(r, s.currentWorkloadThawEpoch())
+}
+
+func (s *Service) handleWithAdmission(r Request, admissionEpoch uint64) Response {
 	// Dispatch optimize_pause and unfreeze_workloads before acquiring s.mu so
 	// slow syncfs/compaction never blocks capabilities/status/thaw or races
 	// with freeze generation.
 	if r.Protocol == Protocol {
 		switch r.Method {
 		case methodOptimizePause:
-			return s.handleOptimizePauseRequest(r)
+			return s.handleOptimizePauseRequest(r, admissionEpoch)
 		case methodUnfreezeWorkloads:
 			return s.handleUnfreezeWorkloadsRequest(r)
 		}
@@ -359,6 +370,10 @@ func (s *Service) handleStateMachineLocked(r Request, out Response, fail func(st
 // ServeOne rejects malformed or oversized frames before executing any mutation.
 // The transport must enforce deadlines and limit concurrent connections.
 func (s *Service) ServeOne(reader io.Reader, writer io.Writer) error {
+	return s.serveOneWithAdmission(reader, writer, s.currentWorkloadThawEpoch())
+}
+
+func (s *Service) serveOneWithAdmission(reader io.Reader, writer io.Writer, admissionEpoch uint64) error {
 	// Read byte by byte to avoid waiting for EOF on an active connection.
 	// Requests are intentionally small, with one operation per connection.
 	frame := make([]byte, 0, 256)
@@ -393,7 +408,7 @@ func (s *Service) ServeOne(reader io.Reader, writer io.Writer) error {
 			return err
 		}
 	}
-	return json.NewEncoder(writer).Encode(s.Handle(req))
+	return json.NewEncoder(writer).Encode(s.handleWithAdmission(req, admissionEpoch))
 }
 
 type deadlineSetter interface {
@@ -449,7 +464,7 @@ func (s *Service) handleQuiesceVolumes(r Request) (VolumeQuiesceResult, error) {
 	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
 }
 
-func (s *Service) handleOptimizePauseRequest(r Request) Response {
+func (s *Service) handleOptimizePauseRequest(r Request, attemptEpoch uint64) Response {
 	// Read only immutable Service fields and leave Generation zero so concurrent
 	// freeze state transitions do not race under -race.
 	out := s.baseResponse(0)
@@ -457,7 +472,7 @@ func (s *Service) handleOptimizePauseRequest(r Request) Response {
 	if r.Epoch != s.epoch {
 		return fail("agent epoch mismatch")
 	}
-	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
+	if r.Generation != 0 || len(r.OperationID) > 128 || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
 		len(r.Volumes) != 0 || r.ExpectEntrypointRestart || r.QuiesceAction != "" {
 		return fail("unexpected fields on optimize_pause request")
 	}
@@ -493,21 +508,13 @@ func (s *Service) handleOptimizePauseRequest(r Request) Response {
 		s.releaseOptimizeDone(done)
 	}()
 
-	// Snapshot thawEpoch before running Step 0/Step 1 so an unfreeze_workloads
-	// arriving while optimize_pause is still pre-freezing supersedes wf.freeze()
-	// and prevents late cgroup.freeze=1 writes after the host's thaw barrier.
-	var attemptEpoch uint64
-	if s.workloadFreeze != nil {
-		attemptEpoch = s.workloadFreeze.currentThawEpoch()
-	}
-
 	fn := s.optimizePauseFn
 	if fn == nil {
-		fn = func(o PauseOptimizeOptions, epoch uint64, wg *sync.WaitGroup) (optimizePauseResult, error) {
-			return runOptimizePause(s.workloadFreeze, o, epoch, wg)
+		fn = func(o PauseOptimizeOptions, epoch uint64, opID string, wg *sync.WaitGroup) (optimizePauseResult, error) {
+			return runOptimizePause(s.workloadFreeze, o, epoch, opID, wg)
 		}
 	}
-	res, runErr := fn(opts, attemptEpoch, &bgWG)
+	res, runErr := fn(opts, attemptEpoch, r.OperationID, &bgWG)
 	asyncRelease = res.HasStraggler
 	if runErr != nil {
 		return fail(runErr.Error())
@@ -530,24 +537,24 @@ func (s *Service) handleUnfreezeWorkloadsRequest(r Request) Response {
 	if r.Epoch != s.epoch {
 		return fail("agent epoch mismatch")
 	}
-	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
+	if r.Generation != 0 || len(r.OperationID) > 128 || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
 		len(r.Volumes) != 0 || r.ExpectEntrypointRestart || r.QuiesceAction != "" || r.Optimize != nil {
 		return fail("unexpected fields on unfreeze_workloads request")
 	}
-	if err := s.unfreezeWorkloads(); err != nil {
+	if err := s.unfreezeWorkloads(r.OperationID); err != nil {
 		return fail(err.Error())
 	}
 	return out
 }
 
-func (s *Service) unfreezeWorkloads() error {
+func (s *Service) unfreezeWorkloads(opID string) error {
 	if s.unfreezeWorkloadsFn != nil {
-		return s.unfreezeWorkloadsFn()
+		return s.unfreezeWorkloadsFn(opID)
 	}
 	if s.workloadFreeze == nil {
 		return nil
 	}
-	return s.workloadFreeze.unfreeze()
+	return s.workloadFreeze.unfreeze(opID)
 }
 
 func (s *Service) releaseOptimizeDone(done chan struct{}) {
@@ -567,7 +574,7 @@ func (s *Service) beginVolumeFreezeBarrier() error {
 
 	// Unfreeze any frozen workload cgroup before waiting so a frozen process
 	// cannot impede in-flight cleanup or persist across FIFREEZE.
-	if err := s.unfreezeWorkloads(); err != nil {
+	if err := s.unfreezeWorkloads(""); err != nil {
 		s.endVolumeFreezeBarrier()
 		return err
 	}
@@ -586,7 +593,7 @@ func (s *Service) beginVolumeFreezeBarrier() error {
 		}
 		// Re-run idempotent unfreeze in case optimize_pause armed cgroup.freeze
 		// while we were waiting on optimizeDone.
-		if err := s.unfreezeWorkloads(); err != nil {
+		if err := s.unfreezeWorkloads(""); err != nil {
 			s.endVolumeFreezeBarrier()
 			return err
 		}

@@ -13,9 +13,9 @@ type workloadFreezeState struct{}
 
 func newWorkloadFreezeState() *workloadFreezeState    { return &workloadFreezeState{} }
 func (*workloadFreezeState) currentThawEpoch() uint64 { return 0 }
-func (*workloadFreezeState) unfreeze() error          { return nil }
+func (*workloadFreezeState) unfreeze(string) error    { return nil }
 func (*workloadFreezeState) close()                   {}
 
-func runOptimizePause(*workloadFreezeState, PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
+func runOptimizePause(*workloadFreezeState, PauseOptimizeOptions, uint64, string, *sync.WaitGroup) (optimizePauseResult, error) {
 	return optimizePauseResult{}, errOptimizePauseUnsupported
 }

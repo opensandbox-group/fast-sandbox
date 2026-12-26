@@ -2,8 +2,10 @@ package guestcontrol
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -71,21 +73,21 @@ func TestCapabilitiesAndClientOptimizeWireProtocol(t *testing.T) {
 		IsDiffSnapshot:    true,
 	}
 	c := Client{SocketPath: optSock, Port: 1234, Timeout: 2 * time.Second}
-	resp, err := c.OptimizePause(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt"}, opts)
+	resp, err := c.OptimizePause(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt", OperationID: "opt-1"}, opts)
 	if err != nil || !resp.WorkloadsFrozen || !resp.FPRFlushed || resp.FrozenCgroup != "/sys/fs/cgroup/fsb-workload" || len(resp.OptimizeSteps) != 2 {
 		t.Fatalf("OptimizePause resp=%+v err=%v", resp, err)
 	}
 	optReq := <-optReqCh
-	if optReq.Method != methodOptimizePause || optReq.Optimize == nil || optReq.Optimize.CompactMemoryMs != 0 || !optReq.Optimize.IsDiffSnapshot || optReq.Optimize.FreezeLeaseMs != 7000 {
+	if optReq.Method != methodOptimizePause || optReq.OperationID != "opt-1" || optReq.Optimize == nil || optReq.Optimize.CompactMemoryMs != 0 || !optReq.Optimize.IsDiffSnapshot || optReq.Optimize.FreezeLeaseMs != 7000 {
 		t.Fatalf("wire optimize request = %+v", optReq)
 	}
 
 	thawSock, thawReqCh := serveOnce(Response{Protocol: Protocol, Epoch: "ep-opt"})
 	c.SocketPath = thawSock
-	if _, err := c.UnfreezeWorkloads(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt"}); err != nil {
+	if _, err := c.UnfreezeWorkloads(t.Context(), Request{Protocol: Protocol, Epoch: "ep-opt", OperationID: "opt-1"}); err != nil {
 		t.Fatalf("UnfreezeWorkloads: %v", err)
 	}
-	if thawReq := <-thawReqCh; thawReq.Method != methodUnfreezeWorkloads || thawReq.Optimize != nil {
+	if thawReq := <-thawReqCh; thawReq.Method != methodUnfreezeWorkloads || thawReq.OperationID != "opt-1" || thawReq.Optimize != nil {
 		t.Fatalf("wire unfreeze request = %+v", thawReq)
 	}
 }
@@ -120,12 +122,13 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 
 	for _, req := range []Request{
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, Generation: 1},
-		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, OperationID: "op-1"},
+		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, OperationID: strings.Repeat("x", 129)},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, LeaseMillis: 1000},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, TimeUnixNano: 100},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze},
 		{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: -5}},
 		{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, Generation: 1},
+		{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, OperationID: strings.Repeat("y", 129)},
 		{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
 		{Protocol: Protocol, Method: methodMountVolumes, Epoch: s.epoch, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
 		{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceThaw, Optimize: &PauseOptimizeOptions{DropCachesMs: 100}},
@@ -137,8 +140,10 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 
 	started, release := make(chan struct{}), make(chan struct{})
 	var gotOpts PauseOptimizeOptions
-	s.optimizePauseFn = func(opts PauseOptimizeOptions, _ uint64, _ *sync.WaitGroup) (optimizePauseResult, error) {
+	var gotOptOpID string
+	s.optimizePauseFn = func(opts PauseOptimizeOptions, _ uint64, opID string, _ *sync.WaitGroup) (optimizePauseResult, error) {
 		gotOpts = opts
+		gotOptOpID = opID
 		close(started)
 		<-release
 		return optimizePauseResult{
@@ -152,7 +157,7 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		optResp = s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch})
+		optResp = s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, OperationID: "opt-live"})
 	}()
 	<-started
 
@@ -160,7 +165,7 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "optimize already in progress" {
 		t.Fatalf("overlap error = %q", resp.Error)
 	}
-	if resp := s.Handle(Request{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch}); resp.Error != "" || resp.Generation != 0 {
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, OperationID: "opt-live"}); resp.Error != "" || resp.Generation != 0 {
 		t.Fatalf("unfreeze_workloads failed: %+v", resp)
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodCapabilities}); resp.Error != "" {
@@ -175,11 +180,51 @@ func TestOptimizePauseValidationAndLockFreeConcurrency(t *testing.T) {
 
 	close(release)
 	wg.Wait()
-	if optResp.Error != "" || optResp.Generation != 0 {
-		t.Fatalf("unexpected optimize_pause response: %+v", optResp)
+	if optResp.Error != "" || optResp.Generation != 0 || gotOptOpID != "opt-live" {
+		t.Fatalf("unexpected optimize_pause response=%+v opID=%q", optResp, gotOptOpID)
 	}
 	if gotOpts.FreezeWorkloadsMs != 500 || gotOpts.SyncRootfsMs != 1000 || gotOpts.DropCachesMs != 500 || gotOpts.CompactMemoryMs != 500 {
 		t.Fatalf("unexpected default opts: %+v", gotOpts)
+	}
+}
+
+func TestServeOneWithAdmissionPropagatesPreThawEpochAndOperationID(t *testing.T) {
+	m, _ := fixture(t)
+	s, err := NewService(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var gotEpoch uint64
+	var gotOpID string
+	var gotUnfreezeOpID string
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, attemptEpoch uint64, opID string, _ *sync.WaitGroup) (optimizePauseResult, error) {
+		gotEpoch = attemptEpoch
+		gotOpID = opID
+		return optimizePauseResult{}, nil
+	}
+	s.unfreezeWorkloadsFn = func(opID string) error {
+		gotUnfreezeOpID = opID
+		return nil
+	}
+
+	rawOpt, err := json.Marshal(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch, OperationID: "opt-admit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := s.serveOneWithAdmission(bytes.NewReader(append(rawOpt, '\n')), &out, 42); err != nil {
+		t.Fatalf("serveOneWithAdmission: %v", err)
+	}
+	if gotEpoch != 42 || gotOpID != "opt-admit" {
+		t.Fatalf("optimizePauseFn got epoch=%d opID=%q, want epoch=42 opID=opt-admit", gotEpoch, gotOpID)
+	}
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodUnfreezeWorkloads, Epoch: s.epoch, OperationID: "opt-admit"}); resp.Error != "" {
+		t.Fatalf("unfreeze_workloads failed: %+v", resp)
+	}
+	if gotUnfreezeOpID != "opt-admit" {
+		t.Fatalf("unfreezeWorkloadsFn got opID=%q, want opt-admit", gotUnfreezeOpID)
 	}
 }
 
@@ -196,7 +241,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	}
 
 	var unfreezeCount atomic.Int32
-	s.unfreezeWorkloadsFn = func() error {
+	s.unfreezeWorkloadsFn = func(string) error {
 		unfreezeCount.Add(1)
 		return nil
 	}
@@ -204,7 +249,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	// Simulate an optimize_pause RPC that returned early after sync_rootfs timed out
 	// while a straggler syscall goroutine is still tracked by bgWG.
 	stragglerStarted, releaseStraggler := make(chan struct{}), make(chan struct{})
-	s.optimizePauseFn = func(_ PauseOptimizeOptions, _ uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, _ uint64, _ string, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -265,7 +310,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	// Barrier timeout returns explicit error and releases freezePending cleanly.
 	started2, release2 := make(chan struct{}), make(chan struct{})
 	s.optimizeBarrierTimeout = 30 * time.Millisecond
-	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, string, *sync.WaitGroup) (optimizePauseResult, error) {
 		close(started2)
 		<-release2
 		return optimizePauseResult{}, nil
@@ -289,7 +334,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 		t.Fatalf("blocked error = %q", resp.Error)
 	}
 	s.endVolumeFreezeBarrier()
-	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, *sync.WaitGroup) (optimizePauseResult, error) {
+	s.optimizePauseFn = func(PauseOptimizeOptions, uint64, string, *sync.WaitGroup) (optimizePauseResult, error) {
 		return optimizePauseResult{MemoryBefore: &GuestMemoryStats{MemFreeKiB: 1}, MemoryAfter: &GuestMemoryStats{MemFreeKiB: 2}}, nil
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "" {

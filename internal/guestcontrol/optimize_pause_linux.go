@@ -19,6 +19,7 @@ const (
 	defaultFlushFPRBudget      = 1500 * time.Millisecond
 	defaultFreezePollInterval  = 5 * time.Millisecond
 	defaultFreezeRetryInterval = 500 * time.Millisecond
+	maxThawedOptimizeOps       = 64
 
 	procMeminfoPath             = "/proc/meminfo"
 	procCmdlinePath             = "/proc/cmdline"
@@ -41,13 +42,15 @@ type optimizePauseOps struct {
 }
 
 type workloadFreezeState struct {
-	mu         sync.Mutex
-	frozenPath string
-	gen        uint64
-	thawEpoch  uint64
-	timer      *time.Timer
-	closed     bool
-	writeFile  func(path string, data []byte) error
+	mu          sync.Mutex
+	frozenPath  string
+	gen         uint64
+	thawEpoch   uint64
+	thawedOps   map[string]struct{}
+	thawedOrder []string
+	timer       *time.Timer
+	closed      bool
+	writeFile   func(path string, data []byte) error
 }
 
 var errWorkloadFreezeSuperseded = errors.New("unfrozen concurrently")
@@ -77,7 +80,25 @@ func (w *workloadFreezeState) stopTimerLocked() {
 	}
 }
 
-func (w *workloadFreezeState) freeze(target string, lease time.Duration, attemptEpoch uint64, writeFn func(string, []byte) error) (uint64, error) {
+func (w *workloadFreezeState) recordThawedOpLocked(opID string) {
+	if opID == "" {
+		return
+	}
+	if w.thawedOps == nil {
+		w.thawedOps = make(map[string]struct{}, maxThawedOptimizeOps)
+	}
+	if _, exists := w.thawedOps[opID]; exists {
+		return
+	}
+	if len(w.thawedOrder) >= maxThawedOptimizeOps {
+		delete(w.thawedOps, w.thawedOrder[0])
+		w.thawedOrder = w.thawedOrder[1:]
+	}
+	w.thawedOps[opID] = struct{}{}
+	w.thawedOrder = append(w.thawedOrder, opID)
+}
+
+func (w *workloadFreezeState) freeze(target string, lease time.Duration, attemptEpoch uint64, opID string, writeFn func(string, []byte) error) (uint64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -85,6 +106,11 @@ func (w *workloadFreezeState) freeze(target string, lease time.Duration, attempt
 	}
 	if w.thawEpoch != attemptEpoch {
 		return 0, errWorkloadFreezeSuperseded
+	}
+	if opID != "" {
+		if _, thawed := w.thawedOps[opID]; thawed {
+			return 0, errWorkloadFreezeSuperseded
+		}
 	}
 	if writeFn != nil {
 		w.writeFile = writeFn
@@ -145,10 +171,11 @@ func (w *workloadFreezeState) unfreezeIfGen(gen uint64) error {
 	return w.unfreezeLocked()
 }
 
-func (w *workloadFreezeState) unfreeze() error {
+func (w *workloadFreezeState) unfreeze(opID string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.thawEpoch++
+	w.recordThawedOpLocked(opID)
 	if w.frozenPath == "" {
 		return nil
 	}
@@ -220,8 +247,8 @@ func writeControlFile(path string, data []byte) error {
 	return closeErr
 }
 
-func runOptimizePause(wf *workloadFreezeState, opts PauseOptimizeOptions, attemptEpoch uint64, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
-	return runOptimizePauseWithOps(defaultOptimizePauseOps(), wf, opts, attemptEpoch, bgWG)
+func runOptimizePause(wf *workloadFreezeState, opts PauseOptimizeOptions, attemptEpoch uint64, opID string, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+	return runOptimizePauseWithOps(defaultOptimizePauseOps(), wf, opts, attemptEpoch, opID, bgWG)
 }
 
 func isUnsafeDiffKernel(ops optimizePauseOps) bool {
@@ -237,6 +264,7 @@ func runOptimizePauseWithOps(
 	wf *workloadFreezeState,
 	opts PauseOptimizeOptions,
 	attemptEpoch uint64,
+	opID string,
 	bgWG *sync.WaitGroup,
 ) (optimizePauseResult, error) {
 	var res optimizePauseResult
@@ -256,7 +284,7 @@ func runOptimizePauseWithOps(
 	res.MemoryBefore = readStats()
 
 	// Step 1: freeze_workloads
-	step1, frozen, frozenPath := runFreezeWorkloadsStep(ops, wf, opts, attemptEpoch)
+	step1, frozen, frozenPath := runFreezeWorkloadsStep(ops, wf, opts, attemptEpoch, opID)
 	res.Steps = append(res.Steps, step1)
 	res.WorkloadsFrozen = frozen
 	res.FrozenCgroup = frozenPath
@@ -339,6 +367,7 @@ func runFreezeWorkloadsStep(
 	wf *workloadFreezeState,
 	opts PauseOptimizeOptions,
 	attemptEpoch uint64,
+	opID string,
 ) (OptimizeStepResult, bool, string) {
 	if opts.FreezeWorkloadsMs <= 0 {
 		return OptimizeStepResult{Step: OptimizeStepFreezeWorkloads, Outcome: OptimizeOutcomeSkippedDisabled}, false, ""
@@ -353,7 +382,7 @@ func runFreezeWorkloadsStep(
 	if lease <= 0 {
 		lease = time.Duration(defaultFreezeLeaseMs) * time.Millisecond
 	}
-	gen, err := wf.freeze(target, lease, attemptEpoch, ops.writeFile)
+	gen, err := wf.freeze(target, lease, attemptEpoch, opID, ops.writeFile)
 	if err != nil {
 		return OptimizeStepResult{Step: OptimizeStepFreezeWorkloads, Outcome: OptimizeOutcomeError, DurationMs: elapsedMs(), Detail: err.Error()}, false, ""
 	}

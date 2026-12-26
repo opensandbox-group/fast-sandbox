@@ -2,6 +2,8 @@ package firecracker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -250,20 +252,21 @@ func (e *VMMEngine) runPauseOptimize(
 	// timeout, or cancellation still thaws workloads (or waits out the guest
 	// auto-thaw lease) strictly before dumpFullSnapshotWindow / PauseVM.
 	optimizeDispatchedAt := h.now()
+	opID := newPauseOptimizeOperationID(h.now)
 	mayBeFrozen := opts.FreezeWorkloadsMs > 0
 	defer func() {
 		if !mayBeFrozen {
 			return
 		}
 		ensureWorkloadsThawed(
-			ctx, h, guest, caps.Epoch, optimizeDispatchedAt,
+			ctx, h, guest, caps.Epoch, opID, optimizeDispatchedAt,
 			time.Duration(opts.FreezeLeaseMs)*time.Millisecond, sandboxID,
 		)
 	}()
 
 	guestStarted := h.now()
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, h.guestRPCTimeout)
-	resp, err := guest.OptimizePause(rpcCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch}, &opts)
+	resp, err := guest.OptimizePause(rpcCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, OperationID: opID}, &opts)
 	rpcCancel()
 	pauseOptimizeDurationSeconds.WithLabelValues("guest").Observe(h.now().Sub(guestStarted).Seconds())
 
@@ -404,11 +407,19 @@ func recordPauseOptimizeStepMetrics(steps []guestcontrol.OptimizeStepResult, wor
 	}
 }
 
+func newPauseOptimizeOperationID(now func() time.Time) string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return "opt-" + hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("opt-%d", now().UnixNano())
+}
+
 func ensureWorkloadsThawed(
 	ctx context.Context,
 	h pauseOptimizeHooks,
 	guest pauseOptimizeGuestCaller,
-	epoch string,
+	epoch, opID string,
 	dispatchedAt time.Time,
 	lease time.Duration,
 	sandboxID string,
@@ -422,7 +433,7 @@ func ensureWorkloadsThawed(
 	var lastErr error
 	for range 2 {
 		tCtx, cancel := context.WithTimeout(thawBase, pauseOptimizeUnfreezeRPCTimeout)
-		resp, err := guest.UnfreezeWorkloads(tCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: epoch})
+		resp, err := guest.UnfreezeWorkloads(tCtx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: epoch, OperationID: opID})
 		cancel()
 		if err == nil {
 			return

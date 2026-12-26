@@ -856,7 +856,11 @@ func (m *SandboxManager) recoverLiveSourceOnCheckpointDelete(ctx context.Context
 }
 
 func sameSnapshotRequest(existing *snapshotTask, req *fastletapi.CreateSnapshotRequest) bool {
-	return sameSnapshotSandboxClaim(existing.identity.Sandbox, req.Identity.Sandbox) && fastletapi.NormalizeSnapshotMode(existing.mode) == fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode) && existing.kind == req.Snapshot.Kind && existing.templateName == req.Snapshot.TemplateName
+	return sameSnapshotSandboxClaim(existing.identity.Sandbox, req.Identity.Sandbox) &&
+		fastletapi.NormalizeSnapshotMode(existing.mode) == fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode) &&
+		existing.kind == req.Snapshot.Kind &&
+		existing.templateName == req.Snapshot.TemplateName &&
+		existing.optimize == req.Snapshot.Optimize
 }
 
 func (m *SandboxManager) snapshotTemplateConflictLocked(req *fastletapi.CreateSnapshotRequest) *fastletapi.FastletError {
