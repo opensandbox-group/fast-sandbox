@@ -235,9 +235,11 @@ Priority: Flags > Config File > Interactive Input
 		// artifact delivery + boot finish in the background. Poll until the
 		// Sandbox is Ready or reaches a terminal failure.
 		if !info.GetReady() {
-			namespace := viper.GetString("namespace")
 			fmt.Printf("Sandbox %s accepted (runtime %s); waiting for image delivery and startup...\n", name, info.GetRuntime().GetState())
-			info = waitForSandboxReady(context.Background(), client, name, namespace)
+			info, err = waitForSandboxReady(context.Background(), client, name, req.Namespace, info.GetIdentity().GetUid())
+			if err != nil {
+				exitWithError(err)
+			}
 		}
 
 		klog.V(4).InfoS("sandbox created successfully", "name", name, "sandboxUid", info.GetIdentity().GetUid(), "sandboxName", info.GetIdentity().GetName(), "ready", info.GetReady(), "duration", time.Since(start))
@@ -252,33 +254,33 @@ Priority: Flags > Config File > Interactive Input
 // reaches a terminal state. Cold creates park in runtime Creating while the
 // image is delivered asynchronously, so the CLI resolves READY semantics on
 // the client side instead of holding the create RPC open.
-func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace string) *fastpathv2.SandboxInfo {
+func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string) (*fastpathv2.SandboxInfo, error) {
+	ref := fastPathSandboxReference(name, namespace)
+	ref.ExpectedUid = expectedUID
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
-			Sandbox: fastPathSandboxReference(name, namespace),
-		})
+		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
 		if err != nil {
 			klog.ErrorS(err, "GetSandbox while waiting for readiness failed", "name", name)
-			exitWithError(err)
+			return nil, err
 		}
 		info := response.GetSandbox()
 		if info == nil {
-			exitWithErrorf("GetSandbox returned no Sandbox observation")
+			return nil, fmt.Errorf("GetSandbox returned no Sandbox observation")
 		}
 		if info.GetReady() {
-			return info
+			return info, nil
 		}
 		switch info.GetRuntime().GetState() {
 		case fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
 			fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE,
 			fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED:
-			exitWithErrorf("Sandbox %s reached terminal state %s", name, info.GetRuntime().GetState())
+			return nil, fmt.Errorf("Sandbox %s reached terminal state %s", name, info.GetRuntime().GetState())
 		}
 		select {
 		case <-ctx.Done():
-			exitWithErrorf("waiting for Sandbox %s to become ready: %v", name, ctx.Err())
+			return nil, fmt.Errorf("waiting for Sandbox %s to become ready: %w", name, ctx.Err())
 		case <-ticker.C:
 		}
 	}

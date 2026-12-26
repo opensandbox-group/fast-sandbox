@@ -4,9 +4,13 @@ import (
 	"context"
 	"os"
 	"testing"
+	"testing/synctest"
 
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 )
@@ -14,6 +18,7 @@ import (
 type MockClient struct {
 	fastpathv2.UnimplementedFastPathServiceServer
 	CreateFunc      func(ctx context.Context, req *fastpathv2.CreateSandboxRequest) (*fastpathv2.CreateSandboxResponse, error)
+	GetFunc         func(ctx context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error)
 	DiagnosticsFunc func(ctx context.Context, req *fastpathv2.SandboxDiagnosticsRequest) (*fastpathv2.SandboxDiagnosticsResponse, error)
 	PauseFunc       func(ctx context.Context, req *fastpathv2.PauseSandboxRequest) (*fastpathv2.PauseSandboxResponse, error)
 	ResumeFunc      func(ctx context.Context, req *fastpathv2.ResumeSandboxRequest) (*fastpathv2.ResumeSandboxResponse, error)
@@ -37,6 +42,9 @@ func (m *MockClient) ListSandboxes(ctx context.Context, in *fastpathv2.ListSandb
 	return &fastpathv2.ListSandboxesResponse{}, nil
 }
 func (m *MockClient) GetSandbox(ctx context.Context, in *fastpathv2.GetSandboxRequest, opts ...grpc.CallOption) (*fastpathv2.GetSandboxResponse, error) {
+	if m.GetFunc != nil {
+		return m.GetFunc(ctx, in)
+	}
 	return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
 		Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
 		Ready:   true,
@@ -90,6 +98,10 @@ func (m *MockClient) InvokeHandlerAction(ctx context.Context, in *fastpathv2.Inv
 
 func TestRunCommand(t *testing.T) {
 	mockClient := &MockClient{}
+	mockClient.GetFunc = func(context.Context, *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+		t.Fatal("unexpected GetSandbox after a ready CreateSandbox response")
+		return nil, nil
+	}
 	clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
 		return mockClient, nil, nil
 	}
@@ -126,7 +138,79 @@ func TestRunCommand(t *testing.T) {
 	}
 }
 
+func TestRunCommandWaitsForCreatedSandbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		identity := &fastpathv2.SandboxIdentity{Name: "demo", Namespace: "test-ns", Uid: "created-uid"}
+		mock := &MockClient{}
+		mock.CreateFunc = func(context.Context, *fastpathv2.CreateSandboxRequest) (*fastpathv2.CreateSandboxResponse, error) {
+			return &fastpathv2.CreateSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: identity, Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_CREATING},
+			}}, nil
+		}
+		polls := 0
+		mock.GetFunc = func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			polls++
+			ref := req.GetSandbox()
+			require.Equal(t, identity.Name, ref.GetNamespacedName().GetName())
+			require.Equal(t, identity.Namespace, ref.GetNamespacedName().GetNamespace())
+			require.Equal(t, identity.Uid, ref.GetExpectedUid())
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: identity,
+				Runtime:  &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
+				Ready:    polls >= 2,
+			}}, nil
+		}
+		previousFactory := clientFactory
+		t.Cleanup(func() { clientFactory = previousFactory })
+		clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
+			return mock, nil, nil
+		}
+		viper.Reset()
+		viper.Set("namespace", identity.Namespace)
+		rootCmd.SetArgs([]string{"run", identity.Name, "--image=alpine"})
+		require.NoError(t, rootCmd.Execute())
+		require.Equal(t, 2, polls)
+	})
+}
+
+func TestWaitForSandboxReadyRejectsReplacement(t *testing.T) {
+	mock := &MockClient{GetFunc: func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+		replacement := &fastpathv2.SandboxIdentity{Name: "demo", Namespace: "test-ns", Uid: "replacement-uid"}
+		if uid := req.GetSandbox().GetExpectedUid(); uid != "" && uid != replacement.Uid {
+			return nil, status.Error(codes.Aborted, "Sandbox UID changed")
+		}
+		return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{Identity: replacement, Ready: true}}, nil
+	}}
+	info, err := waitForSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid")
+	require.Nil(t, info)
+	require.Equal(t, codes.Aborted, status.Code(err))
+}
+
+func TestWaitForSandboxReadyTerminalState(t *testing.T) {
+	for _, state := range []fastpathv2.RuntimeState{
+		fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
+		fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE,
+		fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			polls := 0
+			mock := &MockClient{GetFunc: func(context.Context, *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+				polls++
+				require.Equal(t, 1, polls, "unexpected poll after a terminal state")
+				return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+					Runtime: &fastpathv2.RuntimeInfo{State: state},
+				}}, nil
+			}}
+			info, err := waitForSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid")
+			require.Nil(t, info)
+			require.ErrorContains(t, err, "Sandbox demo reached terminal state "+state.String())
+		})
+	}
+}
+
 func TestRunCommandWithFile(t *testing.T) {
+	previousConfigFile := configFile
+	t.Cleanup(func() { configFile = previousConfigFile })
 	mockClient := &MockClient{}
 	clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
 		return mockClient, nil, nil // nil conn
