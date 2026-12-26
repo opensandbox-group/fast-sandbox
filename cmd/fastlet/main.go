@@ -958,7 +958,21 @@ func loadRuntimePlan(path string) (runtimeenv.ResolvedRuntimePlan, error) {
 	return runtimeenv.DecodePlan(file)
 }
 
+type proxyRouteReconciler interface {
+	RouteReady() bool
+	RouteUnavailableNotify() <-chan struct{}
+	ReconcileProxyRoutes(context.Context) error
+}
+
 func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {
+	var selfHealWG sync.WaitGroup
+	selfHealWG.Add(1)
+	go func() {
+		defer selfHealWG.Done()
+		reconcileUnavailableProxyRoutes(ctx, manager, time.Second)
+	}()
+	defer selfHealWG.Wait()
+
 	for ctx.Err() == nil {
 		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
 			klog.ErrorS(err, "Reconcile Fastlet Proxy routes after control reconnect")
@@ -972,6 +986,31 @@ func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManage
 		if err := proxyClient.Watch(ctx, func(fastletproxy.Event) error { return nil }); err != nil && ctx.Err() == nil {
 			manager.MarkProxyRouteUnavailable()
 			klog.ErrorS(err, "Fastlet Proxy control watch disconnected; route readiness revoked")
+		}
+	}
+}
+
+func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReconciler, retryInterval time.Duration) {
+	notify := manager.RouteUnavailableNotify()
+	for ctx.Err() == nil {
+		if manager.RouteReady() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-notify:
+			}
+			continue
+		}
+		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			klog.ErrorS(err, "Self-heal Fastlet Proxy routes while route readiness is unavailable")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryInterval):
+			}
 		}
 	}
 }

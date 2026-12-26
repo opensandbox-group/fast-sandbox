@@ -10,10 +10,17 @@ import (
 	"k8s.io/klog/v2"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+type reconciledSandbox struct {
+	metadata   *SandboxMetadata
+	identity   fastletapi.SandboxIdentity
+	hasActions bool
+}
 
 // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
 // the volatile RouteStore from runtime-backed manager state and is the only
@@ -23,7 +30,12 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		return nil
 	}
 	m.routeMu.Lock()
-	defer m.routeMu.Unlock()
+	routeLocked := true
+	defer func() {
+		if routeLocked {
+			m.routeMu.Unlock()
+		}
+	}()
 	m.mu.RLock()
 	metadata := make([]SandboxMetadata, 0, len(m.sandboxes))
 	owners := make([]*SandboxMetadata, 0, len(m.sandboxes))
@@ -85,15 +97,57 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		m.MarkProxyRouteUnavailable()
 		return err
 	}
+	completed := m.completeReconciledSandboxes(publishedOwners)
+	m.routeMu.Unlock()
+	routeLocked = false
+	m.runReconciledCompletionHooks(ctx, completed)
+	return nil
+}
+
+func (m *SandboxManager) completeReconciledSandboxes(publishedOwners []*SandboxMetadata) []reconciledSandbox {
+	var completed []reconciledSandbox
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	readinessChanged := !m.routeReady
 	for _, sandbox := range publishedOwners {
-		if m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
-			sandbox.Phase = sandboxStateRunning
+		uid := sandbox.Config.Identity.SandboxUID
+		if m.sandboxes[uid] != sandbox || !m.runtimeWorkAllowedLocked(sandbox) || (sandbox.Phase != sandboxStateRoutePending && sandbox.Phase != sandboxStateRouteUnavailable) {
+			continue
 		}
+		hasActions := len(sandbox.ActionBindingStatuses) > 0
+		if !hasActions {
+			sandbox.Phase = sandboxStateRunning
+			m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
+			klog.InfoS("sandbox data plane ready; route published", "sandboxID", uid)
+			readinessChanged = true
+		} else {
+			sandbox.Phase = sandboxStatePublishingRoute
+		}
+		completed = append(completed, reconciledSandbox{
+			metadata:   sandbox,
+			identity:   sandbox.Config.Identity,
+			hasActions: hasActions,
+		})
 	}
 	m.routeReady = true
-	m.mu.Unlock()
-	return nil
+	if readinessChanged {
+		m.signalReadinessChangedLocked()
+	}
+	return completed
+}
+
+func (m *SandboxManager) runReconciledCompletionHooks(ctx context.Context, completed []reconciledSandbox) {
+	for _, entry := range completed {
+		hookCtx, cancel := context.WithTimeout(
+			observability.WithIdentity(context.WithoutCancel(ctx), runtimeIdentity(entry.identity)),
+			5*time.Second,
+		)
+		m.recordActionHook(hookCtx, entry.metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+		cancel()
+		if entry.hasActions {
+			m.promoteDataPlaneReadyActions(entry.metadata)
+		}
+	}
 }
 
 func (m *SandboxManager) MarkProxyRouteUnavailable() {
@@ -102,7 +156,43 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 	}
 	m.mu.Lock()
 	m.routeReady = false
+	ch := m.routeUnavailableCh
 	m.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// RouteReady reports whether the Fastlet Proxy route store is currently synced.
+func (m *SandboxManager) RouteReady() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.routePublisher == nil || m.routeReady
+}
+
+// RouteUnavailableNotify returns a buffered channel signaled whenever
+// MarkProxyRouteUnavailable revokes Pod-wide route readiness.
+func (m *SandboxManager) RouteUnavailableNotify() <-chan struct{} {
+	return m.routeUnavailableCh
+}
+
+// isSandboxScopedRouteError reports whether a route publication error belongs
+// solely to the target Sandbox (runtime already absent/exited or work canceled
+// during teardown) rather than a Pod-wide proxy control-plane failure.
+func (m *SandboxManager) isSandboxScopedRouteError(err error, metadata *SandboxMetadata) bool {
+	if errors.Is(err, ErrSandboxNotFound) || errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		m.mu.RLock()
+		stopped := !m.runtimeWorkAllowedLocked(metadata)
+		m.mu.RUnlock()
+		return stopped
+	}
+	return false
 }
 
 // resolveReconcileRoute builds the route publication for one Sandbox during
@@ -212,17 +302,23 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	m.mu.RUnlock()
 	publication, err := m.routePublication(ctx, &snapshot)
 	if err != nil {
-		m.MarkProxyRouteUnavailable()
+		if !m.isSandboxScopedRouteError(err, metadata) {
+			m.MarkProxyRouteUnavailable()
+		}
 		return err
 	}
 	if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
 		if err := publisher.ResumeRoute(ctx, publication); err != nil {
-			m.MarkProxyRouteUnavailable()
+			if !m.isSandboxScopedRouteError(err, metadata) {
+				m.MarkProxyRouteUnavailable()
+			}
 			return err
 		}
 	}
 	if err := m.routePublisher.ApplyRoute(ctx, publication); err != nil {
-		m.MarkProxyRouteUnavailable()
+		if !m.isSandboxScopedRouteError(err, metadata) {
+			m.MarkProxyRouteUnavailable()
+		}
 		return err
 	}
 	return nil
