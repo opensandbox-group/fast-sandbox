@@ -117,6 +117,8 @@ fastctl opensandbox files mkdir my-sandbox /tmp/example
 fastctl opensandbox files rm my-sandbox /tmp/remote.txt
 ```
 
+For downloads, `opensandbox cp` stages the file in the destination directory and renames it only after the transfer succeeds. The directory must be writable. An existing destination must be a writable regular file. Its permission bits are preserved, and symlinks are rejected.
+
 Fast Sandbox resolves and authenticates the route. Execd and the OpenSandbox
 SDK define command and file semantics. Execd runs without its optional access
 token.

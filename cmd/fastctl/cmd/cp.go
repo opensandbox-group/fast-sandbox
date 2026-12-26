@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,17 +34,7 @@ var cpCmd = &cobra.Command{
 			if err != nil {
 				exitWithError(err)
 			}
-			output, err := os.Create(args[1])
-			if err != nil {
-				exitWithError(err)
-			}
-			defer output.Close()
-			download, err := client.DownloadFile(ctx, sourceRemote.Path, "")
-			if err != nil {
-				exitWithError(err)
-			}
-			defer download.Close()
-			if _, err := io.Copy(output, download); err != nil {
+			if err := downloadFile(ctx, client, sourceRemote.Path, args[1]); err != nil {
 				exitWithError(err)
 			}
 			return
@@ -64,6 +55,54 @@ var cpCmd = &cobra.Command{
 			exitWithError(err)
 		}
 	},
+}
+
+func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, local string) error {
+	download, err := client.DownloadFile(ctx, remote, "")
+	if err != nil {
+		return err
+	}
+	defer download.Close()
+
+	// Stage beside the destination so a failed transfer never truncates it.
+	// A private directory lets os.Create apply the usual umask for new files.
+	dir, err := os.MkdirTemp(filepath.Dir(local), ".fastctl-cp-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	staged := filepath.Join(dir, "download")
+	output, err := os.Create(staged)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(output, download); err != nil {
+		_ = output.Close()
+		return err
+	}
+	if err := output.Close(); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(local); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot replace non-regular file %q", local)
+		}
+		// Rename only checks directory permissions. Keep the write check
+		// enforced by os.Create without truncating the existing file.
+		existing, err := os.OpenFile(local, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
+		}
+		if err := os.Chmod(staged, info.Mode().Perm()); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(staged, local)
 }
 
 func parseSandboxPath(value string) (sandboxPath, bool) {

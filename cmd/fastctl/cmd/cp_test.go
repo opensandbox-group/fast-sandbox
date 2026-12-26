@@ -1,0 +1,77 @@
+package cmd
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDownloadFile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("path") {
+		case "/missing":
+			http.NotFound(w, r)
+		case "/interrupted":
+			w.Header().Set("Content-Length", "100")
+			fmt.Fprint(w, "partial")
+		default:
+			fmt.Fprint(w, "complete")
+		}
+	}))
+	defer server.Close()
+	client := opensandbox.NewExecdClient(server.URL, "")
+
+	for _, remote := range []string{"missing", "interrupted", "ok"} {
+		t.Run(remote, func(t *testing.T) {
+			dir := t.TempDir()
+			local := filepath.Join(dir, "target")
+			require.NoError(t, os.WriteFile(local, []byte("original"), 0o600))
+			err := downloadFile(t.Context(), client, "/"+remote, local)
+			want := "original"
+			if remote == "ok" {
+				require.NoError(t, err)
+				want = "complete"
+			} else {
+				require.Error(t, err)
+			}
+			got, err := os.ReadFile(local)
+			require.NoError(t, err)
+			require.Equal(t, want, string(got))
+			info, err := os.Stat(local)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+		})
+	}
+
+	t.Run("new destination", func(t *testing.T) {
+		dir := t.TempDir()
+		local := filepath.Join(dir, "target")
+		require.Error(t, downloadFile(t.Context(), client, "/interrupted", local))
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+
+		require.NoError(t, downloadFile(t.Context(), client, "/ok", local))
+		got, err := os.ReadFile(local)
+		require.NoError(t, err)
+		require.Equal(t, "complete", string(got))
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		local := filepath.Join(t.TempDir(), "link")
+		require.NoError(t, os.Symlink("target", local))
+		require.ErrorContains(t, downloadFile(t.Context(), client, "/ok", local), "non-regular")
+		target, err := os.Readlink(local)
+		require.NoError(t, err)
+		require.Equal(t, "target", target)
+	})
+}
