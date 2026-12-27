@@ -646,14 +646,56 @@ func TestResetDeletesOldRuntimeThenAdvancesGeneration(t *testing.T) {
 	require.Equal(t, 1, fastlet.ensureCall)
 }
 
+func TestStalePendingResetKeepsReplacementRuntime(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := t.Context()
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.ResetRevision = &metav1.Time{Time: time.Now().UTC()}
+	require.NoError(t, reconciler.Update(ctx, current))
+	stale := seedReadyControllerAssignment(t, reconciler, current, apiv1alpha2.PlacementStatus{
+		FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1,
+	})
+	fastlet.runtimes[string(current.UID)] = "running"
+
+	reconcileTwice(t, reconciler, sandbox.Name)
+	ready := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, ready.Status.Runtime.State)
+	require.False(t, resetPending(ready))
+	require.Equal(t, 1, fastlet.deleteCall)
+
+	// The informer still reports the pending reset after its replacement is running.
+	require.True(t, resetPending(stale))
+	_, err := reconciler.reconcileReset(ctx, reconciler.Orchestrator, stale)
+	require.NoError(t, err)
+	require.Equal(t, 1, fastlet.deleteCall)
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, ready.Annotations[assignment.AnnotationAssignment], after.Annotations[assignment.AnnotationAssignment])
+	require.Equal(t, ready.Status.Runtime, after.Status.Runtime)
+}
+
+func TestWithdrawnResetIsNotAccepted(t *testing.T) {
+	reconciler, _, _, sandbox := newControllerHarness(t)
+	stale := getControllerSandbox(t, reconciler, sandbox.Name)
+	revision := metav1.Now()
+	stale.Spec.ResetRevision = &revision
+	// The reset was removed from the live spec before the status write.
+	committed, err := reconciler.commitResetStatus(t.Context(), reconciler.Client, stale)
+	require.NoError(t, err)
+	require.False(t, committed)
+	require.Nil(t, getControllerSandbox(t, reconciler, sandbox.Name).Status.Runtime.AcceptedResetRevision)
+}
+
 func TestFractionalResetAcknowledgementConvergesAfterJSONRoundTrip(t *testing.T) {
 	for _, token := range []string{"2026-11-04T12:57:50.536117Z", "2026-11-04T12:57:50.536117123Z"} {
 		t.Run(token, func(t *testing.T) {
 			reconciler, _, _, sandbox := newControllerHarness(t)
+			sandbox = getControllerSandbox(t, reconciler, sandbox.Name)
 			// Raw CRD patches retain fractional seconds independently of the
 			// typed status update. Keep that desired spec across the round trip.
 			require.NoError(t, json.Unmarshal([]byte(`{"resetRevision":"`+token+`"}`), &sandbox.Spec))
 			require.True(t, resetPending(sandbox))
+			require.NoError(t, reconciler.Update(t.Context(), sandbox))
 			_, err := reconciler.reconcileReset(context.Background(), reconciler.Orchestrator, sandbox)
 			require.NoError(t, err)
 			accepted := getControllerSandbox(t, reconciler, sandbox.Name)

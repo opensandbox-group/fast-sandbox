@@ -1363,9 +1363,10 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil {
 		return ctrl.Result{Requeue: true}, nil
 	}
-	resetTarget := sandbox.Spec.ResetRevision.DeepCopy()
-	if fresh.Spec.ResetRevision != nil {
-		resetTarget = fresh.Spec.ResetRevision.DeepCopy()
+	// The informer may still show a pending reset after the replacement is
+	// running. Checking only at status commit would delete that runtime first.
+	if !resetPending(&fresh) {
+		return ctrl.Result{}, nil
 	}
 	sandbox = &fresh
 	var prevPublishing *apiv1alpha2.CheckpointStatus
@@ -1395,7 +1396,7 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 	if err := r.clearLifecycleRecords(ctx, orchestrator, sandbox); err != nil {
 		return ctrl.Result{}, err
 	}
-	committed, err := r.commitResetStatus(ctx, durable, sandbox, resetTarget)
+	committed, err := r.commitResetStatus(ctx, durable, sandbox)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1412,7 +1413,7 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 // exists on the live Sandbox. If a concurrent FastPath Create or Resume wrote a
 // new assignment after cleanup, this returns committed=false so the next
 // reconcile deletes and clears that assignment before accepting the reset.
-func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox, resetRevision *metav1.Time) (bool, error) {
+func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox) (bool, error) {
 	key := client.ObjectKeyFromObject(sandbox)
 	committed := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -1428,15 +1429,7 @@ func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable clien
 			committed = false
 			return nil
 		}
-		effectiveReset := resetRevision
-		if current.Spec.ResetRevision != nil {
-			if !resetPending(&current) {
-				committed = false
-				return nil
-			}
-			effectiveReset = current.Spec.ResetRevision
-		}
-		if effectiveReset == nil {
+		if !resetPending(&current) {
 			committed = false
 			return nil
 		}
@@ -1456,7 +1449,7 @@ func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable clien
 		current.Status.Runtime.Checkpoint = nil
 		current.Status.Runtime.PausedExpireTime = nil
 		current.Status.Runtime.PauseAttempt = 0
-		current.Status.Runtime.AcceptedResetRevision = effectiveReset.DeepCopy()
+		current.Status.Runtime.AcceptedResetRevision = current.Spec.ResetRevision.DeepCopy()
 		setControllerStates(&current.Status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
 		setSandboxReadyCondition(&current.Status, current.Generation, "ResetRequested", "Sandbox reset is pending")
 		setSandboxSuspendedCondition(&current.Status, current.Generation, false, "ResetRequested", "Sandbox reset is pending")
