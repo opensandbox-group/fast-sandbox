@@ -610,15 +610,19 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 		}
 		if metadata.Phase == sandboxStateTerminating {
+			var existingDone <-chan struct{}
 			if !req.ReleasePaused {
 				// Real deletion overrides an in-flight paused-release intent so
 				// any retry before reaping runs full DeleteSandbox; once
 				// already reaped, orphan leases are reclaimed by the volume reconciler.
 				delete(m.releasePausedDeletes, req.Identity.SandboxUID)
+				existingDone = m.deleteDone[req.Identity.SandboxUID]
 			}
-			admission := m.admissionStatusLocked()
 			m.mu.Unlock()
-			return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+			released := !req.ReleasePaused && req.WaitMillis > 0 &&
+				m.awaitAsyncDelete(ctx, req.Identity.SandboxUID, metadata, existingDone, req.WaitMillis)
+			admission, _, _ := m.State()
+			return &fastletapi.DeleteSandboxResponse{Admission: admission, RuntimeReleased: released}, nil
 		}
 		if req.ReleasePaused {
 			m.releasePausedDeletes[req.Identity.SandboxUID] = metadata
@@ -640,9 +644,10 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 			return resp, err
 		}
 	}
-	m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, wasCreating)
+	waitDone := m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, wasCreating)
+	released := req.WaitMillis > 0 && m.awaitAsyncDelete(ctx, req.Identity.SandboxUID, metadata, waitDone, req.WaitMillis)
 	admission, _, _ := m.State()
-	return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+	return &fastletapi.DeleteSandboxResponse{Admission: admission, RuntimeReleased: released}, nil
 }
 
 // retireActionsForDelete invokes best-effort REMOVE_BINDING before runtime
@@ -662,15 +667,47 @@ func (m *SandboxManager) retireActionsForDelete(ctx context.Context, sandboxUID 
 	}
 }
 
-func (m *SandboxManager) dispatchDeleteAfterRetirement(ctx context.Context, sandboxUID string, metadata *SandboxMetadata, wasCreating bool) {
+const maxSyncDeleteWait = 2 * time.Second
+
+func (m *SandboxManager) dispatchDeleteAfterRetirement(ctx context.Context, sandboxUID string, metadata *SandboxMetadata, wasCreating bool) <-chan struct{} {
 	if metadata != nil && !wasCreating {
 		m.mu.Lock()
 		terminalCleanupInFlight := m.terminalFailureWorkers[sandboxUID] == metadata
 		m.mu.Unlock()
 		if !terminalCleanupInFlight {
-			go m.asyncDelete(ctx, sandboxUID, metadata)
+			return m.startOrJoinAsyncDelete(ctx, sandboxUID, metadata)
 		}
 	}
+	return nil
+}
+
+func (m *SandboxManager) awaitAsyncDelete(ctx context.Context, sandboxUID string, expected *SandboxMetadata, done <-chan struct{}, waitMillis int64) bool {
+	if waitMillis <= 0 {
+		return false
+	}
+	if expected == nil {
+		m.mu.RLock()
+		absent := m.sandboxes[sandboxUID] == nil && m.terminalFailureWorkers[sandboxUID] == nil && m.reaping[sandboxUID] == nil
+		m.mu.RUnlock()
+		return absent
+	}
+	if done != nil {
+		budget := min(time.Duration(waitMillis)*time.Millisecond, maxSyncDeleteWait)
+		timer := time.NewTimer(budget)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		}
+	}
+	m.mu.RLock()
+	released := m.sandboxes[sandboxUID] != expected && m.terminalFailureWorkers[sandboxUID] != expected && m.reaping[sandboxUID] == nil
+	m.mu.RUnlock()
+	return released
 }
 
 // Recover imports the runtime inventory before admission opens. Rebuilding the

@@ -508,18 +508,19 @@ select_nc() {
     exit 1
   fi
 }
+ready_sleep() { ` + guestBusyboxPath + ` usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null || sleep 1; }
 ready_tcp() { host=${1#tcp://}; host=${host%%:*}; port=${1##*:}; guest_nc -w 1 "$host" "$port" </dev/null >/dev/null 2>&1; }
 ready_cmd() { /bin/sh -c "${1#cmd://}" >/dev/null 2>&1; }
 ready_execd_ping() { guest_nc -w 1 127.0.0.1 44772 </dev/null >/dev/null 2>&1; }
 if [ -n "${READINESS_PROBE:-}" ]; then
   case "$READINESS_PROBE" in
-    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do sleep 1; done ;;
-    cmd://*) until ready_cmd "$READINESS_PROBE"; do sleep 1; done ;;
+    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do ready_sleep; done ;;
+    cmd://*) until ready_cmd "$READINESS_PROBE"; do ready_sleep; done ;;
     *) echo "` + startupFailedMarker + ` invalid_probe"; exit 1 ;;
   esac
 elif [ -x /opt/opensandbox/execd ]; then
   select_nc
-  until ready_execd_ping; do sleep 1; done
+  until ready_execd_ping; do ready_sleep; done
 else
   sleep "${WARMUP_SECONDS:-60}"
   if [ -n "${HEALTHCHECK:-}" ]; then
