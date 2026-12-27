@@ -878,8 +878,10 @@ func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	if response != nil && response.RuntimeReleased {
 		// ResourceAware mode already applied the monotonic Admission update via
 		// RecordFeedback above. LegacySlot mode lacks a revision fence, so
-		// refresh via Heartbeat before ClearAssignment allows immediate resume.
-		if releasePaused && response.Admission.Resources == nil {
+		// refresh via Heartbeat whenever synchronous deletion confirms release
+		// (normal teardown, reset, or paused runtime release) since callers skip
+		// RuntimeGone.
+		if response.Admission.Resources == nil {
 			o.refreshFastletCapacityAfterDelete(ctx, fastlet)
 		}
 		return true, nil
