@@ -1386,6 +1386,32 @@ func TestPoolSummarySeparatesFastletsResourcesAndSandboxes(t *testing.T) {
 	require.Equal(t, &apiv1alpha2.SandboxPoolSandboxSummary{Total: 5, Pending: 1, Running: 1, Paused: 1, Terminating: 1, Failed: 1}, summary)
 }
 
+func TestPoolSummaryExcludesDrainingPodBeforeRegistryUpdate(t *testing.T) {
+	now := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pods := []corev1.Pod{
+		*fastletPod("serving", "uid-serving", "10.0.0.1"),
+		*fastletPod("draining", "uid-draining", "10.0.0.2"),
+	}
+	registry := placement.NewInMemoryRegistry()
+	for i := range pods {
+		pod := &pods[i]
+		pod.Annotations = map[string]string{fastletsettings.CommitmentCapacityAnnotation: `{"cpu":"4","memory":"8Gi"}`}
+		seedControllerRegistry(t, registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 1, fastletapi.AdmissionStateOpen, now))
+	}
+	observed := resourceFastletsForPoolChildren(registry, pool, pods)
+	pods[1].Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+
+	fastlets, resources := summarizePoolFastlets(pool, pods, 2, 2, 0, 2, observed, nil, now)
+	require.Equal(t, int32(1), fastlets.Draining)
+	require.Equal(t, "8", resources.Capacity.CPU.String())
+	require.Equal(t, "16Gi", resources.Capacity.Memory.String())
+	require.Equal(t, "2", resources.Committed.CPU.String())
+	require.Equal(t, "4Gi", resources.Committed.Memory.String())
+	require.Equal(t, "3", resources.Free.CPU.String())
+	require.Equal(t, "6Gi", resources.Free.Memory.String())
+}
+
 func TestPoolStructuredSummaryUpdatesAtLowFrequency(t *testing.T) {
 	observedAt := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
 	pool := &apiv1alpha2.SandboxPool{}
