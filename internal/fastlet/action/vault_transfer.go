@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 
 	"k8s.io/klog/v2"
@@ -131,7 +130,7 @@ func (m *Manager) PlanCheckpointExport(ctx context.Context, source fastletapi.Sa
 		return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires a current source attachment")
 	}
 	binding := state.bindings[name]
-	if binding != nil || slices.ContainsFunc(state.desired, func(input DesiredInput) bool { return input.Handler == name }) {
+	if binding != nil || state.desiresLocked(name) {
 		if binding == nil || binding.appliedGeneration != state.desiredGeneration ||
 			binding.attachmentID != state.attachment.ID || binding.handlerInstanceID != status.InstanceID {
 			return runtimecontract.CheckpointExport{}, errors.New("checkpoint export requires Handler binding replay")

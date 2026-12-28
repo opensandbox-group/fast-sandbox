@@ -545,6 +545,80 @@ func TestUnboundSandboxIsNeverRegisteredWithHandler(t *testing.T) {
 	require.Empty(t, caller.snapshot(), "a null SET_BINDING would impose deny-first on this Sandbox")
 }
 
+func TestRemovalBeforeFirstConvergenceDoesNotBlockCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	id := fastletapi.SandboxIdentity{SandboxUID: "a", RuntimeInstanceID: "runtime-a", FastletPodUID: "pod", RouteGeneration: 1}
+	att := attachment("a")
+	att.ID = AttachmentIDForIdentity(id)
+	setup := func(t *testing.T) (*Manager, *fakeCaller) {
+		t.Helper()
+		caller := &fakeCaller{instanceID: "handler-1", vaultTransfer: true, policyTransfer: true, exportEpoch: 1, fail: map[actionapi.Operation]int{}}
+		manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("egress", 18080, apiv1alpha2.LifecycleHookDataPlaneReady)}, caller)
+		manager.SetVaultHandler("egress")
+		return manager, caller
+	}
+	operations := func(caller *fakeCaller) (ops []actionapi.Operation) {
+		for _, call := range caller.snapshot() {
+			ops = append(ops, call.request.Operation)
+		}
+		return ops
+	}
+
+	t.Run("never delivered", func(t *testing.T) {
+		manager, caller := setup(t)
+		parked := att
+		parked.IP = ""
+		_, _, err := manager.Reconcile(ctx, parked, 1, []DesiredInput{input("egress", "v1")})
+		require.NoError(t, err)
+		_, _, err = manager.Reconcile(ctx, att, 2, nil)
+		require.NoError(t, err)
+		_, err = manager.PlanCheckpointExport(ctx, id)
+		require.NoError(t, err)
+		require.NoError(t, manager.Delete(ctx, "a"))
+		require.Empty(t, caller.snapshot(), "a null SET_BINDING would impose deny-first on this Sandbox")
+	})
+	for name, failed := range map[string]actionapi.Operation{
+		"hook failed":              actionapi.OperationLifecycleHook,
+		"binding not acknowledged": actionapi.OperationSetBinding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, caller := setup(t)
+			manager.retryInitialBackoff, manager.retryMaxBackoff = time.Hour, time.Hour
+			_, err := manager.recordHook("a", att, actionapi.LifecycleHookDataPlaneReady, 1)
+			require.NoError(t, err)
+			caller.fail[failed] = 1
+			_, _, err = manager.Reconcile(ctx, att, 1, []DesiredInput{input("egress", "v1")})
+			require.ErrorContains(t, err, "injected failure")
+
+			// The Handler can hold the subject, so it has to see the removal.
+			settled := len(caller.snapshot())
+			_, _, err = manager.Reconcile(ctx, att, 2, nil)
+			require.NoError(t, err)
+			calls := caller.snapshot()
+			require.Len(t, calls, settled+1)
+			require.Equal(t, actionapi.OperationSetBinding, calls[settled].request.Operation)
+			require.Nil(t, calls[settled].request.Binding.Input)
+			_, err = manager.PlanCheckpointExport(ctx, id)
+			require.NoError(t, err)
+			require.NoError(t, manager.Delete(ctx, "a"))
+			require.Equal(t, actionapi.OperationRemoveBinding, operations(caller)[settled+1])
+		})
+	}
+	t.Run("deleted before removal", func(t *testing.T) {
+		manager, caller := setup(t)
+		manager.retryInitialBackoff, manager.retryMaxBackoff = time.Hour, time.Hour
+		caller.fail[actionapi.OperationSetBinding] = 2
+		_, _, err := manager.Reconcile(ctx, att, 1, []DesiredInput{input("egress", "v1")})
+		require.Error(t, err)
+		_, _, err = manager.Reconcile(ctx, att, 2, nil)
+		require.Error(t, err)
+		_, err = manager.PlanCheckpointExport(ctx, id)
+		require.ErrorContains(t, err, "replay")
+		require.NoError(t, manager.Delete(ctx, "a"))
+		require.Equal(t, []actionapi.Operation{actionapi.OperationSetBinding, actionapi.OperationSetBinding, actionapi.OperationRemoveBinding}, operations(caller))
+	})
+}
+
 func TestCheckpointAbortKeepsSourceFenceAndTransferKinds(t *testing.T) {
 	ctx := context.Background()
 	manager, caller, id := checkpointManager(t)
