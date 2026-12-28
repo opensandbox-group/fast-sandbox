@@ -1,12 +1,208 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/fastletauth"
 )
+
+func TestSandboxInformerCache(t *testing.T) {
+	const namespace = "tenant-a"
+	gv := apiv1alpha2.GroupVersion
+	apiPath := "/apis/" + gv.String()
+	namespacedPath := apiPath + "/namespaces/" + namespace
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+	mapper.AddSpecific(gv.WithKind("Sandbox"), gv.WithResource("sandboxes"), gv.WithResource("sandbox"), meta.RESTScopeNamespace)
+	mapper.AddSpecific(gv.WithKind("SandboxList"), gv.WithResource("sandboxes"), gv.WithResource("sandbox"), meta.RESTScopeNamespace)
+	mapper.AddSpecific(gv.WithKind("SandboxPool"), gv.WithResource("sandboxpools"), gv.WithResource("sandboxpool"), meta.RESTScopeNamespace)
+
+	for _, tc := range []struct {
+		name       string
+		namespaces string
+		path       string
+	}{
+		{name: "cluster-wide", path: apiPath},
+		{name: "namespaced", namespaces: namespace, path: namespacedPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := sandboxCacheFixture(namespace)
+			bare := initial.DeepCopy()
+			bare.Name, bare.UID, bare.ManagedFields = "without-managed-fields", "uid-bare", nil
+			if tc.namespaces == "" {
+				bare.Namespace = "tenant-b"
+			}
+			updated := initial.DeepCopy()
+			updated.ResourceVersion = "11"
+			updated.Generation++
+			updated.Spec.State = apiv1alpha2.SandboxStateRunning
+			relisted := updated.DeepCopy()
+			relisted.ResourceVersion = "12"
+			relisted.Status.ObservedGeneration = updated.Generation
+			pool := apiv1alpha2.SandboxPool{ObjectMeta: metav1.ObjectMeta{
+				Name: "pool", Namespace: namespace, ResourceVersion: "10", ManagedFields: initial.ManagedFields,
+			}}
+
+			var listed atomic.Pointer[apiv1alpha2.Sandbox]
+			listed.Store(initial)
+			events := make(chan metav1.WatchEvent, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("sendInitialEvents") == "true" {
+					// Exercise the ordinary LIST path used when WatchList is unavailable.
+					http.Error(w, "WatchList unavailable", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				encoder := json.NewEncoder(w)
+				isWatch := r.URL.Query().Get("watch") == "true"
+				switch r.URL.Path {
+				case namespacedPath + "/sandboxes/" + initial.Name:
+					_ = encoder.Encode(initial)
+				case tc.path + "/sandboxes":
+					if isWatch {
+						serveSandboxCacheWatch(w, r, events)
+						return
+					}
+					current := listed.Load()
+					_ = encoder.Encode(apiv1alpha2.SandboxList{
+						TypeMeta: metav1.TypeMeta{APIVersion: gv.String(), Kind: "SandboxList"},
+						ListMeta: metav1.ListMeta{ResourceVersion: current.ResourceVersion},
+						Items:    []apiv1alpha2.Sandbox{*current, *bare},
+					})
+				case tc.path + "/sandboxpools":
+					if isWatch {
+						serveSandboxCacheWatch(w, r, nil)
+						return
+					}
+					_ = encoder.Encode(apiv1alpha2.SandboxPoolList{
+						TypeMeta: metav1.TypeMeta{APIVersion: gv.String(), Kind: "SandboxPoolList"},
+						ListMeta: metav1.ListMeta{ResourceVersion: pool.ResourceVersion},
+						Items:    []apiv1alpha2.SandboxPool{pool},
+					})
+				default:
+					t.Errorf("unexpected cache request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			config := &rest.Config{Host: server.URL}
+			opts := controllerCacheOptions(parseCacheNamespaces(tc.namespaces))
+			opts.Scheme, opts.Mapper = scheme, mapper
+			c, err := cache.New(config, opts)
+			require.NoError(t, err)
+			_, err = c.GetInformer(ctx, &apiv1alpha2.Sandbox{})
+			require.NoError(t, err)
+			_, err = c.GetInformer(ctx, &apiv1alpha2.SandboxPool{})
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- c.Start(ctx) }()
+			defer func() {
+				cancel()
+				require.NoError(t, <-done)
+			}()
+
+			require.True(t, c.WaitForCacheSync(ctx), "initial cache sync")
+			assertSandboxCacheContents(t, ctx, c, initial, bare)
+			var cachedPool apiv1alpha2.SandboxPool
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&pool), &cachedPool))
+			require.Equal(t, pool.ManagedFields, cachedPool.ManagedFields)
+			direct, err := client.New(config, client.Options{Scheme: scheme, Mapper: mapper})
+			require.NoError(t, err)
+			var live apiv1alpha2.Sandbox
+			require.NoError(t, direct.Get(ctx, client.ObjectKeyFromObject(initial), &live))
+			require.Equal(t, initial.ManagedFields, live.ManagedFields)
+
+			events <- metav1.WatchEvent{Type: string(watch.Modified), Object: runtime.RawExtension{Object: updated}}
+			assertSandboxCacheContents(t, ctx, c, updated, bare)
+
+			listed.Store(relisted)
+			events <- metav1.WatchEvent{Type: string(watch.Error), Object: runtime.RawExtension{Object: &metav1.Status{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonExpired,
+				Code:     http.StatusGone,
+			}}}
+			assertSandboxCacheContents(t, ctx, c, relisted, bare)
+		})
+	}
+}
+
+func sandboxCacheFixture(namespace string) *apiv1alpha2.Sandbox {
+	deleted := metav1.NewTime(time.Unix(1_700_000_000, 0))
+	return &apiv1alpha2.Sandbox{
+		TypeMeta: metav1.TypeMeta{APIVersion: apiv1alpha2.GroupVersion.String(), Kind: "Sandbox"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "paused", Namespace: namespace, UID: "uid-paused", Generation: 3, ResourceVersion: "10",
+			DeletionTimestamp: &deleted,
+			Finalizers:        []string{"sandbox.fast.io/finalizer"},
+			Annotations:       map[string]string{"sandbox.fast.io/owner": "test"},
+			ManagedFields: []metav1.ManagedFieldsEntry{{
+				Manager: "controller", Operation: metav1.ManagedFieldsOperationUpdate,
+				APIVersion: apiv1alpha2.GroupVersion.String(), FieldsType: "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:state":{}}}`)},
+			}},
+		},
+		Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool", Image: "example.invalid/image:1", State: apiv1alpha2.SandboxStatePaused},
+		Status: apiv1alpha2.SandboxStatus{ObservedGeneration: 3, Runtime: apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePaused,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID: "checkpoint", ManifestRef: "s3://example/checkpoint", PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}},
+	}
+}
+
+func serveSandboxCacheWatch(w http.ResponseWriter, r *http.Request, events <-chan metav1.WatchEvent) {
+	controller := http.NewResponseController(w)
+	if err := controller.Flush(); err != nil {
+		return
+	}
+	encoder := json.NewEncoder(w)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case event := <-events:
+			if encoder.Encode(event) != nil || controller.Flush() != nil {
+				return
+			}
+		}
+	}
+}
+
+func assertSandboxCacheContents(t *testing.T, ctx context.Context, c cache.Cache, changed, bare *apiv1alpha2.Sandbox) {
+	t.Helper()
+	var got apiv1alpha2.Sandbox
+	key := client.ObjectKeyFromObject(changed)
+	require.Eventually(t, func() bool {
+		return c.Get(ctx, key, &got) == nil && got.ResourceVersion == changed.ResourceVersion
+	}, 10*time.Second, 10*time.Millisecond, "cache did not observe resourceVersion %s", changed.ResourceVersion)
+	want := changed.DeepCopy()
+	want.ManagedFields = nil
+	require.Nil(t, got.ManagedFields, "cached Sandbox still contains managedFields at resourceVersion %s", got.ResourceVersion)
+	require.Equal(t, *want, got)
+	var list apiv1alpha2.SandboxList
+	require.NoError(t, c.List(ctx, &list))
+	require.ElementsMatch(t, []apiv1alpha2.Sandbox{*want, *bare}, list.Items)
+}
 
 // TestValidateFastletAuthSubjects pins the startup contract: configurations
 // that would deterministically reject every later Fastlet call must surface
