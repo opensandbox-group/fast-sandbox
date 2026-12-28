@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -63,7 +62,6 @@ type warmImageReconciler struct {
 	backoff      map[string]time.Duration
 	retryAfter   map[string]time.Time
 	inFlight     map[string]*warmPullTask
-	activeSlots  int
 	closed       bool
 	notifyCh     chan struct{}
 }
@@ -281,26 +279,6 @@ func (w *warmImageReconciler) sync(req *fastletapi.SyncWarmImagesRequest) (*fast
 }
 
 func (w *warmImageReconciler) applyDesiredDiffLocked(generation int64, revision string, canonical []string) []context.CancelFunc {
-	var cancels []context.CancelFunc
-	newSet := make(map[string]struct{}, len(canonical))
-	for _, image := range canonical {
-		newSet[image] = struct{}{}
-	}
-	for oldImage := range w.desired {
-		if _, keep := newSet[oldImage]; keep {
-			continue
-		}
-		delete(w.states, oldImage)
-		delete(w.backoff, oldImage)
-		delete(w.retryAfter, oldImage)
-		if task := w.inFlight[oldImage]; task != nil {
-			task.detached = true
-			if task.hardCancel && task.cancel != nil {
-				cancels = append(cancels, task.cancel)
-			}
-		}
-	}
-
 	newDesired := make(map[string]uint64, len(canonical))
 	for _, image := range canonical {
 		if existingToken, kept := w.desired[image]; kept {
@@ -311,13 +289,27 @@ func (w *warmImageReconciler) applyDesiredDiffLocked(generation int64, revision 
 		token := w.nextToken
 		newDesired[image] = token
 		w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
-		delete(w.backoff, image)
-		delete(w.retryAfter, image)
 		// If a logically-cancelled pull for this image is still running, re-attach
 		// it to the new task token instead of consuming a second concurrency slot.
 		if task := w.inFlight[image]; task != nil && !task.hardCancel && task.detached {
 			task.token = token
 			task.detached = false
+		}
+	}
+
+	var cancels []context.CancelFunc
+	for image := range w.desired {
+		if _, keep := newDesired[image]; keep {
+			continue
+		}
+		delete(w.states, image)
+		delete(w.backoff, image)
+		delete(w.retryAfter, image)
+		if task := w.inFlight[image]; task != nil {
+			task.detached = true
+			if task.hardCancel && task.cancel != nil {
+				cancels = append(cancels, task.cancel)
+			}
 		}
 	}
 
@@ -372,59 +364,24 @@ func (w *warmImageReconciler) run(ctx context.Context) {
 	}
 }
 
-type warmDispatchCandidate struct {
-	image   string
-	order   int
-	isRetry bool
-	retryAt time.Time
-}
-
-// selectRunnableLocked chooses runnable images in starvation-free order:
-//  1. Never-failed images (backoff == 0) first, preserving desiredOrder so
-//     cold-start and newly hot-added images are never blocked behind chronic failures.
-//  2. Due retries sorted by earliest retryAfter ascending (tie-broken by
-//     desiredOrder) so every retry makes bounded progress without ping-pong starvation.
-func (w *warmImageReconciler) selectRunnableLocked(now time.Time) ([]warmDispatchCandidate, time.Time) {
-	var candidates []warmDispatchCandidate
+func (w *warmImageReconciler) selectRunnableLocked(now time.Time) ([]string, time.Time) {
+	var candidates []string
 	var earliestRetry time.Time
-	for idx, image := range w.desiredOrder {
+	for _, image := range w.desiredOrder {
 		if w.states[image].State == warmImageStateCached || w.inFlight[image] != nil {
 			continue
 		}
-		retryAt, hasRetry := w.retryAfter[image]
-		if hasRetry && now.Before(retryAt) {
+		if retryAt := w.retryAfter[image]; now.Before(retryAt) {
 			if earliestRetry.IsZero() || retryAt.Before(earliestRetry) {
 				earliestRetry = retryAt
 			}
 			continue
 		}
-		candidates = append(candidates, warmDispatchCandidate{
-			image:   image,
-			order:   idx,
-			isRetry: w.backoff[image] > 0 || hasRetry,
-			retryAt: retryAt,
-		})
+		candidates = append(candidates, image)
 	}
-	slices.SortFunc(candidates, func(a, b warmDispatchCandidate) int {
-		if a.isRetry != b.isRetry {
-			if !a.isRetry {
-				return -1
-			}
-			return 1
-		}
-		if a.isRetry && !a.retryAt.Equal(b.retryAt) {
-			if a.retryAt.Before(b.retryAt) {
-				return -1
-			}
-			return 1
-		}
-		if a.order < b.order {
-			return -1
-		}
-		if a.order > b.order {
-			return 1
-		}
-		return 0
+	// Fresh images have a zero retry time and sort first. Ties keep desiredOrder.
+	slices.SortStableFunc(candidates, func(a, b string) int {
+		return w.retryAfter[a].Compare(w.retryAfter[b])
 	})
 	return candidates, earliestRetry
 }
@@ -443,11 +400,10 @@ func (w *warmImageReconciler) dispatchAvailable(parentCtx context.Context) time.
 		return time.Time{}
 	}
 	candidates, earliestRetry := w.selectRunnableLocked(w.clock.Now())
-	for _, candidate := range candidates {
-		if w.activeSlots >= w.maxConcurrent {
+	for _, image := range candidates {
+		if len(w.inFlight) >= w.maxConcurrent {
 			break
 		}
-		image := candidate.image
 		token := w.desired[image]
 		hardCancel := w.supportsHardCancel(image)
 		var pullCtx context.Context
@@ -469,7 +425,6 @@ func (w *warmImageReconciler) dispatchAvailable(parentCtx context.Context) time.
 			done:       make(chan struct{}),
 		}
 		w.inFlight[image] = task
-		w.activeSlots++
 		w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
 		delete(w.retryAfter, image)
 		launches = append(launches, launchItem{task: task, pullCtx: pullCtx, cancel: cancel})
@@ -490,7 +445,6 @@ func (w *warmImageReconciler) executePull(pullCtx context.Context, cancel contex
 	err := w.cache.PullImage(pullCtx, task.image)
 
 	w.mu.Lock()
-	w.activeSlots--
 	if w.inFlight[task.image] == task {
 		delete(w.inFlight, task.image)
 	}
@@ -569,78 +523,6 @@ func (w *warmImageReconciler) cancelAllInFlight() []chan struct{} {
 	}
 	w.notify()
 	return channels
-}
-
-// warmOnce performs one bounded synchronous pass over currently desired
-// non-cached images. It preserves the direct WarmCache(ctx) contract for tests
-// and standalone callers without mutating stale/removed entries.
-func (w *warmImageReconciler) warmOnce(ctx context.Context) error {
-	w.mu.Lock()
-	targets := make([]struct {
-		image string
-		token uint64
-	}, 0, len(w.desiredOrder))
-	for _, image := range w.desiredOrder {
-		if w.states[image].State == warmImageStateCached {
-			continue
-		}
-		targets = append(targets, struct {
-			image string
-			token uint64
-		}{image: image, token: w.desired[image]})
-	}
-	w.mu.Unlock()
-	if len(targets) == 0 {
-		return nil
-	}
-	if w.cache == nil {
-		return ErrUnsupportedRuntime
-	}
-
-	semaphore := make(chan struct{}, w.maxConcurrent)
-	var group sync.WaitGroup
-	var errMu sync.Mutex
-	var result error
-	for _, target := range targets {
-		group.Add(1)
-		go func(image string, token uint64) {
-			defer group.Done()
-			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
-			case <-ctx.Done():
-				errMu.Lock()
-				result = errors.Join(result, ctx.Err())
-				errMu.Unlock()
-				return
-			}
-			pullErr := w.cache.PullImage(ctx, image)
-			w.mu.Lock()
-			currentToken, stillDesired := w.desired[image]
-			if stillDesired && currentToken == token {
-				if pullErr != nil {
-					recordWarmImagePull(pullErr)
-					msg := truncateWarmError(pullErr.Error())
-					w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStateFailed, Message: msg}
-				} else {
-					recordWarmImagePull(nil)
-					w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStateCached}
-				}
-			}
-			w.mu.Unlock()
-			if pullErr != nil {
-				errMu.Lock()
-				result = errors.Join(result, fmt.Errorf("warm image %s: %w", image, pullErr))
-				errMu.Unlock()
-			}
-		}(target.image, target.token)
-	}
-	group.Wait()
-	return result
-}
-
-func (m *SandboxManager) WarmCache(ctx context.Context) error {
-	return m.warmReconciler.warmOnce(ctx)
 }
 
 func (m *SandboxManager) RunWarmImageLoop(ctx context.Context) {

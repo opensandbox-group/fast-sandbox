@@ -366,7 +366,7 @@ func (s *FastletServer) handleSyncWarmImages(w http.ResponseWriter, r *http.Requ
 	if !decodePost(w, r, &req) {
 		return
 	}
-	_ = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{FastletPodUID: req.FastletPodUID}))
+	_ = observability.WithIdentity(r.Context(), observability.Identity{FastletPodUID: req.FastletPodUID})
 	response, err := s.sandboxManager.SyncWarmImages(&req)
 	writeResponse(w, response, err)
 }

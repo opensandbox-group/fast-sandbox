@@ -261,9 +261,6 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 	return manager, nil
 }
 
-// WarmCache, RunWarmImageLoop, SyncWarmImages, WarmImageStates, and
-// WarmImagesSnapshot are implemented in warm_images.go.
-
 // PrepareInfra resolves and verifies the selected profile independently from
 // ordinary warmImages. Kubernetes Pod readiness may become true before this
 // completes; Registry hard-filtering and Fastlet admission use InfraReady.

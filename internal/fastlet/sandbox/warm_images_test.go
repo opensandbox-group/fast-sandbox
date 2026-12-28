@@ -178,9 +178,14 @@ func TestSyncWarmImagesValidationAndMonotonicTransitions(t *testing.T) {
 	require.ErrorAs(t, err, &fe)
 	require.Equal(t, fastletapi.ErrorConflict, fe.Code)
 
-	// Mark alpine Cached, then send higher generation 3 with same revision -> advances gen, keeps Cached.
-	require.NoError(t, mgr.WarmCache(context.Background()))
-	require.Equal(t, 1, rt.pullCount("alpine:latest"))
+	var wg sync.WaitGroup
+	wg.Go(func() { mgr.RunWarmImageLoop(t.Context()) })
+	t.Cleanup(wg.Wait)
+
+	require.Eventually(t, func() bool {
+		states := mgr.WarmImageStates()
+		return len(states) == 1 && states[0].State == "Cached"
+	}, 2*time.Second, 10*time.Millisecond)
 
 	resp, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
 		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 3, Revision: revA, Images: imgA,
@@ -191,6 +196,7 @@ func TestSyncWarmImagesValidationAndMonotonicTransitions(t *testing.T) {
 	require.Equal(t, int64(3), gen)
 	require.Equal(t, revA, rev)
 	require.Equal(t, []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Cached"}}, states)
+	require.Equal(t, 1, rt.pullCount("alpine:latest"))
 }
 
 func TestWarmImageReconcilerIncrementalDiffAndPinReplacement(t *testing.T) {
@@ -696,6 +702,23 @@ func TestTruncateWarmErrorPreservesUTF8(t *testing.T) {
 	require.True(t, utf8.ValidString(got), "truncated error must remain valid UTF-8")
 	require.Equal(t, 510, len(got)) // 170 * 3 = 510 <= 512
 }
+
+func TestWarmImageDispatchOrder(t *testing.T) {
+	now := time.Now()
+	w := warmImageReconciler{
+		desiredOrder: []string{"retry-b", "fresh-b", "later", "overdue", "retry-a", "fresh-a"},
+		retryAfter: map[string]time.Time{
+			"retry-b": now,
+			"retry-a": now,
+			"overdue": now.Add(-time.Second),
+			"later":   now.Add(time.Second),
+		},
+	}
+	ready, next := w.selectRunnableLocked(now)
+	require.Equal(t, []string{"fresh-b", "fresh-a", "overdue", "retry-b", "retry-a"}, ready)
+	require.Equal(t, w.retryAfter["later"], next)
+}
+
 func TestWarmImageReconcilerNoStarvationUnderSlowFailingPrefix(t *testing.T) {
 	// Reproduce the exact starvation pattern: maxConcurrent=2, 4 prefix images
 	// whose pull failure takes LONGER than maxBackoff (so bad:0..1's retry timer
