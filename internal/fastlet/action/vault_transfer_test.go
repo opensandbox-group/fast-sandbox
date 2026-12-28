@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -645,6 +646,44 @@ func TestRebindAfterUnconfirmedRemovalReplaysHooks(t *testing.T) {
 	require.Equal(t, actionapi.OperationLifecycleHook, calls[1].request.Operation)
 }
 
+// A generation bump must not count a failed Hook as applied.
+func TestGenerationUpdateRetriesFailedHook(t *testing.T) {
+	ctx := context.Background()
+	for _, removed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after unconfirmed removal=%t", removed), func(t *testing.T) {
+			caller := &fakeCaller{instanceID: "handler-1", fail: map[actionapi.Operation]int{}}
+			manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("egress", 18080, apiv1alpha2.LifecycleHookDataPlaneReady)}, caller)
+			manager.retryInitialBackoff, manager.retryMaxBackoff = time.Hour, time.Hour
+			att := attachment("a")
+			_, err := manager.recordHook("a", att, actionapi.LifecycleHookDataPlaneReady, 1)
+			require.NoError(t, err)
+			if removed {
+				_, _, err = manager.Reconcile(ctx, att, 1, []DesiredInput{input("egress", "v1")})
+				require.NoError(t, err)
+				caller.fail[actionapi.OperationSetBinding] = 1
+				_, _, err = manager.Reconcile(ctx, att, 2, nil)
+				require.Error(t, err)
+			}
+			caller.fail[actionapi.OperationLifecycleHook] = 1
+			_, _, err = manager.Reconcile(ctx, att, 3, []DesiredInput{input("egress", "v1")})
+			require.ErrorContains(t, err, "injected failure")
+
+			settled := len(caller.snapshot())
+			statuses, _, err := manager.Reconcile(ctx, att, 4, []DesiredInput{input("egress", "v2")})
+			require.NoError(t, err)
+			require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+			calls := caller.snapshot()[settled:]
+			require.Len(t, calls, 2)
+			require.Equal(t, actionapi.OperationLifecycleHook, calls[1].request.Operation)
+
+			// A Hook that succeeded is not replayed by a later update.
+			_, _, err = manager.Reconcile(ctx, att, 5, []DesiredInput{input("egress", "v3")})
+			require.NoError(t, err)
+			require.Len(t, caller.snapshot(), settled+3)
+		})
+	}
+}
+
 func TestEarlyRemovalUsesReverseDeclarationOrder(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T) (*Manager, *fakeCaller) {
@@ -692,6 +731,18 @@ func TestEarlyRemovalUsesReverseDeclarationOrder(t *testing.T) {
 		require.Error(t, err)
 		caller.fail[actionapi.OperationSetBinding] = 1
 		_, _, err = manager.Reconcile(ctx, attachment("a"), 2, nil)
+		require.Error(t, err)
+		require.NoError(t, manager.Delete(ctx, "a"))
+		require.Equal(t, []int32{3, 2, 1}, ports(caller.snapshot(), actionapi.OperationRemoveBinding))
+	})
+	t.Run("added to a converged list, deleted before removal", func(t *testing.T) {
+		manager, caller := setup(t)
+		_, _, err := manager.Reconcile(ctx, attachment("a"), 1, bindings[1:2])
+		require.NoError(t, err)
+		_, _, err = manager.Reconcile(ctx, attachment("a"), 2, bindings)
+		require.Error(t, err)
+		caller.fail[actionapi.OperationSetBinding] = 1
+		_, _, err = manager.Reconcile(ctx, attachment("a"), 3, nil)
 		require.Error(t, err)
 		require.NoError(t, manager.Delete(ctx, "a"))
 		require.Equal(t, []int32{3, 2, 1}, ports(caller.snapshot(), actionapi.OperationRemoveBinding))

@@ -1161,14 +1161,10 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	binding.attachmentID = attachment.ID
 	binding.handlerInstanceID = instanceID
 	binding.status.AppliedInputDigest = digest
+	// An update keeps the Hooks that succeeded. One that failed or was never
+	// sent stays pending, so convergence still delivers it.
 	if replayHooks {
 		binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-	} else {
-		for _, checkpoint := range state.reachedHooks {
-			if m.subscribes(handlerName, checkpoint.Name) {
-				binding.appliedHooks[checkpoint.Name] = checkpoint.Sequence
-			}
-		}
 	}
 	m.refreshBindingStatusLocked(state, handlerName, binding)
 	state.mu.Unlock()
@@ -1268,22 +1264,17 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 		return nil
 	}
 	state.terminating = true
-	order := append([]string(nil), state.order...)
-	seen := make(map[string]struct{}, len(order))
-	for _, name := range order {
-		seen[name] = struct{}{}
-	}
-	for _, desired := range state.desired {
-		binding := state.bindings[desired.Handler]
-		if binding != nil && binding.appliedGeneration > 0 {
-			if _, found := seen[desired.Handler]; !found {
-				order = append(order, desired.Handler)
-				seen[desired.Handler] = struct{}{}
-			}
+	// Start from the latest attempted declaration order, which also places
+	// Bindings that never converged. Older leftovers follow.
+	var order []string
+	for _, name := range state.attempted {
+		binding := state.bindings[name]
+		if slices.Contains(state.order, name) || state.droppedLocked(name) || (binding != nil && binding.appliedGeneration > 0) {
+			order = append(order, name)
 		}
 	}
-	for _, name := range state.attempted {
-		if state.droppedLocked(name) && !slices.Contains(order, name) {
+	for _, name := range state.order {
+		if !slices.Contains(order, name) {
 			order = append(order, name)
 		}
 	}
