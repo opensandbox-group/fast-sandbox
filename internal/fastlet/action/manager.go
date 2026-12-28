@@ -315,8 +315,11 @@ type sandboxState struct {
 	op chan struct{}
 	mu sync.RWMutex
 
-	bindings          map[string]*bindingState
-	order             []string
+	bindings map[string]*bindingState
+	order    []string
+	// attempted is the declaration order of the latest Bindings whose setup
+	// began. Unlike order, it does not wait for them to converge.
+	attempted         []string
 	desired           []DesiredInput
 	desiredGeneration int64
 	desiredSignature  string
@@ -960,6 +963,9 @@ func (m *Manager) convergeLocked(ctx context.Context, state *sandboxState) error
 		delete(state.bindings, name)
 		state.mu.Unlock()
 	}
+	state.mu.Lock()
+	state.attempted = bindingOrder(desired)
+	state.mu.Unlock()
 
 	for _, input := range desired {
 		instanceID, instanceErr := m.handlerInstance(input.Handler)
@@ -1105,6 +1111,12 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	// or obsolete-revision SET_BINDING cannot leave a stale digest that would
 	// cause a subsequent rollback to skip its corrective SET_BINDING.
 	binding.digest = ""
+	if input == nil {
+		// The Handler can apply the removal even if its response is lost.
+		// Binding it again must then replay every reached Hook.
+		binding.handlerInstanceID = ""
+		binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
+	}
 	binding.dispatched = true
 	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
 	binding.status.ObservedSpecGeneration = generation
@@ -1270,11 +1282,13 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 			}
 		}
 	}
+	for _, name := range state.attempted {
+		if state.droppedLocked(name) && !slices.Contains(order, name) {
+			order = append(order, name)
+		}
+	}
 	for _, handler := range m.handlers {
-		_, removed := state.removed[handler.Name]
-		binding := state.bindings[handler.Name]
-		dropped := binding != nil && binding.dispatched && !state.desiresLocked(handler.Name)
-		if (removed || dropped) && !slices.Contains(order, handler.Name) {
+		if _, removed := state.removed[handler.Name]; removed && !slices.Contains(order, handler.Name) {
 			order = append(order, handler.Name)
 		}
 	}
@@ -1443,6 +1457,13 @@ func (s *sandboxState) desiresLocked(name string) bool {
 	return slices.ContainsFunc(s.desired, func(input DesiredInput) bool { return input.Handler == name })
 }
 
+// droppedLocked reports a Binding that left the desired list after its HTTP
+// Handler was called.
+func (s *sandboxState) droppedLocked(name string) bool {
+	binding := s.bindings[name]
+	return binding != nil && binding.dispatched && !s.desiresLocked(name)
+}
+
 // dropUndeliveredBindingsLocked forgets Bindings that left the desired list
 // before their HTTP Handler was ever called. The Handler owes them nothing,
 // and a null SET_BINDING would register a subject it has never seen.
@@ -1460,15 +1481,19 @@ func (m *Manager) dropUndeliveredBindingsLocked(state *sandboxState) {
 // not seen.
 func (m *Manager) pendingRemovalsLocked(state *sandboxState) []string {
 	var names []string
+	for index := len(state.attempted) - 1; index >= 0; index-- {
+		name := state.attempted[index]
+		if state.droppedLocked(name) || (slices.Contains(state.order, name) && !state.desiresLocked(name)) {
+			names = append(names, name)
+		}
+	}
 	for index := len(state.order) - 1; index >= 0; index-- {
-		if name := state.order[index]; !state.desiresLocked(name) {
+		if name := state.order[index]; !state.desiresLocked(name) && !slices.Contains(names, name) {
 			names = append(names, name)
 		}
 	}
 	for _, handler := range m.handlers {
-		acked, removed := state.removed[handler.Name]
-		binding := state.bindings[handler.Name]
-		if ((removed && acked == "") || (binding != nil && binding.dispatched)) &&
+		if acked, removed := state.removed[handler.Name]; removed && acked == "" &&
 			!state.desiresLocked(handler.Name) && !slices.Contains(names, handler.Name) {
 			names = append(names, handler.Name)
 		}
