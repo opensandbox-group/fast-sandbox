@@ -171,6 +171,7 @@ func TestRootfsPackSquashIntegration(t *testing.T) {
 	}
 	tools := os.Getenv("FSB_TEST_OVERLAYBD_TOOLS")
 	require.NotEmpty(t, tools)
+	require.FileExists(t, defaultOverlaybdServiceConfig, "provision the default overlaybd-merge service config before running this test")
 	require.FileExists(t, "/dev/ublk-control", "load ublk_drv before running this test")
 	root := t.TempDir()
 	old, oldClient := global, retry.DefaultClient
@@ -178,7 +179,8 @@ func TestRootfsPackSquashIntegration(t *testing.T) {
 	global.ublkdSocket = filepath.Join(root, "ublkd.sock")
 	global.overlaybdCommit = filepath.Join(tools, "overlaybd-commit")
 	global.overlaybdMerge = filepath.Join(tools, "overlaybd-merge")
-	global.overlaybdServiceConfig = defaultOverlaybdServiceConfig
+	// The merge binary reads the pre-provisioned default. Keep pack's config creation inside the test directory.
+	global.overlaybdServiceConfig = filepath.Join(root, "merge-service.json")
 	global.buildWorkDir = filepath.Join(root, "work")
 	global.buildOutputDir = filepath.Join(root, "artifacts")
 	global.credFile = filepath.Join(root, "credentials.json")
