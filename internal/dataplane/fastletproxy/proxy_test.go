@@ -3,11 +3,14 @@ package fastletproxy
 import (
 	"crypto/ed25519"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +192,83 @@ func TestProxyMarksPlatformFailuresAndStripsApplicationErrorHeader(t *testing.T)
 	(&Proxy{Store: appStore, Verifier: verifier}).ServeHTTP(response, request)
 	require.Equal(t, http.StatusTeapot, response.Code)
 	require.Empty(t, response.Header().Get(dataplane.HeaderProxyError))
+}
+
+func TestProxyReusesDefaultTransportConnectionsAcrossRequests(t *testing.T) {
+	var newConnections atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConnections.Add(1)
+		}
+	}
+	upstream.Start()
+	defer upstream.Close()
+	defer defaultTransport.CloseIdleConnections()
+
+	upstreamURL, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+	portNumber, err := parseTestPort(upstreamURL.Port())
+	require.NoError(t, err)
+
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+	require.NoError(t, err)
+	verifier, err := routeauth.NewVerifier(publicKey, time.Now)
+	require.NoError(t, err)
+	route := Route{
+		RouteKey: RouteKey{SandboxUID: "uid-reuse", RouteGeneration: 1},
+		RouteSpec: RouteSpec{
+			Namespace: "default", FastletPodUID: "pod-a", AssignmentAttempt: 1,
+			Access: dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: upstreamURL.Hostname()}, State: RouteReady,
+		},
+	}
+	store := NewStore()
+	_, err = store.Apply(route)
+	require.NoError(t, err)
+	token, _, err := issuer.Issue(routeauth.Claims{
+		Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetKind: routeauth.TargetKindPort,
+		Protocol: "HTTP", TargetPort: portNumber,
+		FastletPodUID: route.FastletPodUID, AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
+	})
+	require.NoError(t, err)
+
+	proxy := httptest.NewServer(&Proxy{Store: store, Verifier: verifier})
+	defer proxy.Close()
+
+	doRequest := func() {
+		req, reqErr := http.NewRequest(http.MethodGet, proxy.URL+dataplane.RoutePath("uid-reuse", portNumber)+"/ping", nil)
+		require.NoError(t, reqErr)
+		req.Header.Set(dataplane.HeaderRouteCredential, token)
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		body, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+	}
+
+	// Sequential requests must reuse the single pooled upstream TCP connection.
+	for range 3 {
+		doRequest()
+	}
+	require.Equal(t, int32(1), newConnections.Load(), "expected sequential requests to reuse one keep-alive connection")
+
+	// Concurrent requests through the shared defaultTransport must remain race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			doRequest()
+		}()
+	}
+	wg.Wait()
 }
 
 func parseTestPort(value string) (uint32, error) {

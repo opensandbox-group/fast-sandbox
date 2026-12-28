@@ -20,6 +20,11 @@ import (
 
 const DefaultDataAddress = ":5780"
 
+var defaultTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
+	MaxIdleConns: 256, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second,
+}
+
 type Proxy struct {
 	Store     *Store
 	Verifier  *routeauth.Verifier
@@ -127,10 +132,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		upstream = net.JoinHostPort(route.Access.Address, strconv.Itoa(int(targetPort)))
 		if transport == nil {
-			transport = &http.Transport{
-				Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
-				MaxIdleConns: 256, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second,
-			}
+			transport = defaultTransport
 		}
 	default:
 		metricResult = "unsupported_access"
