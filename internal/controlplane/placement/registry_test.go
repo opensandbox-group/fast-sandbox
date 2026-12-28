@@ -609,6 +609,76 @@ func TestApplyHeartbeatFencesPodUIDSequenceAndCacheRevision(t *testing.T) {
 	require.ErrorIs(t, registry.ApplyHeartbeat("fastlet-a", "pod-uid-a", heartbeat, registryNow), ErrStaleHeartbeat)
 }
 
+func TestApplyHeartbeatSandboxStatusesVersion(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	pod := FastletInfo{ID: "fastlet-a", PodUID: "pod-a", PodIP: "10.0.0.1"}
+	registry.UpsertPod(pod)
+	status := fastletapi.SandboxStatus{SandboxID: "sandbox-a", InstanceGeneration: 2}
+	full := fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID: pod.PodUID, SandboxStatuses: []fastletapi.SandboxStatus{status},
+		},
+		Sequence: 1, Cache: fastletapi.CacheSnapshot{Epoch: "cache-a", Revision: 1},
+		SandboxStatusesVersion: "status-a:1",
+	}
+	require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &full, registryNow))
+	registry.UpsertPod(pod)
+	registry.RecordFeedback(pod.ID, LocalFeedback{
+		PodUID: pod.PodUID, Sandbox: &fastletapi.SandboxStatus{SandboxID: status.SandboxID, InstanceGeneration: 1},
+	})
+	require.Equal(t, full.SandboxStatusesVersion, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+
+	unchanged := full
+	unchanged.Sequence++
+	unchanged.Cache.Revision++
+	unchanged.SandboxStatuses = nil
+	unchanged.SandboxStatusesUnchanged = true
+	unchanged.Admission.Capacity = 7
+	secondHeartbeat := registryNow.Add(time.Second)
+	require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &unchanged, secondHeartbeat))
+	stored, _ := registry.GetFastletByID(pod.ID)
+	require.Equal(t, status, stored.SandboxStatuses[status.SandboxID])
+	require.Equal(t, 7, stored.Capacity())
+	require.Equal(t, unchanged.Cache.Revision, stored.CacheRevision)
+
+	feedback := status
+	feedback.AppliedGeneration = 3
+	registry.RecordFeedback(pod.ID, LocalFeedback{PodUID: pod.PodUID, Sandbox: &feedback})
+	late := unchanged
+	late.Sequence++
+	late.Admission.Capacity = 9
+	require.ErrorIs(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &late, secondHeartbeat.Add(time.Second)), ErrSandboxStatusesVersionMismatch)
+	stored, _ = registry.GetFastletByID(pod.ID)
+	require.Equal(t, feedback, stored.SandboxStatuses[status.SandboxID])
+	require.Equal(t, secondHeartbeat, stored.LastHeartbeat)
+	require.Equal(t, unchanged.Sequence, stored.HeartbeatSequence)
+	require.Equal(t, 7, stored.Capacity())
+	require.Empty(t, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+
+	full.Sequence = late.Sequence
+	full.SandboxStatuses = []fastletapi.SandboxStatus{}
+	full.SandboxStatusesVersion = "status-a:3"
+	require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &full, secondHeartbeat.Add(time.Second)))
+	stored, _ = registry.GetFastletByID(pod.ID)
+	require.Empty(t, stored.SandboxStatuses)
+	require.Equal(t, full.SandboxStatusesVersion, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+
+	legacy := full
+	legacy.Sequence++
+	legacy.SandboxStatusesVersion = ""
+	legacy.SandboxStatuses = []fastletapi.SandboxStatus{status}
+	require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &legacy, secondHeartbeat.Add(2*time.Second)))
+	stored, _ = registry.GetFastletByID(pod.ID)
+	require.Equal(t, status, stored.SandboxStatuses[status.SandboxID])
+	require.Empty(t, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+
+	full.Sequence = legacy.Sequence + 1
+	require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, &full, secondHeartbeat.Add(3*time.Second)))
+	pod.PodUID = "pod-b"
+	registry.UpsertPod(pod)
+	require.Empty(t, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+}
+
 func TestApplyHeartbeatCarriesCapabilitiesAndPodReplacementClearsThem(t *testing.T) {
 	registry := NewInMemoryRegistry()
 	registry.UpsertPod(FastletInfo{

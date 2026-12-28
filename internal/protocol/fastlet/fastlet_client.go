@@ -190,6 +190,9 @@ func (c *FastletClient) Heartbeat(ctx context.Context, fastletIP string, req *He
 		query.Set("cacheEpoch", req.Cache.Epoch)
 		query.Set("cacheRevision", strconv.FormatUint(req.Cache.Revision, 10))
 		query.Set("fullCache", strconv.FormatBool(req.Cache.ForceFull))
+		if req.SandboxStatusesVersion != "" {
+			query.Set("sandboxStatusesVersion", req.SandboxStatusesVersion)
+		}
 		path += "?" + query.Encode()
 	}
 	return getFastletJSON[HeartbeatResponse](c, ctx, fastletIP, path)

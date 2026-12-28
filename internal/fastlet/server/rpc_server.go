@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
@@ -36,6 +37,7 @@ type FastletServer struct {
 	authenticator    *fastletauth.Authenticator
 	volumeReconciler nodecleanup.VolumeReconciler
 	shutdownTimeout  time.Duration
+	heartbeatStatus  heartbeatStatus
 }
 
 // NewFastletServer creates a new fastlet HTTP server.
@@ -44,6 +46,7 @@ func NewFastletServer(addr string, sandboxManager *fastletsandbox.SandboxManager
 		addr:            addr,
 		sandboxManager:  sandboxManager,
 		shutdownTimeout: defaultShutdownTimeout,
+		heartbeatStatus: heartbeatStatus{bootID: uuid.NewString()},
 	}
 }
 
@@ -365,25 +368,26 @@ func (s *FastletServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	cursor := fastletapi.CacheCursor{
-		Epoch: r.URL.Query().Get("cacheEpoch"),
-	}
+	query := r.URL.Query()
+	cursor := fastletapi.CacheCursor{Epoch: query.Get("cacheEpoch")}
 	var err error
-	if value := r.URL.Query().Get("cacheRevision"); value != "" {
+	if value := query.Get("cacheRevision"); value != "" {
 		cursor.Revision, err = strconv.ParseUint(value, 10, 64)
 		if err != nil {
 			http.Error(w, "cacheRevision must be an unsigned integer", http.StatusBadRequest)
 			return
 		}
 	}
-	if value := r.URL.Query().Get("fullCache"); value != "" {
+	if value := query.Get("fullCache"); value != "" {
 		cursor.ForceFull, err = strconv.ParseBool(value)
 		if err != nil {
 			http.Error(w, "fullCache must be a boolean", http.StatusBadRequest)
 			return
 		}
 	}
-	writeResponse(w, s.heartbeat(r, cursor), nil)
+	heartbeat := s.heartbeat(r, cursor)
+	s.versionHeartbeatStatuses(&heartbeat, query.Get("sandboxStatusesVersion"))
+	writeResponse(w, heartbeat, nil)
 }
 
 func (s *FastletServer) handleRuntimeDiagnostics(w http.ResponseWriter, r *http.Request) {
@@ -490,7 +494,6 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	}
 	return fastletapi.HeartbeatResponse{
 		FastletStatus: status,
-		Sequence:      s.sandboxManager.NextHeartbeatSequence(),
 		Cache:         cacheSnapshot,
 	}
 }
