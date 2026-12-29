@@ -565,9 +565,10 @@ func TestGPUSpecOptsIsolationAndSandboxInitOrdering(t *testing.T) {
 	cfg := &fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Env: map[string]string{"NVIDIA_VISIBLE_DEVICES": "all", "USER_ENV": "ok"}}}
 	opts, _, err := driver.prepareSpecOpts(t.Context(), cfg, fastletapi.RuntimeAllocation{}, &fakeContainerdImage{config: imgCfg})
 	require.NoError(t, err)
-	applied := &oci.Spec{Linux: &specs.Linux{}}
+	applied := &oci.Spec{Linux: &specs.Linux{}, Root: &specs.Root{Path: t.TempDir()}}
+	container := &containers.Container{}
 	for _, opt := range opts {
-		require.NoError(t, opt(t.Context(), nil, nil, applied))
+		require.NoError(t, opt(t.Context(), nil, container, applied))
 	}
 	require.Contains(t, applied.Process.Env, "IMG_KEEP=yes")
 	require.Contains(t, applied.Process.Env, "USER_ENV=ok")
