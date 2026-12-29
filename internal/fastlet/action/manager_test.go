@@ -36,6 +36,7 @@ type fakeCaller struct {
 	instanceID          string
 	vaultTransfer       bool
 	policyTransfer      bool
+	exportEpoch         uint64
 	templateStateExport bool
 	scopedStateTransfer bool
 	statusErr           error
@@ -61,6 +62,8 @@ func (f *fakeCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
 		ScopedStateTransfer: f.scopedStateTransfer,
+
+		CheckpointExportEpoch: f.exportEpoch,
 	}, nil
 }
 
@@ -944,6 +947,26 @@ func TestDeleteSkipsBindingNeverSent(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, manager.Delete(context.Background(), "a"))
 	require.Equal(t, []int32{18081, 18081}, requestPorts(caller.snapshot()))
+}
+
+// Unconfirmed Bindings follow the reverse declaration order too.
+func TestDeleteOrdersUnconfirmedBindingByDeclaration(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: map[actionapi.Operation]int{}}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("audit", 18081), handler("egress", 18080)}, caller)
+
+	_, _, err := manager.Reconcile(context.Background(), attachment("a"), 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	caller.mu.Lock()
+	caller.fail[actionapi.OperationSetBinding] = 1
+	caller.mu.Unlock()
+	_, _, err = manager.Reconcile(context.Background(), attachment("a"), 2, []DesiredInput{input("audit", "v1"), input("egress", "v1")})
+	require.Error(t, err)
+	require.NoError(t, manager.Delete(context.Background(), "a"))
+
+	requests := caller.snapshot()
+	require.Equal(t, []int32{18080, 18081, 18080, 18081}, requestPorts(requests))
+	require.Equal(t, actionapi.OperationRemoveBinding, requests[2].request.Operation)
+	require.Equal(t, actionapi.OperationRemoveBinding, requests[3].request.Operation)
 }
 
 func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.T) {

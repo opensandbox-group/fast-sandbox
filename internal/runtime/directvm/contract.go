@@ -217,6 +217,8 @@ type InstanceRecord struct {
 	RecoveryRequired           bool                                       `json:"recoveryRequired,omitempty"`
 	BootRecoveryPending        bool                                       `json:"bootRecoveryPending,omitempty"`
 	CaptureFenced              bool                                       `json:"captureFenced,omitempty"`
+	// A partial export can seal the source before PausedForCheckpoint exists.
+	PendingCheckpointExport *runtimecontract.CheckpointExport `json:"pendingCheckpointExport,omitempty"`
 	// PausedForCheckpoint records the checkpoint identity for which this VM
 	// was intentionally left paused after becoming consumable/published, so
 	// same-Pod startup recovery preserves the pause instead of resuming it as

@@ -228,6 +228,10 @@ func TestFileInstanceStoreCRUDAndLosslessRoundTrip(t *testing.T) {
 
 	// Commit full record and verify 100% lossless round-trip across Current/FindExact/List.
 	rec := testFullRecord(root, "sb-b")
+	rec.PendingCheckpointExport = &runtimecontract.CheckpointExport{
+		UID: "checkpoint-a", Epoch: 7, Handler: "egress", HandlerInstanceID: "handler-a",
+		Vault: true, Policy: true,
+	}
 	require.NoError(t, store.Commit(ctx, rec))
 
 	gotCurrent, err := store.Current(ctx, "sb-b")
