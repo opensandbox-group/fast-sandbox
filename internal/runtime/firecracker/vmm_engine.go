@@ -42,7 +42,9 @@ var (
 )
 
 const (
-	vmmStopExitTimeout  = 2 * time.Second
+	// vmmStopExitTimeout allows kernel exit_mm / EPT teardown headroom when
+	// dozens of multi-GiB microVMs are SIGKILL'd concurrently during batch drain.
+	vmmStopExitTimeout  = 10 * time.Second
 	vmmStopPollInterval = 20 * time.Millisecond
 )
 

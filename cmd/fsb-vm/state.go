@@ -37,15 +37,54 @@ const (
 	phaseDeleting sandboxPhase = "deleting"
 )
 
+// ublkdSocketRecord persists the ublkd unix-socket identity observed when
+// DevID was acquired or added. Teardown clears it on disk before attempting a
+// direct DevID release so neither a daemon restart nor an interrupted delete
+// retry can ever release a recycled DevID owned by another sandbox.
+type ublkdSocketRecord struct {
+	Target string `json:"target"`
+	Dev    uint64 `json:"dev"`
+	Ino    uint64 `json:"ino"`
+	Sec    int64  `json:"sec"`
+	Nsec   int64  `json:"nsec"`
+}
+
+func (s ublkdSocketStamp) toRecord() *ublkdSocketRecord {
+	if s.target == "" {
+		return nil
+	}
+	return &ublkdSocketRecord{
+		Target: s.target,
+		Dev:    s.dev,
+		Ino:    s.ino,
+		Sec:    s.sec,
+		Nsec:   s.nsec,
+	}
+}
+
+func (r *ublkdSocketRecord) stamp() (ublkdSocketStamp, bool) {
+	if r == nil || r.Target == "" {
+		return ublkdSocketStamp{}, false
+	}
+	return ublkdSocketStamp{
+		target: r.Target,
+		dev:    r.Dev,
+		ino:    r.Ino,
+		sec:    r.Sec,
+		nsec:   r.Nsec,
+	}, true
+}
+
 // deviceRecord tracks one ublk device a sandbox owns. Config is the absolute
 // config.v1.json path handed to /v1/add; ublkd reports it verbatim in
-// /v1/list, so it is the device's ownership identity. The dev_id is only
-// informational: ids are recycled, so teardown deletes a device only while
-// ublkd still lists it under this config.
+// /v1/list, so it is the device's ownership identity. A persisted Socket stamp
+// permits one generation-pinned direct /v1/release before clearing Socket on
+// disk; otherwise teardown matches strictly by config via /v1/list.
 type deviceRecord struct {
-	Config  string `json:"config"`
-	DevID   int    `json:"dev_id"`
-	DevPath string `json:"dev_path,omitempty"`
+	Config  string             `json:"config"`
+	DevID   int                `json:"dev_id"`
+	DevPath string             `json:"dev_path,omitempty"`
+	Socket  *ublkdSocketRecord `json:"socket,omitempty"`
 	// Acquired records that the device came from /v1/acquire rather than /v1/add.
 	Acquired bool `json:"acquired,omitempty"`
 

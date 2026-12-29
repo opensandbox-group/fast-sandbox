@@ -2769,3 +2769,40 @@ func TestSandboxReconcilerScopesSyncDeleteWaitToVolumeSandboxes(t *testing.T) {
 		require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &gone)))
 	})
 }
+
+type countingDurableGetClient struct {
+	client.Client
+	gets atomic.Int32
+}
+
+func (c *countingDurableGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets.Add(1)
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcileDeletionSkipsUncachedDurableGetWhenStatusMatchesAssignment(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	counting := &countingDurableGetClient{Client: reconciler.Client}
+	reconciler.Orchestrator.Client = counting
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	require.NoError(t, reconciler.Update(t.Context(), current))
+	current = seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), apiv1alpha2.PlacementStatus{
+		FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1,
+	})
+	fastlet.runtimes[string(current.UID)] = "running"
+	require.NoError(t, reconciler.Delete(t.Context(), current))
+
+	counting.gets.Store(0)
+	// Pass 1: runtime delete starts; Pass 2: runtime gone and finalizer removed.
+	_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	require.Zero(t, counting.gets.Load(), "reconcileDeletion must not issue uncached durableClient.Get when cached status matches assignment")
+	var deleted apiv1alpha2.Sandbox
+	err = reconciler.Get(t.Context(), client.ObjectKeyFromObject(current), &deleted)
+	require.True(t, apierrors.IsNotFound(err))
+}

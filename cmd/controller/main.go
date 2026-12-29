@@ -126,7 +126,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.StringVar(&routeSigningPrivateKey, "route-signing-private-key", os.Getenv("FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY"), "Base64 Ed25519 seed/private key used only by FastPath.")
 	flag.DurationVar(&routeCredentialTTL, "route-credential-ttl", 5*time.Minute, "Lifetime of a Sandbox route credential.")
 	flag.StringVar(&sandboxProxyBaseURL, "sandbox-proxy-base-url", envOrDefault("FAST_SANDBOX_PROXY_BASE_URL", "http://fast-sandbox-proxy.fast-sandbox-system.svc:8080"), "Client-visible Sandbox Proxy base URL.")
-	flag.IntVar(&sandboxReconcileWorkers, "sandbox-reconcile-workers", 4, "Concurrent Sandbox reconcilers (per-key serialization is guaranteed by the workqueue).")
+	flag.IntVar(&sandboxReconcileWorkers, "sandbox-reconcile-workers", defaultSandboxReconcileWorkers, "Concurrent Sandbox reconcilers (per-key serialization is guaranteed by the workqueue).")
 	flag.StringVar(&runtimeEnvironmentNamespace, "runtime-environment-namespace", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_NAMESPACE", runtimeenv.SystemNamespace), "Namespace containing the platform runtime environment ConfigMap.")
 	flag.StringVar(&runtimeEnvironmentConfigMap, "runtime-environment-configmap", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_CONFIGMAP", runtimeenv.ConfigMapName), "Platform runtime environment ConfigMap name.")
 	flag.BoolVar(&resourceAwareStaticAdmission, "resource-aware-static-admission", true, "Enable Fastlet CPU and memory commitment admission for ResourceAware Pools.")
@@ -137,8 +137,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.DurationVar(&resourceAwareScaleDownStabilization, "resource-aware-scale-down-stabilization", time.Minute, "Continuous excess-capacity window required before ResourceAware scale-down.")
 	flag.StringVar(&cacheNamespaces, "namespaces", "", "Comma-separated namespaces the informer cache watches; empty watches the whole cluster. Must cover every namespace holding SandboxPool/Sandbox objects and the runtime environment ConfigMap.")
 	flag.StringVar(&fastletAuthSubjects, fastletauth.SubjectsFlag, envOrDefault(fastletauth.SubjectsEnv, ""), "Comma-separated ServiceAccount subjects allowed to call the Fastlet control API; empty allows the platform ServiceAccounts (fast-sandbox-fastpath, fast-sandbox-controller) in this control plane's own namespace. Set it when the deployment uses other identities. Custom namespaces must also replicate the namespaced Role/RoleBinding (serviceaccounts/token create, resourceNames-fenced) that config/rbac/base.yaml ships in fast-sandbox-system, or every Fastlet call fails closed with Forbidden.")
-	flag.Float64Var(&kubeClientQPS, "kube-client-qps", 0, "API-server client rate limit in queries per second; 0 keeps the client-go default.")
-	flag.IntVar(&kubeClientBurst, "kube-client-burst", 0, "API-server client burst budget for the rate limiter; 0 keeps the client-go default.")
+	flag.Float64Var(&kubeClientQPS, "kube-client-qps", defaultKubeClientQPS, "API-server client rate limit in queries per second; 0 keeps the controller-runtime default.")
+	flag.IntVar(&kubeClientBurst, "kube-client-burst", defaultKubeClientBurst, "API-server client burst budget for the rate limiter; 0 keeps the controller-runtime default.")
 	flag.DurationVar(&defaultPausedRetention, "default-paused-retention", lifecycle.DefaultPausedRetention, "Default paused checkpoint retention duration materialized on CreateSandbox when paused_retention is omitted (0 selects Unlimited).")
 	flag.DurationVar(&maxPausedRetention, "max-paused-retention", lifecycle.DefaultMaxPausedRetention, "Cluster maximum paused checkpoint retention duration (0 disables the cap; >0 caps Duration requests and rejects Unlimited; keep strictly below artifact-store GC TTL).")
 	flag.DurationVar(&defaultResumeTimeout, "default-resume-timeout", lifecycle.DefaultResumeTimeout, "Default fresh runtime window granted when ResumeSandbox omits expires_at_unix_seconds for a Sandbox with a prior runtime deadline.")
@@ -180,6 +180,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 	if resourceAwarePoolScaling && !resourceAwarePlacement {
 		klog.ErrorS(nil, "resource-aware-pool-scaling requires resource-aware-placement")
+		os.Exit(1)
+	}
+	if err := validateSandboxReconcileWorkers(sandboxReconcileWorkers); err != nil {
+		klog.ErrorS(err, "Invalid sandbox reconciler concurrency")
 		os.Exit(1)
 	}
 	if err := validateKubeClientTuning(kubeClientQPS, kubeClientBurst); err != nil {
@@ -234,10 +238,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	ctrl.SetLogger(klog.NewKlogr())
 
 	restConfig := ctrl.GetConfigOrDie()
-	if kubeClientQPS > 0 {
-		restConfig.QPS = float32(kubeClientQPS)
-		restConfig.Burst = kubeClientBurst
-	}
+	applyKubeClientTuning(restConfig, kubeClientQPS, kubeClientBurst)
 	managerOptions := ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
@@ -626,8 +627,21 @@ func parseCacheNamespaces(value string) map[string]struct{} {
 	return namespaces
 }
 
+const (
+	defaultSandboxReconcileWorkers = 32
+	defaultKubeClientQPS           = 100.0
+	defaultKubeClientBurst         = 200
+)
+
+func validateSandboxReconcileWorkers(workers int) error {
+	if workers <= 0 {
+		return errors.New("sandbox-reconcile-workers must be greater than zero")
+	}
+	return nil
+}
+
 // validateKubeClientTuning requires qps and burst to be set as a pair and to
-// stay non-negative; zero keeps the client-go defaults.
+// stay non-negative; zero keeps the controller-runtime defaults.
 func validateKubeClientTuning(qps float64, burst int) error {
 	if (qps == 0) != (burst == 0) {
 		return errors.New("kube-client-qps and kube-client-burst must be set together")
@@ -636,6 +650,14 @@ func validateKubeClientTuning(qps float64, burst int) error {
 		return errors.New("kube-client-qps and kube-client-burst must not be negative")
 	}
 	return nil
+}
+
+func applyKubeClientTuning(cfg *rest.Config, qps float64, burst int) {
+	if cfg == nil || qps <= 0 {
+		return
+	}
+	cfg.QPS = float32(qps)
+	cfg.Burst = burst
 }
 
 // validateControllerCacheScoping rejects a scoped controller-role cache that

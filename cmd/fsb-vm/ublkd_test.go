@@ -397,3 +397,124 @@ func TestReleaseOwnedDevicesByConfigRejectsReboundReplacementDaemon(t *testing.T
 	require.Empty(t, delGen2, "replacement daemon must never receive Del with pre-restart dev_id 9")
 	require.Equal(t, []int{12}, relGen2, "config recovery must release only sb-a's recovered dev_id 12")
 }
+
+func TestReleaseSandboxFastPathSkipsListAndFallsBackOnDaemonRebind(t *testing.T) {
+	t.Run("same socket generation releases directly without /v1/list and clears token first", func(t *testing.T) {
+		withSandboxRoots(t)
+		layout := newSandboxLayout("sb-fast")
+		require.NoError(t, claimSandbox(layout, "sb-fast"))
+
+		sockDir, err := os.MkdirTemp("", "u")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "ublkd.sock")
+
+		state := &sandboxState{
+			SandboxID:            "sb-fast",
+			Phase:                phaseRunning,
+			RootfsMetadataSHA256: "inline-meta-sha",
+			APISocket:            layout.apiSocket,
+		}
+		persist := func() error { return writeState(layout.home, state) }
+
+		var released []int
+		ln, err := net.Listen("unix", sockPath)
+		require.NoError(t, err)
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/acquire":
+				_, _ = w.Write([]byte(`{"ok":true,"dev_id":23,"dev":"/dev/ublkb23","mode":"exclusive","refcount":1}`))
+			case "/v1/list":
+				t.Errorf("unexpected /v1/list on fast-path sandbox release")
+				_, _ = w.Write([]byte(`{"ok":true,"devices":[]}`))
+			case "/v1/release":
+				onDisk, readErr := readState(layout.home)
+				require.NoError(t, readErr)
+				require.NotNil(t, onDisk.Rootfs)
+				require.Nil(t, onDisk.Rootfs.Socket, "fast-release socket token must be cleared on disk before /v1/release is sent")
+				var body map[string]int
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				released = append(released, body["dev_id"])
+				_, _ = w.Write([]byte(`{"ok":true,"refcount":0}`))
+			}
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		client := newUblkdClient(sockPath)
+		client.dialRetryBudget = time.Second
+		_, err = acquireSandboxDevice(context.Background(), client, layout.rootfsConfig, &state.Rootfs, persist, persist)
+		require.NoError(t, err)
+		require.NotNil(t, state.Rootfs.Socket)
+
+		require.NoError(t, releaseSandbox(context.Background(), client, layout, state))
+		require.Equal(t, []int{23}, released)
+		require.Nil(t, state.Rootfs)
+	})
+
+	t.Run("daemon socket rebind rejects stale dev_id and recovers via /v1/list", func(t *testing.T) {
+		withSandboxRoots(t)
+		layout := newSandboxLayout("sb-rebind")
+		require.NoError(t, claimSandbox(layout, "sb-rebind"))
+
+		sockDir, err := os.MkdirTemp("", "u")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockLink := filepath.Join(sockDir, "ublkd.sock")
+		boot1 := filepath.Join(sockDir, "ublkd.1.sock")
+		boot2 := filepath.Join(sockDir, "ublkd.2.sock")
+		require.NoError(t, os.Symlink("ublkd.1.sock", sockLink))
+
+		state := &sandboxState{
+			SandboxID:            "sb-rebind",
+			Phase:                phaseRunning,
+			RootfsMetadataSHA256: "inline-meta-sha",
+			APISocket:            layout.apiSocket,
+		}
+		persist := func() error { return writeState(layout.home, state) }
+
+		ln1, err := net.Listen("unix", boot1)
+		require.NoError(t, err)
+		srv1 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"ok":true,"dev_id":7,"dev":"/dev/ublkb7","mode":"exclusive","refcount":1}`))
+		})}
+		go func() { _ = srv1.Serve(ln1) }()
+		t.Cleanup(func() { _ = srv1.Close() })
+
+		var mu sync.Mutex
+		var gen2Released []int
+		ln2, err := net.Listen("unix", boot2)
+		require.NoError(t, err)
+		srv2 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/list":
+				_, _ = w.Write([]byte(`{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"/other/sb/rootfs.config.v1.json"},{"dev_id":42,"dev":"/dev/ublkb42","config":"` + layout.rootfsConfig + `"}]}`))
+			case "/v1/release":
+				var body map[string]int
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				gen2Released = append(gen2Released, body["dev_id"])
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"ok":true,"refcount":0}`))
+			}
+		})}
+		go func() { _ = srv2.Serve(ln2) }()
+		t.Cleanup(func() { _ = srv2.Close() })
+
+		client := newUblkdClient(sockLink)
+		client.dialRetryBudget = time.Second
+		_, err = acquireSandboxDevice(context.Background(), client, layout.rootfsConfig, &state.Rootfs, persist, persist)
+		require.NoError(t, err)
+
+		nextLink := filepath.Join(sockDir, "ublkd.sock.next")
+		require.NoError(t, os.Symlink("ublkd.2.sock", nextLink))
+		require.NoError(t, os.Rename(nextLink, sockLink))
+		_ = srv1.Close()
+		_ = os.Remove(boot1)
+
+		require.NoError(t, releaseSandbox(context.Background(), client, layout, state))
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, []int{42}, gen2Released, "replacement daemon must never receive pre-restart dev_id 7")
+	})
+}

@@ -64,6 +64,11 @@ type Server struct {
 	recentSnapshotTTL   time.Duration
 	snapshotPollBackoff []time.Duration
 	now                 func() time.Time
+
+	proactiveDeleteMu      sync.Mutex
+	proactiveDeleteQueue   chan *apiv1alpha2.Sandbox
+	proactiveDeleteWorkers int
+	proactiveDeleteDone    func(types.NamespacedName, error)
 }
 
 // SnapshotManifestDeleter deletes a published OCI snapshot manifest pair.
@@ -93,6 +98,9 @@ const (
 	metadataLabelPrefix             = "metadata.sandbox.fast.io/"
 	maxCreateCandidateAttempts      = 32
 	assignmentProjectionWaitTimeout = 2 * time.Second
+	maxProactiveDeleteWorkers       = 64
+	maxProactiveDeleteQueue         = 2048
+	proactiveDeleteTimeout          = 5 * time.Second
 	defaultRecentPublishingTTL      = 60 * time.Second
 )
 
@@ -1875,6 +1883,7 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		return nil, err
 	}
 	uid := sandbox.UID
+	alreadyDeleting := sandbox.DeletionTimestamp != nil
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
@@ -1885,8 +1894,66 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		return nil, grpcKubernetesError(err)
 	}
 	s.markDeletedSandboxReleasing(sandbox, err)
+	if err == nil && !alreadyDeleting {
+		s.dispatchProactiveRuntimeDelete(sandbox)
+	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")
 	return &fastpathv2.DeleteResponse{}, nil
+}
+
+// dispatchProactiveRuntimeDelete kicks off best-effort Fastlet runtime teardown
+// immediately after DeletionTimestamp is persisted so VM/binding cleanup runs in
+// parallel with controller watch delivery instead of queueing behind first-pass
+// SandboxReconciler workers. SandboxReconciler remains the durable finalizer owner.
+func (s *Server) dispatchProactiveRuntimeDelete(sandbox *apiv1alpha2.Sandbox) {
+	if s.Orchestrator == nil || sandbox == nil || sandbox.UID == "" {
+		return
+	}
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	if err != nil || envelope == nil {
+		return
+	}
+	target := sandbox.DeepCopy()
+	target.Status.Placement = envelope.StatusPlacement()
+	target.Status.Runtime.Generation = envelope.InstanceGeneration
+	target.Status.DataPlane.RouteGeneration = envelope.RouteGeneration
+
+	s.proactiveDeleteMu.Lock()
+	if s.proactiveDeleteQueue == nil {
+		s.proactiveDeleteQueue = make(chan *apiv1alpha2.Sandbox, maxProactiveDeleteQueue)
+	}
+	select {
+	case s.proactiveDeleteQueue <- target:
+		if s.proactiveDeleteWorkers < maxProactiveDeleteWorkers {
+			s.proactiveDeleteWorkers++
+			go s.runProactiveDeleteWorker()
+		}
+	default:
+	}
+	s.proactiveDeleteMu.Unlock()
+}
+
+func (s *Server) runProactiveDeleteWorker() {
+	for {
+		var target *apiv1alpha2.Sandbox
+		s.proactiveDeleteMu.Lock()
+		select {
+		case target = <-s.proactiveDeleteQueue:
+		default:
+			s.proactiveDeleteWorkers--
+			s.proactiveDeleteMu.Unlock()
+			return
+		}
+		doneHook := s.proactiveDeleteDone
+		s.proactiveDeleteMu.Unlock()
+
+		bgCtx, cancel := context.WithTimeout(observability.WithoutTracing(context.Background()), proactiveDeleteTimeout)
+		delErr := s.Orchestrator.DeleteRuntime(bgCtx, target)
+		cancel()
+		if doneHook != nil {
+			doneHook(client.ObjectKeyFromObject(target), delErr)
+		}
+	}
 }
 
 func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.ResolveEndpointRequest) (*fastpathv2.ResolveEndpointResponse, error) {

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/rest"
 
 	"fast-sandbox/internal/fastletauth"
 )
@@ -85,4 +86,30 @@ func TestParseFastletProxyResources(t *testing.T) {
 			require.Equal(t, tt.want[3], resources.Limits.Memory().String())
 		})
 	}
+}
+
+func TestControllerTuningDefaultsAndValidation(t *testing.T) {
+	require.Equal(t, 32, defaultSandboxReconcileWorkers)
+	require.Equal(t, 100.0, defaultKubeClientQPS)
+	require.Equal(t, 200, defaultKubeClientBurst)
+
+	require.NoError(t, validateSandboxReconcileWorkers(defaultSandboxReconcileWorkers))
+	require.ErrorContains(t, validateSandboxReconcileWorkers(0), "greater than zero")
+	require.ErrorContains(t, validateSandboxReconcileWorkers(-1), "greater than zero")
+
+	require.NoError(t, validateKubeClientTuning(defaultKubeClientQPS, defaultKubeClientBurst))
+	require.NoError(t, validateKubeClientTuning(0, 0))
+	require.ErrorContains(t, validateKubeClientTuning(100, 0), "must be set together")
+	require.ErrorContains(t, validateKubeClientTuning(0, 200), "must be set together")
+	require.ErrorContains(t, validateKubeClientTuning(-1, 10), "must not be negative")
+
+	var tuned rest.Config
+	applyKubeClientTuning(&tuned, defaultKubeClientQPS, defaultKubeClientBurst)
+	require.Equal(t, float32(100), tuned.QPS)
+	require.Equal(t, 200, tuned.Burst)
+
+	var untuned rest.Config
+	applyKubeClientTuning(&untuned, 0, 0)
+	require.Zero(t, untuned.QPS)
+	require.Zero(t, untuned.Burst)
 }
