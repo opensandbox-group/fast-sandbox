@@ -1207,6 +1207,69 @@ func TestSandboxReferenceExpectedUIDFencesAllMutatingAndRoutingAPIs(t *testing.T
 	require.Equal(t, codes.Aborted, status.Code(err))
 }
 
+func TestUpdateSandboxResetRevisionIsMonotonic(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+
+	const first = "2026-12-20T12:00:00.000000001Z"
+	const second = "2026-12-20T12:00:00.000000002Z"
+	for _, step := range []struct{ revision, want string }{
+		{first, first},
+		{second, second},
+		{"2026-12-20T07:00:00.000000002-05:00", second},
+		{"2026-12-20T13:00:00.000000001+01:00", second},
+		{first, second},
+	} {
+		_, err := server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+			Sandbox: expectedReference(key.Name, key.Namespace),
+			Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: step.revision},
+		})
+		require.NoError(t, err)
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+		require.NotNil(t, persisted.Spec.ResetRevision)
+		require.Equal(t, step.want, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano), step.revision)
+	}
+}
+
+func TestUpdateSandboxKeepsNewerResetRevisionOnConflict(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+	var stale apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &stale))
+
+	const newer = "2026-12-20T12:00:01Z"
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox: expectedReference(key.Name, key.Namespace),
+		Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: newer},
+	})
+	require.NoError(t, err)
+
+	// A cache hit at the original resource version forces a conflict on the first write.
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(&stale).Build()
+	_, getsBefore, _, _ := k8sClient.counts()
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox:        expectedReference(key.Name, key.Namespace),
+		Update:         &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: "2026-12-20T12:00:00Z"},
+		MetadataUpsert: map[string]string{"team": "runtime"},
+	})
+	require.NoError(t, err)
+	_, getsAfter, _, _ := k8sClient.counts()
+	require.Greater(t, getsAfter, getsBefore, "retry must read the latest Sandbox")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+	require.NotNil(t, persisted.Spec.ResetRevision)
+	require.Equal(t, newer, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano))
+	require.Equal(t, "runtime", persisted.Labels[metadataLabelKey("team")])
+}
+
 func TestMetadataUpdateDoesNotChangeSpecGeneration(t *testing.T) {
 	server, k8sClient, _, _ := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))

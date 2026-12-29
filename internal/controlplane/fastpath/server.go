@@ -1773,7 +1773,9 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		if err != nil {
 			return status.Errorf(codes.InvalidArgument, "invalid reset_revision: %v", err)
 		}
-		sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		if current := sandbox.Spec.ResetRevision; current == nil || parsed.After(current.Time) {
+			sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		}
 	case *fastpathv2.UpdateSandboxRequest_FailurePolicy:
 		if value.FailurePolicy != fastpathv2.FailurePolicy_MANUAL && value.FailurePolicy != fastpathv2.FailurePolicy_AUTO_RECREATE {
 			return status.Error(codes.InvalidArgument, "failure_policy is invalid")
