@@ -42,8 +42,9 @@ var (
 )
 
 const (
-	vmmStopExitTimeout  = 2 * time.Second
-	vmmStopPollInterval = 20 * time.Millisecond
+	vmmStopExitTimeout       = 2 * time.Second
+	vmmStopPollInterval      = 20 * time.Millisecond
+	defaultVMMInspectTimeout = 5 * time.Second
 )
 
 // rootfsCaptureHooks overrides OS- and Linux-specific RootfsOnly capture and
@@ -136,8 +137,9 @@ func (t *trackedVM) hasExited() bool {
 // reusing Firecracker's launcher, REST client, snapshot restore/capture,
 // capture journal, and jail cleanup primitives.
 type VMMEngine struct {
-	cfg     VMMEngineConfig
-	ociRoot string
+	cfg            VMMEngineConfig
+	ociRoot        string
+	inspectTimeout time.Duration
 
 	mu        sync.RWMutex
 	instances map[string]*trackedVM
@@ -547,6 +549,15 @@ func (e *VMMEngine) Inspect(ctx context.Context, vm directvm.VMRef, expected dir
 	}
 	if err := ctx.Err(); err != nil {
 		return directvm.VMObservation{State: directvm.VMProcessUnknown, Message: err.Error()}, err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := e.inspectTimeout
+		if timeout <= 0 {
+			timeout = defaultVMMInspectTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	sandboxID := vm.Identity.SandboxUID
 	if err := validateSandboxID(sandboxID); err != nil {

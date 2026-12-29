@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,4 +268,296 @@ func TestReconcileProxyRoutesSignalsReadinessWithoutActions(t *testing.T) {
 	manager.mu.RUnlock()
 	require.Equal(t, sandboxStateRunning, phase)
 	require.True(t, manager.RouteReady())
+}
+
+type blockingAccessRuntime struct {
+	*admissionRuntime
+	hangUID     string
+	armed       atomic.Bool
+	hangEntered chan struct{}
+	hangOnce    sync.Once
+	hangExited  atomic.Bool
+	release     chan struct{}
+}
+
+func (r *blockingAccessRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+	if identity.SandboxUID == r.hangUID && r.armed.Load() {
+		r.hangOnce.Do(func() { close(r.hangEntered) })
+		if r.release != nil {
+			select {
+			case <-r.release:
+			case <-ctx.Done():
+				r.hangExited.Store(true)
+				return dataplane.AccessDescriptor{}, ctx.Err()
+			}
+			return r.admissionRuntime.GetAccessDescriptor(ctx, identity)
+		}
+		<-ctx.Done()
+		r.hangExited.Store(true)
+		return dataplane.AccessDescriptor{}, ctx.Err()
+	}
+	return r.admissionRuntime.GetAccessDescriptor(ctx, identity)
+}
+
+func TestReconcileProxyRoutesUnresponsiveSandboxDoesNotBlockDeleteOrReadiness(t *testing.T) {
+	rt := &blockingAccessRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		hangUID:          "thrashing-vm",
+		hangEntered:      make(chan struct{}),
+	}
+	publisher := &admissionRoutePublisher{}
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+	manager.routeProbeTimeout = 400 * time.Millisecond
+
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("thrashing-vm", 1, 1))
+	require.NoError(t, err)
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("healthy-vm", 1, 1))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["thrashing-vm"].Phase == sandboxStateRunning &&
+			manager.sandboxes["healthy-vm"].Phase == sandboxStateRunning
+	}, time.Second, 10*time.Millisecond)
+
+	rt.armed.Store(true)
+	manager.MarkProxyRouteUnavailable()
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- manager.ReconcileProxyRoutes(t.Context())
+	}()
+
+	select {
+	case <-rt.hangEntered:
+	case <-time.After(time.Second):
+		t.Fatal("reconcile did not enter GetAccessDescriptor(thrashing-vm)")
+	}
+
+	_, err = manager.DeleteSandbox(&fastletapi.DeleteSandboxRequest{
+		Identity: ensureRequest("healthy-vm", 1, 1).Identity,
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["healthy-vm"] == nil
+	}, time.Second, 5*time.Millisecond, "DeleteSandbox(healthy-vm) must complete without waiting for route probe")
+	require.False(t, rt.hangExited.Load(), "routeMu must not be held during GetAccessDescriptor probe")
+
+	select {
+	case recErr := <-reconcileDone:
+		require.NoError(t, recErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReconcileProxyRoutes did not complete after probe timeout")
+	}
+
+	require.True(t, rt.hangExited.Load())
+	require.True(t, manager.RouteReady())
+	require.True(t, manager.Ready())
+
+	manager.mu.RLock()
+	thrashingPhase := manager.sandboxes["thrashing-vm"].Phase
+	_, healthyStillPresent := manager.sandboxes["healthy-vm"]
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateRuntimeUnavailable, thrashingPhase)
+	require.False(t, healthyStillPresent)
+
+	publisher.mu.Lock()
+	require.NotEmpty(t, publisher.reconciled)
+	last := publisher.reconciled[len(publisher.reconciled)-1]
+	publisher.mu.Unlock()
+	require.Len(t, last, 1)
+	require.Equal(t, "thrashing-vm", last[0].SandboxUID)
+	require.True(t, last[0].Suspended)
+}
+
+func TestReconcileProxyRoutesIncludesConcurrentNewSandbox(t *testing.T) {
+	reconcileRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(reconcileRelease) }) }
+	defer closeRelease()
+	rt := &blockingAccessRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		hangUID:          "existing-vm",
+		hangEntered:      make(chan struct{}),
+		release:          reconcileRelease,
+	}
+	publisher := &admissionRoutePublisher{}
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+	manager.routeProbeTimeout = 2 * time.Second
+
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("existing-vm", 1, 1))
+	require.NoError(t, err)
+	// Let existing-vm finish its initial route publish before blocking on reconcile.
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["existing-vm"].Phase == sandboxStateRunning
+	}, time.Second, 10*time.Millisecond)
+
+	rt.armed.Store(true)
+	// Keep manager.routeReady == true so concurrent-new finishes publishRoute and
+	// reaches Running without spawning a second ReconcileProxyRoutes call.
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- manager.ReconcileProxyRoutes(t.Context())
+	}()
+
+	select {
+	case <-rt.hangEntered:
+	case <-time.After(time.Second):
+		t.Fatal("reconcile did not enter GetAccessDescriptor(existing-vm)")
+	}
+
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("concurrent-new", 1, 1))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["concurrent-new"].Phase == sandboxStateRunning
+	}, time.Second, 10*time.Millisecond)
+
+	rt.armed.Store(false)
+	closeRelease()
+	select {
+	case recErr := <-reconcileDone:
+		require.NoError(t, recErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReconcileProxyRoutes did not finish")
+	}
+
+	publisher.mu.Lock()
+	require.Len(t, publisher.reconciled, 1)
+	only := publisher.reconciled[0]
+	publisher.mu.Unlock()
+	uids := make(map[string]bool, len(only))
+	for _, pub := range only {
+		uids[pub.SandboxUID] = true
+		require.False(t, pub.Suspended)
+	}
+	require.True(t, uids["existing-vm"])
+	require.True(t, uids["concurrent-new"], "sandbox created mid-reconcile must not be omitted from ReconcileRoutes")
+}
+
+func TestReconcileProxyRoutesParentCancelDoesNotMarkSandboxUnavailable(t *testing.T) {
+	rt := &blockingAccessRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		hangUID:          "healthy-slow-vm",
+		hangEntered:      make(chan struct{}),
+	}
+	publisher := &admissionRoutePublisher{}
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+	manager.routeProbeTimeout = 2 * time.Second
+
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("healthy-slow-vm", 1, 1))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["healthy-slow-vm"].Phase == sandboxStateRunning
+	}, time.Second, 10*time.Millisecond)
+
+	rt.armed.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- manager.ReconcileProxyRoutes(ctx)
+	}()
+
+	select {
+	case <-rt.hangEntered:
+	case <-time.After(time.Second):
+		t.Fatal("reconcile did not enter GetAccessDescriptor(healthy-slow-vm)")
+	}
+	cancel()
+
+	select {
+	case recErr := <-reconcileDone:
+		require.ErrorIs(t, recErr, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("ReconcileProxyRoutes did not exit on parent cancel")
+	}
+
+	manager.mu.RLock()
+	phase := manager.sandboxes["healthy-slow-vm"].Phase
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateRunning, phase, "parent cancellation must not mark a healthy sandbox RuntimeUnavailable")
+}
+
+func TestPublishRouteTimeoutDoesNotBlockDeleteOrRevokeReadiness(t *testing.T) {
+	rt := &blockingAccessRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		hangUID:          "slow-vm",
+		hangEntered:      make(chan struct{}),
+	}
+	publisher := &admissionRoutePublisher{}
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+	manager.routeProbeTimeout = 400 * time.Millisecond
+
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("slow-vm", 1, 1))
+	require.NoError(t, err)
+	_, err = manager.CreateSandbox(t.Context(), ensureRequest("healthy-vm", 1, 1))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["slow-vm"].Phase == sandboxStateRunning &&
+			manager.sandboxes["healthy-vm"].Phase == sandboxStateRunning
+	}, time.Second, 10*time.Millisecond)
+
+	manager.mu.RLock()
+	slowMeta := manager.sandboxes["slow-vm"]
+	manager.mu.RUnlock()
+
+	rt.armed.Store(true)
+	pubDone := make(chan error, 1)
+	go func() {
+		pubDone <- manager.publishRoute(t.Context(), slowMeta)
+	}()
+
+	select {
+	case <-rt.hangEntered:
+	case <-time.After(time.Second):
+		t.Fatal("publishRoute did not enter GetAccessDescriptor(slow-vm)")
+	}
+
+	_, err = manager.DeleteSandbox(&fastletapi.DeleteSandboxRequest{
+		Identity: ensureRequest("healthy-vm", 1, 1).Identity,
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["healthy-vm"] == nil
+	}, time.Second, 5*time.Millisecond, "DeleteSandbox(healthy-vm) must not block behind publishRoute probe")
+	require.False(t, rt.hangExited.Load(), "routeMu must not be held during publishRoute GetAccessDescriptor probe")
+
+	select {
+	case pubErr := <-pubDone:
+		require.ErrorIs(t, pubErr, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("publishRoute did not time out promptly")
+	}
+
+	require.True(t, manager.RouteReady(), "per-sandbox probe timeout must not revoke Pod-wide route readiness")
+	require.True(t, manager.Ready())
+	select {
+	case <-manager.RouteUnavailableNotify():
+		t.Fatal("RouteUnavailableNotify must not fire on per-sandbox probe timeout")
+	default:
+	}
 }

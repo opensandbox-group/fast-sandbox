@@ -88,6 +88,7 @@ type SandboxManager struct {
 	recovering                  bool
 	runtimeReady                bool
 	routeReady                  bool
+	routeProbeTimeout           time.Duration
 	routeUnavailableCh          chan struct{}
 	nodeRuntimeUnavailable      bool
 	nodeRuntimeReason           string

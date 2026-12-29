@@ -1996,3 +1996,37 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 		assert.Equal(t, 6543, obs.PID)
 	})
 }
+
+func TestVMMEngineInspectBoundsUnboundedContext(t *testing.T) {
+	stateRoot := t.TempDir()
+	uid := "sb-inspect-timeout"
+	dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+
+	id := testIdentity(uid)
+	socketPath := startFakeFirecracker(t, func(_ http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			<-r.Context().Done()
+			return
+		}
+	})
+	require.NoError(t, saveState(dir, &SandboxState{
+		Config:     fastletapi.RuntimeSandboxConfig{Identity: id},
+		Phase:      PhaseRunning,
+		PID:        4321,
+		APIAddress: socketPath,
+	}))
+
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:       testVMMConfig(stateRoot),
+		ProbeProcess: func(int) error { return nil },
+		NewClient:    func(string) *Client { return NewClient(socketPath) },
+	})
+	engine.inspectTimeout = 80 * time.Millisecond
+
+	start := time.Now()
+	obs, err := engine.Inspect(context.Background(), directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: socketPath}, directvm.BootParameters{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, directvm.VMProcessUnknown, obs.State)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}

@@ -5,21 +5,59 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"k8s.io/klog/v2"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
+const (
+	defaultRouteProbeTimeout      = 2 * time.Second
+	reconcileProbeConcurrency     = 32
+	maxReconcileConvergencePasses = 4
+)
+
 type reconciledSandbox struct {
 	metadata   *SandboxMetadata
 	identity   fastletapi.SandboxIdentity
 	hasActions bool
+}
+
+type reconcileCandidate struct {
+	owner    *SandboxMetadata
+	snapshot SandboxMetadata
+}
+
+type resolvedReconcileRoute struct {
+	publication       RoutePublication
+	infraServices     []fastletinfra.ServiceEndpoint
+	include           bool
+	markedUnavailable bool
+}
+
+func cloneSandboxSnapshot(sandbox *SandboxMetadata) SandboxMetadata {
+	snapshot := *sandbox
+	snapshot.InfraServices = slices.Clone(sandbox.InfraServices)
+	return snapshot
+}
+
+func isInfraPendingPhase(phase string) bool {
+	return phase == sandboxStateInfraPending || phase == sandboxStateInitializingInfra || phase == sandboxStateInfraUnavailable
+}
+
+func (m *SandboxManager) withRouteProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := m.routeProbeTimeout
+	if timeout <= 0 {
+		timeout = defaultRouteProbeTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
@@ -29,79 +67,200 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 	if m.routePublisher == nil {
 		return nil
 	}
-	m.routeMu.Lock()
-	routeLocked := true
-	defer func() {
-		if routeLocked {
-			m.routeMu.Unlock()
-		}
-	}()
-	m.mu.RLock()
-	metadata := make([]SandboxMetadata, 0, len(m.sandboxes))
-	owners := make([]*SandboxMetadata, 0, len(m.sandboxes))
-	pendingInfra := false
-	var suspended []RoutePublication
-	for _, sandbox := range m.sandboxes {
-		if sandbox.RecoveryRequired {
-			if sandbox.BootRecoveryPending && runtimeLiveRecoveryPhase(sandbox.Phase) {
-				suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
-			} else if !sandbox.BootRecoveryPending {
-				pendingInfra = true
-			}
-		} else if sandbox.Phase == sandboxStateRuntimeUnavailable {
-			// Keep an unverified live attempt reversibly suspended so
-			// ReconcileRoutes never tombstones its RouteGeneration.
-			suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
-		}
-		if !m.runtimeWorkAllowedLocked(sandbox) {
-			continue
-		}
-		switch sandbox.Phase {
-		case sandboxStateInfraPending, sandboxStateInitializingInfra, sandboxStateInfraUnavailable:
-			pendingInfra = true
-			continue
-		}
-		snapshot := *sandbox
-		snapshot.InfraServices = slices.Clone(sandbox.InfraServices)
-		metadata = append(metadata, snapshot)
-		owners = append(owners, sandbox)
-	}
-	m.mu.RUnlock()
+	resolved := make(map[*SandboxMetadata]resolvedReconcileRoute)
+	initial, pendingInfra := m.collectInitialReconcileCandidates()
 	if pendingInfra {
 		m.MarkProxyRouteUnavailable()
 		return fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
 	}
-	publications := suspended
-	publishedOwners := make([]*SandboxMetadata, 0, len(metadata))
-	for index := range metadata {
-		m.mu.RLock()
-		allowed := m.runtimeWorkAllowedLocked(owners[index])
-		m.mu.RUnlock()
-		if !allowed {
-			continue
-		}
-		publication, include, err := m.resolveReconcileRoute(ctx, &metadata[index])
-		if err != nil {
+	if len(initial) > 0 {
+		if err := m.probeReconcileCandidates(ctx, initial, resolved); err != nil {
 			m.MarkProxyRouteUnavailable()
 			return err
 		}
-		if !include {
+	}
+	for range maxReconcileConvergencePasses {
+		m.routeMu.Lock()
+		publications, publishedOwners, missing, pendingInfra := m.planReconcileCommit(resolved)
+		if pendingInfra {
+			m.routeMu.Unlock()
+			m.MarkProxyRouteUnavailable()
+			return fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
+		}
+		if len(missing) == 0 {
+			if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
+				m.routeMu.Unlock()
+				m.MarkProxyRouteUnavailable()
+				return err
+			}
+			completed := m.completeReconciledSandboxes(publishedOwners)
+			m.routeMu.Unlock()
+			m.runReconciledCompletionHooks(ctx, completed)
+			return nil
+		}
+		m.routeMu.Unlock()
+		if err := m.probeReconcileCandidates(ctx, missing, resolved); err != nil {
+			m.MarkProxyRouteUnavailable()
+			return err
+		}
+	}
+	m.MarkProxyRouteUnavailable()
+	return fmt.Errorf("reconcile proxy routes: sandbox inventory did not stabilize")
+}
+
+func (m *SandboxManager) collectInitialReconcileCandidates() ([]reconcileCandidate, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	candidates := make([]reconcileCandidate, 0, len(m.sandboxes))
+	for _, sandbox := range m.sandboxes {
+		if sandbox.RecoveryRequired && !sandbox.BootRecoveryPending {
+			return nil, true
+		}
+		if !m.runtimeWorkAllowedLocked(sandbox) {
 			continue
 		}
-		publications = append(publications, publication)
-		if !publication.Suspended {
-			publishedOwners = append(publishedOwners, owners[index])
+		if isInfraPendingPhase(sandbox.Phase) {
+			return nil, true
 		}
+		candidates = append(candidates, reconcileCandidate{
+			owner:    sandbox,
+			snapshot: cloneSandboxSnapshot(sandbox),
+		})
 	}
-	if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
-		m.MarkProxyRouteUnavailable()
+	return candidates, false
+}
+
+func (m *SandboxManager) probeReconcileCandidates(
+	ctx context.Context,
+	candidates []reconcileCandidate,
+	resolved map[*SandboxMetadata]resolvedReconcileRoute,
+) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
+
+	type probeOutcome struct {
+		ran   bool
+		entry resolvedReconcileRoute
+	}
+	outcomes := make([]probeOutcome, len(candidates))
+	jobs := make(chan int, len(candidates))
+	for i := range candidates {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelBatch()
+	}
+
+	workers := min(len(candidates), reconcileProbeConcurrency)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if batchCtx.Err() != nil {
+					return
+				}
+				candidate := &candidates[idx]
+				m.mu.RLock()
+				allowed := m.runtimeWorkAllowedLocked(candidate.owner)
+				m.mu.RUnlock()
+				if !allowed {
+					continue
+				}
+				publication, include, markedUnavailable, err := m.resolveReconcileRoute(batchCtx, &candidate.snapshot)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				outcomes[idx] = probeOutcome{
+					ran: true,
+					entry: resolvedReconcileRoute{
+						publication:       publication,
+						infraServices:     candidate.snapshot.InfraServices,
+						include:           include,
+						markedUnavailable: markedUnavailable,
+					},
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	completed := m.completeReconciledSandboxes(publishedOwners)
-	m.routeMu.Unlock()
-	routeLocked = false
-	m.runReconciledCompletionHooks(ctx, completed)
+	for i, outcome := range outcomes {
+		if outcome.ran {
+			resolved[candidates[i].owner] = outcome.entry
+		}
+	}
 	return nil
+}
+
+func (m *SandboxManager) planReconcileCommit(
+	resolved map[*SandboxMetadata]resolvedReconcileRoute,
+) (publications []RoutePublication, publishedOwners []*SandboxMetadata, missing []reconcileCandidate, pendingInfra bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, sandbox := range m.sandboxes {
+		if sandbox.RecoveryRequired {
+			if sandbox.BootRecoveryPending && runtimeLiveRecoveryPhase(sandbox.Phase) {
+				publications = append(publications, suspendedRoutePublication(sandbox.Config.Identity))
+			} else if !sandbox.BootRecoveryPending {
+				return nil, nil, nil, true
+			}
+			continue
+		}
+		if sandbox.Phase == sandboxStateRuntimeUnavailable {
+			// Keep an unverified live attempt reversibly suspended so
+			// ReconcileRoutes never tombstones its RouteGeneration.
+			publications = append(publications, suspendedRoutePublication(sandbox.Config.Identity))
+			continue
+		}
+		if !m.runtimeWorkAllowedLocked(sandbox) {
+			continue
+		}
+		if isInfraPendingPhase(sandbox.Phase) {
+			return nil, nil, nil, true
+		}
+		entry, ok := resolved[sandbox]
+		if !ok || entry.markedUnavailable || !slices.Equal(entry.infraServices, sandbox.InfraServices) {
+			missing = append(missing, reconcileCandidate{
+				owner:    sandbox,
+				snapshot: cloneSandboxSnapshot(sandbox),
+			})
+			continue
+		}
+		if !entry.include {
+			continue
+		}
+		publications = append(publications, entry.publication)
+		if !entry.publication.Suspended {
+			publishedOwners = append(publishedOwners, sandbox)
+		}
+	}
+	return publications, publishedOwners, missing, false
 }
 
 func (m *SandboxManager) completeReconciledSandboxes(publishedOwners []*SandboxMetadata) []reconciledSandbox {
@@ -195,33 +354,74 @@ func (m *SandboxManager) isSandboxScopedRouteError(err error, metadata *SandboxM
 	return false
 }
 
+func (m *SandboxManager) suspendUnresponsiveReconcileRoute(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	err error,
+) RoutePublication {
+	msg := fmt.Sprintf("runtime access probe timed out: %v", err)
+	m.markRuntimeUnavailable(ctx, identity.SandboxUID, identity, msg, false)
+	klog.FromContext(ctx).Info("suspending proxy route during reconciliation for unresponsive Sandbox",
+		"sandboxUID", identity.SandboxUID, "err", err)
+	return suspendedRoutePublication(identity)
+}
+
 // resolveReconcileRoute builds the route publication for one Sandbox during
-// bulk proxy reconciliation. An instance-scoped runtime ineligibility (exited
-// or unverified attempt) omits only that Sandbox so healthy siblings keep
-// their routes, while systemic network/runtime failures still fail closed.
-func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *SandboxMetadata) (RoutePublication, bool, error) {
-	publication, err := m.routePublication(ctx, snapshot)
+// bulk proxy reconciliation. An instance-scoped runtime ineligibility (exited,
+// unresponsive, or unverified attempt) omits or suspends only that Sandbox so
+// healthy siblings keep their routes, while systemic network/runtime failures
+// still fail closed.
+func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *SandboxMetadata) (RoutePublication, bool, bool, error) {
+	probeCtx, cancelProbe := m.withRouteProbeTimeout(ctx)
+	publication, err := m.routePublication(probeCtx, snapshot)
 	if err == nil {
-		return publication, true, nil
+		cancelProbe()
+		return publication, true, false, nil
 	}
-	if !errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) && !errors.Is(err, ErrSandboxNotFound) {
-		return RoutePublication{}, false, err
+	probeTimedOut := ctx.Err() == nil && (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
+	cancelProbe()
+	if ctx.Err() != nil {
+		return RoutePublication{}, false, false, ctx.Err()
 	}
 	identity := snapshot.Config.Identity
-	inspected, inspectErr := m.runtime.InspectSandbox(ctx, identity)
+	if probeTimedOut && !errors.Is(err, ErrSandboxNotFound) {
+		return m.suspendUnresponsiveReconcileRoute(ctx, identity, err), true, true, nil
+	}
+	if !errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) && !errors.Is(err, ErrSandboxNotFound) {
+		return RoutePublication{}, false, false, err
+	}
+	inspectCtx, cancelInspect := m.withRouteProbeTimeout(ctx)
+	inspected, inspectErr := m.runtime.InspectSandbox(inspectCtx, identity)
+	inspectTimedOut := inspectErr != nil && ctx.Err() == nil && (errors.Is(inspectCtx.Err(), context.DeadlineExceeded) || errors.Is(inspectErr, context.DeadlineExceeded))
+	cancelInspect()
+	if ctx.Err() != nil {
+		return RoutePublication{}, false, false, ctx.Err()
+	}
 	if errors.Is(inspectErr, ErrSandboxNotFound) || (inspectErr != nil && errors.Is(err, ErrSandboxNotFound)) {
 		klog.FromContext(ctx).Info("skipping proxy route reconciliation for absent Sandbox",
 			"sandboxUID", identity.SandboxUID, "err", err)
-		return RoutePublication{}, false, nil
+		return RoutePublication{}, false, false, nil
+	}
+	if inspectTimedOut {
+		return m.suspendUnresponsiveReconcileRoute(ctx, identity, inspectErr), true, true, nil
 	}
 	if inspectErr != nil || inspected == nil {
-		return RoutePublication{}, false, err
+		return RoutePublication{}, false, false, err
 	}
+	return m.classifyInspectedReconcileRoute(ctx, identity, inspected, err)
+}
+
+func (m *SandboxManager) classifyInspectedReconcileRoute(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	inspected *runtimecontract.Sandbox,
+	probeErr error,
+) (RoutePublication, bool, bool, error) {
 	if inspected.RecoveryRequired {
 		if inspected.BootRecoveryPending {
-			return suspendedRoutePublication(identity), true, nil
+			return suspendedRoutePublication(identity), true, false, nil
 		}
-		return RoutePublication{}, false, fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
+		return RoutePublication{}, false, false, fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
 	}
 	if inspected.Observation.Terminal() {
 		exitMsg := confirmedExitMessage(inspected.Observation.Message)
@@ -232,7 +432,7 @@ func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *Sa
 		}
 		klog.FromContext(ctx).Info("skipping proxy route reconciliation for exited Sandbox",
 			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
-		return RoutePublication{}, false, nil
+		return RoutePublication{}, false, false, nil
 	}
 	if !inspected.Observation.VerifiedRunning() {
 		msg := inspected.Observation.Message
@@ -242,9 +442,9 @@ func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *Sa
 		m.markRuntimeUnavailable(ctx, identity.SandboxUID, identity, msg, false)
 		klog.FromContext(ctx).Info("suspending proxy route during reconciliation for unverified Sandbox",
 			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
-		return suspendedRoutePublication(identity), true, nil
+		return suspendedRoutePublication(identity), true, true, nil
 	}
-	return RoutePublication{}, false, err
+	return RoutePublication{}, false, false, probeErr
 }
 
 func (m *SandboxManager) routePublication(ctx context.Context, metadata *SandboxMetadata) (RoutePublication, error) {
@@ -290,23 +490,31 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	if m.routePublisher == nil {
 		return nil
 	}
-	m.routeMu.Lock()
-	defer m.routeMu.Unlock()
 	m.mu.RLock()
 	if !m.runtimeWorkAllowedLocked(metadata) {
 		m.mu.RUnlock()
 		return fmt.Errorf("Sandbox is no longer accepting route publication")
 	}
-	snapshot := *metadata
-	snapshot.InfraServices = slices.Clone(metadata.InfraServices)
+	snapshot := cloneSandboxSnapshot(metadata)
 	m.mu.RUnlock()
-	publication, err := m.routePublication(ctx, &snapshot)
+	probeCtx, cancelProbe := m.withRouteProbeTimeout(ctx)
+	publication, err := m.routePublication(probeCtx, &snapshot)
+	probeTimedOut := ctx.Err() == nil && (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
+	cancelProbe()
 	if err != nil {
-		if !m.isSandboxScopedRouteError(err, metadata) {
+		if !m.isSandboxScopedRouteError(err, metadata) && !probeTimedOut {
 			m.MarkProxyRouteUnavailable()
 		}
 		return err
 	}
+	m.routeMu.Lock()
+	defer m.routeMu.Unlock()
+	m.mu.RLock()
+	if !m.runtimeWorkAllowedLocked(metadata) || !slices.Equal(snapshot.InfraServices, metadata.InfraServices) {
+		m.mu.RUnlock()
+		return fmt.Errorf("Sandbox is no longer accepting route publication")
+	}
+	m.mu.RUnlock()
 	if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
 		if err := publisher.ResumeRoute(ctx, publication); err != nil {
 			if !m.isSandboxScopedRouteError(err, metadata) {

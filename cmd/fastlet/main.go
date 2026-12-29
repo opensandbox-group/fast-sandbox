@@ -51,10 +51,12 @@ import (
 )
 
 const (
-	networkStopTimeout        = 15 * time.Second
-	tracingStopTimeout        = 5 * time.Second
-	volumeStartupProbeTimeout = 2 * time.Second
-	defaultFastletMaxProcs    = 16
+	networkStopTimeout               = 15 * time.Second
+	tracingStopTimeout               = 5 * time.Second
+	volumeStartupProbeTimeout        = 2 * time.Second
+	proxyRouteReconcileRetryInterval = time.Second
+	proxyRouteReconcileTimeout       = 15 * time.Second
+	defaultFastletMaxProcs           = 16
 )
 
 type cleanupEntry struct {
@@ -969,17 +971,23 @@ func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManage
 	selfHealWG.Add(1)
 	go func() {
 		defer selfHealWG.Done()
-		reconcileUnavailableProxyRoutes(ctx, manager, time.Second)
+		reconcileUnavailableProxyRoutes(ctx, manager, proxyRouteReconcileRetryInterval, proxyRouteReconcileTimeout)
 	}()
 	defer selfHealWG.Wait()
 
 	for ctx.Err() == nil {
-		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
+		reconcileCtx, cancel := context.WithTimeout(ctx, proxyRouteReconcileTimeout)
+		err := manager.ReconcileProxyRoutes(reconcileCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			klog.ErrorS(err, "Reconcile Fastlet Proxy routes after control reconnect")
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(proxyRouteReconcileRetryInterval):
 				continue
 			}
 		}
@@ -990,7 +998,10 @@ func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManage
 	}
 }
 
-func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReconciler, retryInterval time.Duration) {
+func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReconciler, retryInterval, reconcileTimeout time.Duration) {
+	if reconcileTimeout <= 0 {
+		reconcileTimeout = proxyRouteReconcileTimeout
+	}
 	notify := manager.RouteUnavailableNotify()
 	for ctx.Err() == nil {
 		if manager.RouteReady() {
@@ -1001,7 +1012,10 @@ func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReco
 			}
 			continue
 		}
-		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
+		reconcileCtx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+		err := manager.ReconcileProxyRoutes(reconcileCtx)
+		cancel()
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
