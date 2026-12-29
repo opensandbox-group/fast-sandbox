@@ -288,13 +288,6 @@ func (s *Service) Handle(r Request) Response {
 	return s.handleWithEpochs(r, s.currentAdmissionEpochs())
 }
 
-func (s *Service) handleWithAdmission(r Request, admissionEpoch uint64) Response {
-	return s.handleWithEpochs(r, admissionEpochs{
-		workloadThaw: admissionEpoch,
-		volumeThaw:   s.currentVolumeThawEpoch(),
-	})
-}
-
 func (s *Service) handleWithEpochs(r Request, admitted admissionEpochs) Response {
 	// Dispatch optimize_pause and unfreeze_workloads before acquiring s.mu so
 	// slow syncfs/compaction never blocks capabilities/status/thaw or races
@@ -409,13 +402,6 @@ func (s *Service) handleStateMachineLocked(r Request, out Response, fail func(st
 // The transport must enforce deadlines and limit concurrent connections.
 func (s *Service) ServeOne(reader io.Reader, writer io.Writer) error {
 	return s.serveOneWithEpochs(reader, writer, s.currentAdmissionEpochs())
-}
-
-func (s *Service) serveOneWithAdmission(reader io.Reader, writer io.Writer, admissionEpoch uint64) error {
-	return s.serveOneWithEpochs(reader, writer, admissionEpochs{
-		workloadThaw: admissionEpoch,
-		volumeThaw:   s.currentVolumeThawEpoch(),
-	})
 }
 
 func (s *Service) serveOneWithEpochs(reader io.Reader, writer io.Writer, admitted admissionEpochs) error {

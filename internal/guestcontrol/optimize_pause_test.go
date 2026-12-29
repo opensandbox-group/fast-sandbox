@@ -214,8 +214,8 @@ func TestServeOneWithAdmissionPropagatesPreThawEpochAndOperationID(t *testing.T)
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := s.serveOneWithAdmission(bytes.NewReader(append(rawOpt, '\n')), &out, 42); err != nil {
-		t.Fatalf("serveOneWithAdmission: %v", err)
+	if err := s.serveOneWithEpochs(bytes.NewReader(append(rawOpt, '\n')), &out, admissionEpochs{workloadThaw: 42}); err != nil {
+		t.Fatalf("serveOneWithEpochs: %v", err)
 	}
 	if gotEpoch != 42 || gotOpID != "opt-admit" {
 		t.Fatalf("optimizePauseFn got epoch=%d opID=%q, want epoch=42 opID=opt-admit", gotEpoch, gotOpID)

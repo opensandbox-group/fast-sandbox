@@ -12,9 +12,6 @@ func newVolumeState() *volumeState                         { return &volumeState
 func (*volumeState) close()                                {}
 func (*volumeState) hasFrozenVolumes() bool                { return false }
 func (*volumeState) mountVolumes([]VolumeSpec, bool) error { return errVolumesUnsupported }
-func (*volumeState) quiesceVolumes(VolumeQuiesceAction, int64, string) (VolumeQuiesceResult, error) {
-	return VolumeQuiesceResult{}, errVolumesUnsupported
-}
 func (*volumeState) quiesceVolumesWithFence(
 	action VolumeQuiesceAction,
 	_ int64,

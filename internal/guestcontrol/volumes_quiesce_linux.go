@@ -14,10 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) (VolumeQuiesceResult, error) {
-	return v.quiesceVolumesWithFence(action, leaseMillis, operationID, nil, nil)
-}
-
 func (v *volumeState) quiesceVolumesWithFence(
 	action VolumeQuiesceAction,
 	leaseMillis int64,

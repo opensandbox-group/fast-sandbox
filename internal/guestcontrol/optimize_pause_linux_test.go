@@ -673,8 +673,8 @@ func TestRunOptimizePauseStepPipeline(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := s.serveOneWithAdmission(bytes.NewReader(append(rawReq, '\n')), &out, admissionEpoch); err != nil {
-			t.Fatalf("serveOneWithAdmission: %v", err)
+		if err := s.serveOneWithEpochs(bytes.NewReader(append(rawReq, '\n')), &out, admissionEpochs{workloadThaw: admissionEpoch}); err != nil {
+			t.Fatalf("serveOneWithEpochs: %v", err)
 		}
 		var optResp Response
 		if err := json.Unmarshal(out.Bytes(), &optResp); err != nil {
