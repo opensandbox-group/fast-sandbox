@@ -293,6 +293,9 @@ type bindingState struct {
 	appliedHooks        map[actionapi.LifecycleHook]int64
 	terminalFailed      bool
 	readyMessage        string
+	// dispatched is set before the first SET_BINDING is sent to an HTTP
+	// Handler. The Handler may hold the subject even if no send is confirmed.
+	dispatched bool
 }
 
 type deleteWaiter struct {
@@ -1094,6 +1097,7 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
 	binding.status.ObservedSpecGeneration = generation
 	binding.status.DesiredInputDigest = digest
+	binding.dispatched = true
 	state.mu.Unlock()
 	request := buildRequest(actionapi.OperationSetBinding, stableInvocationID(actionapi.OperationSetBinding, handlerName, instanceID, generation, attachment, digest, ""), generation, attachment)
 	request.Binding = &actionapi.BindingPayload{Input: input}
@@ -1248,7 +1252,7 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 	}
 	for _, desired := range state.desired {
 		binding := state.bindings[desired.Handler]
-		if binding != nil && binding.appliedGeneration > 0 {
+		if binding != nil && (binding.dispatched || binding.appliedGeneration > 0) {
 			if _, found := seen[desired.Handler]; !found {
 				order = append(order, desired.Handler)
 				seen[desired.Handler] = struct{}{}
