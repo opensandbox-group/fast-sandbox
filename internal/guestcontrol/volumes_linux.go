@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,7 +26,6 @@ const (
 	bootVolInitFlag                  = "fsb.vol_init=1"
 	ext4FSType                       = "ext4"
 	defaultVolumeFreezeLease         = 15 * time.Second
-	maxVolumeFreezeLease             = time.Minute
 	defaultMountBudget               = mountVolumesRequestDeadline - 2*time.Second
 	defaultThawRetryInterval         = 500 * time.Millisecond
 	defaultUnmountBusyRetryTimeout   = 250 * time.Millisecond
@@ -124,10 +124,15 @@ type volumeState struct {
 	freezeGen   uint64
 	freezeOwner string
 	freezeTimer *time.Timer
+	frozen      atomic.Bool
 }
 
 func newVolumeState() *volumeState {
 	return &volumeState{env: defaultVolumeEnv(), fds: make(map[string]*volumeHandle)}
+}
+
+func (v *volumeState) hasFrozenVolumes() bool {
+	return v != nil && v.frozen.Load()
 }
 
 func (v *volumeState) close() {
@@ -140,6 +145,7 @@ func (v *volumeState) close() {
 		_ = v.env.closeFD(h.fd)
 		delete(v.fds, k)
 	}
+	v.frozen.Store(false)
 }
 
 type stagedVolume struct {

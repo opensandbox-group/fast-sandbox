@@ -121,6 +121,98 @@ func TestGuestControlInitOrder(t *testing.T) {
 	require.NoError(t, err, string(out))
 }
 
+func TestGuestInitCgroupV2Split(t *testing.T) {
+	script := renderGuestInitWithControl(apiv1alpha2.SandboxTemplateSpec{}, true, "/workspace")
+	tmpMount := strings.Index(script, "mount -t tmpfs tmpfs /tmp")
+	cgMount := strings.Index(script, "mount -t cgroup2 -o nosuid,nodev,noexec none /sys/fs/cgroup")
+	sysProcs := strings.Index(script, "/sys/fs/cgroup/fsb-system/cgroup.procs")
+	subtree := strings.Index(script, "/sys/fs/cgroup/cgroup.subtree_control")
+	gcStart := strings.Index(script, "setsid /usr/local/sbin/fsb-guest-control")
+	wlProcs := strings.Index(script, "/sys/fs/cgroup/fsb-workload/cgroup.procs")
+	require.Greater(t, tmpMount, 0)
+	require.Less(t, tmpMount, cgMount)
+	require.Less(t, cgMount, sysProcs)
+	require.Less(t, sysProcs, subtree)
+	require.Less(t, subtree, gcStart)
+	require.Less(t, gcStart, wlProcs)
+	// fsb-workload must stay a leaf so bootstrap.sh/ENTRYPOINT can join it before
+	// OSEP-0031 execd creates opensandbox-system/opensandbox-workload beneath it.
+	require.NotContains(t, script, "fsb-workload/cgroup.subtree_control")
+
+	cgStart := strings.Index(script, "if [ -f /sys/fs/cgroup/cgroup.controllers ]; then")
+	cgEnd := strings.Index(script[cgStart:], "\nfi\n")
+	require.Greater(t, cgStart, 0)
+	require.Greater(t, cgEnd, 0)
+	cgBlock := script[cgStart : cgStart+cgEnd+len("\nfi\n")]
+
+	// Fail-open under set -eu when cgroup2 is unavailable.
+	missingRoot := filepath.Join(t.TempDir(), "no-cg")
+	cmd := exec.Command("/bin/sh", "-eu", "-c", strings.ReplaceAll(cgBlock, "/sys/fs/cgroup", missingRoot))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+
+	// When cgroup2 is available, PID 1 moves to fsb-system and controllers delegate one-by-one.
+	cgRoot := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cgRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(cgRoot, "cgroup.subtree_control"), nil, 0o644))
+	for _, sub := range []string{"fsb-system", "fsb-workload"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(cgRoot, sub), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(cgRoot, sub, "cgroup.procs"), nil, 0o644))
+	}
+	testScript := "set -eu\n" +
+		strings.ReplaceAll(cgBlock, "/sys/fs/cgroup", cgRoot) +
+		"echo $$\n"
+	cmd = exec.Command("/bin/sh", "-c", testScript)
+	out, err = cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	parentPID := strings.TrimSpace(string(out))
+	sysPID, err := os.ReadFile(filepath.Join(cgRoot, "fsb-system", "cgroup.procs"))
+	require.NoError(t, err)
+	require.Equal(t, parentPID, strings.TrimSpace(string(sysPID)))
+	subtreeVal, err := os.ReadFile(filepath.Join(cgRoot, "cgroup.subtree_control"))
+	require.NoError(t, err)
+	require.Equal(t, "+pids", strings.TrimSpace(string(subtreeVal)))
+
+	// Verify child shell writes its own PID (not parent's $$) into fsb-workload/cgroup.procs.
+	_, hasSetsid := exec.LookPath("setsid")
+	for _, useBootstrap := range []bool{false, true} {
+		t.Run(map[bool]string{false: "entrypoint", true: "bootstrap"}[useBootstrap], func(t *testing.T) {
+			runDir := t.TempDir()
+			wlProcsFile := filepath.Join(runDir, "fsb-workload", "cgroup.procs")
+			require.NoError(t, os.MkdirAll(filepath.Dir(wlProcsFile), 0o755))
+			require.NoError(t, os.WriteFile(wlProcsFile, nil, 0o644))
+			childPIDFile := filepath.Join(runDir, "child.pid")
+			bootPath := filepath.Join(runDir, "bootstrap.sh")
+			if useBootstrap {
+				require.NoError(t, os.WriteFile(bootPath, []byte("#!/bin/sh\necho $$ > "+shellQuote(childPIDFile)+"\n"), 0o755))
+			}
+			wlScript := renderGuestInitWithControl(apiv1alpha2.SandboxTemplateSpec{}, true, runDir)
+			wlStart := strings.Index(wlScript, "if [ -x /opt/opensandbox/bootstrap.sh ]; then")
+			wlEnd := strings.Index(wlScript[wlStart:], "\nfi\n")
+			require.Greater(t, wlStart, 0)
+			require.Greater(t, wlEnd, 0)
+			rendered := wlScript[wlStart : wlStart+wlEnd+len("\nfi\n")]
+			rendered = strings.ReplaceAll(rendered, "/sys/fs/cgroup", runDir)
+			rendered = strings.ReplaceAll(rendered, "/opt/opensandbox/bootstrap.sh", bootPath)
+			if hasSetsid != nil {
+				rendered = strings.ReplaceAll(rendered, "setsid ", "")
+			}
+			full := "set -eu\nENTRYPOINT=" + shellQuote("echo $$ > "+shellQuote(childPIDFile)) + "\n" + rendered + "\nwait\necho $$\n"
+			c := exec.Command("/bin/sh", "-c", full)
+			cOut, cErr := c.CombinedOutput()
+			require.NoError(t, cErr, "%s", cOut)
+			outerPID := strings.TrimSpace(string(cOut))
+			gotProcsPID, err := os.ReadFile(wlProcsFile)
+			require.NoError(t, err)
+			gotChildPID, err := os.ReadFile(childPIDFile)
+			require.NoError(t, err)
+			require.NotEmpty(t, strings.TrimSpace(string(gotProcsPID)))
+			require.NotEqual(t, outerPID, strings.TrimSpace(string(gotProcsPID)), "workload launcher must write child PID, never PID 1")
+			require.Equal(t, strings.TrimSpace(string(gotProcsPID)), strings.TrimSpace(string(gotChildPID)), "exec must preserve the PID moved into fsb-workload")
+		})
+	}
+}
+
 // On Linux, validate injection using the actual delivery binary; this neither declares template support nor starts the service.
 func TestGuestControlBinaryInjectionIntegration(t *testing.T) {
 	source := os.Getenv("FSB_TEST_HELPER_BINARY")

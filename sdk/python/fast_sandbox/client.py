@@ -130,12 +130,14 @@ class Client:
         request_id: str = "",
         expected_uid: str = "",
         expected_generation: int = 0,
+        optimize: bool = False,
     ):
         return self._stub.PauseSandbox(
             fastpath_pb2.PauseSandboxRequest(
                 request_id=request_id,
                 sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
                 expected_generation=expected_generation,
+                optimize=optimize,
             ),
             metadata=grpc_metadata(),
         )
