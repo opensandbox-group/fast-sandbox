@@ -11,12 +11,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
+type busyDiagCollector struct {
+	entries   []string
+	usedBytes int
+}
+
 const (
-	execdBinaryPath      = "/opt/opensandbox/execd"
-	deletedPathSuffix    = " (deleted)"
-	maxProcAncestorDepth = 64
+	execdBinaryPath        = "/opt/opensandbox/execd"
+	deletedPathSuffix      = " (deleted)"
+	busyDiagnosticEllipsis = "..."
+	maxProcAncestorDepth   = 64
 )
 
 var reservedGuestPrefixes = []string{"/proc", "/sys", defaultDevDir, "/run", "/opt/opensandbox", "/.fast"}
@@ -199,19 +206,21 @@ func findProcessCollision(pidDir, base string) string {
 	return ""
 }
 
-// describeBusyMountHolders performs a bounded best-effort scan of procRoot for
-// processes referencing mountPoint via cwd or open descriptors so host logs can
-// attribute persistent EBUSY unmount fallbacks.
-func describeBusyMountHolders(procRoot, mountPoint string, selfPID, limit int) []string {
-	if limit <= 0 {
-		return nil
+// appendForMount performs a bounded best-effort scan of procRoot for processes
+// referencing mountPoint via cwd or open descriptors so host logs can attribute
+// persistent EBUSY unmount fallbacks without risking oversized guest-control
+// JSON responses.
+func (c *busyDiagCollector) appendForMount(procRoot, mountPoint string, selfPID int) {
+	if !c.canAdd() {
+		return
 	}
 	canonical := filepath.Clean(mountPoint)
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return []string{fmt.Sprintf("%s:proc_scan_error=%v", canonical, err)}
+		c.add(fmt.Sprintf("%s:proc_scan_error=%v", canonical, err))
+		return
 	}
-	holders := make([]string, 0, min(limit, 4))
+	added := 0
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil || pid <= 0 || pid == selfPID {
@@ -223,15 +232,92 @@ func describeBusyMountHolders(procRoot, mountPoint string, selfPID, limit int) [
 			continue
 		}
 		comm := readProcessComm(pidDir)
-		holders = append(holders, fmt.Sprintf("%s:pid=%d(%s):%s", canonical, pid, comm, hit))
-		if len(holders) >= limit {
+		if !c.add(fmt.Sprintf("%s:pid=%d(%s):%s", canonical, pid, comm, hit)) {
+			break
+		}
+		added++
+		if !c.canAdd() {
 			break
 		}
 	}
-	if len(holders) == 0 {
-		return []string{fmt.Sprintf("%s:no_proc_holder_found", canonical)}
+	if added == 0 {
+		c.add(canonical + ":no_proc_holder_found")
 	}
-	return holders
+}
+
+func (c *busyDiagCollector) canAdd() bool {
+	if len(c.entries) >= maxBusyMountDiagnostics {
+		return false
+	}
+	remaining := maxBusyMountDiagnosticTotalBytes - c.usedBytes
+	return min(maxBusyMountDiagnosticEntryBytes, remaining)-1 >= len(busyDiagnosticEllipsis)+2
+}
+
+func (c *busyDiagCollector) add(raw string) bool {
+	if !c.canAdd() {
+		return false
+	}
+	remaining := maxBusyMountDiagnosticTotalBytes - c.usedBytes
+	// Reserve 1 byte for the JSON array comma separator alongside this entry.
+	budget := min(maxBusyMountDiagnosticEntryBytes, remaining) - 1
+	entry, encodedBytes := boundBusyDiagnosticForJSON(raw, budget)
+	if entry == "" {
+		return false
+	}
+	c.entries = append(c.entries, entry)
+	c.usedBytes += encodedBytes + 1
+	return true
+}
+
+func jsonRuneEncodedLen(r rune) int {
+	switch r {
+	case '"', '\\':
+		return 2
+	case '<', '>', '&', '\u2028', '\u2029':
+		return 6
+	default:
+		return utf8.RuneLen(r)
+	}
+}
+
+func sanitizeBusyDiagnostic(raw string) string {
+	valid := strings.ToValidUTF8(raw, "?")
+	var b strings.Builder
+	b.Grow(len(valid))
+	for _, r := range valid {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte('?')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// boundBusyDiagnosticForJSON sanitizes raw and truncates it on a valid UTF-8
+// rune boundary so its encoding/json string representation (including quotes)
+// is at most maxJSONBytes bytes.
+func boundBusyDiagnosticForJSON(raw string, maxJSONBytes int) (string, int) {
+	if maxJSONBytes < len(busyDiagnosticEllipsis)+2 {
+		return "", 0
+	}
+	sanitized := sanitizeBusyDiagnostic(raw)
+	encodedBytes := 2 // surrounding JSON quotes
+	truncCut := 0
+	truncBytes := 2
+	maxPrefixBytes := maxJSONBytes - len(busyDiagnosticEllipsis)
+	for i, r := range sanitized {
+		step := jsonRuneEncodedLen(r)
+		if encodedBytes+step <= maxPrefixBytes {
+			truncCut = i + utf8.RuneLen(r)
+			truncBytes = encodedBytes + step
+		}
+		encodedBytes += step
+	}
+	if encodedBytes <= maxJSONBytes {
+		return sanitized, encodedBytes
+	}
+	return sanitized[:truncCut] + busyDiagnosticEllipsis, truncBytes + len(busyDiagnosticEllipsis)
 }
 
 func readProcessComm(pidDir string) string {

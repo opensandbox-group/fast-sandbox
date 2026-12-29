@@ -525,7 +525,7 @@ func (v *volumeState) syncOneWritableLocked(k, devBase string, h *volumeHandle, 
 func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) (map[string]bool, map[string]bool, []string, []error) {
 	var (
 		errs          []error
-		busyDiag      []string
+		busyDiag      busyDiagCollector
 		retryDeadline time.Time
 	)
 	frozenBusy := make(map[string]bool)
@@ -556,28 +556,39 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 			errs = append(errs, fmt.Errorf("unmount %s: %w", m.mountPoint, err))
 			continue
 		}
-		if !isMountReadOnly(m, byDev[devBase]) && len(busyDiag) < maxBusyMountDiagnostics {
-			remaining := maxBusyMountDiagnostics - len(busyDiag)
-			busyDiag = append(busyDiag, describeBusyMountHolders(v.env.procRoot, m.mountPoint, v.env.selfPID, remaining)...)
+		errs = append(errs, v.handleBusyTier2MountLocked(m, target, devBase, byDev, frozenBusy, failedDevs, &busyDiag)...)
+	}
+	return frozenBusy, failedDevs, busyDiag.entries, errs
+}
+
+func (v *volumeState) handleBusyTier2MountLocked(
+	m mountInfoEntry,
+	target, devBase string,
+	byDev map[string]*volumeHandle,
+	frozenBusy, failedDevs map[string]bool,
+	busyDiag *busyDiagCollector,
+) []error {
+	var errs []error
+	if !isMountReadOnly(m, byDev[devBase]) {
+		busyDiag.appendForMount(v.env.procRoot, m.mountPoint, v.env.selfPID)
+	}
+	if !frozenBusy[devBase] {
+		froze, fErr := v.freezeBusyLocked(byDev, devBase, m, target)
+		if froze {
+			frozenBusy[devBase] = true
 		}
-		if !frozenBusy[devBase] {
-			froze, fErr := v.freezeBusyLocked(byDev, devBase, m, target)
-			if froze {
-				frozenBusy[devBase] = true
+		if fErr != nil {
+			failedDevs[devBase] = true
+			errs = append(errs, fErr)
+			if !froze {
+				return errs
 			}
-			if fErr != nil {
-				failedDevs[devBase] = true
-				errs = append(errs, fErr)
-				if !froze {
-					continue
-				}
-			}
-		}
-		if err := v.lazyDetachMountLocked("busy", m, target, devBase, byDev, failedDevs); err != nil {
-			errs = append(errs, err)
 		}
 	}
-	return frozenBusy, failedDevs, busyDiag, errs
+	if err := v.lazyDetachMountLocked("busy", m, target, devBase, byDev, failedDevs); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 func isMountReadOnly(m mountInfoEntry, h *volumeHandle) bool {

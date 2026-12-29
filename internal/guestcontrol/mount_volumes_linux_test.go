@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1778,6 +1779,81 @@ func TestUnmountVolumesBusyRetryAndHolderDiagnostics(t *testing.T) {
 		wantDiag := []string{"/mnt/bench:no_proc_holder_found"}
 		if !slices.Equal(out.NeedsRecoveryVolumes, []string{uuidRW}) || !slices.Equal(out.BusyMountDiagnostics, wantDiag) {
 			t.Fatalf("unexpected no-holder diagnostics: %+v", out)
+		}
+		h.service.Close()
+	})
+
+	t.Run("long_paths_and_escaping_stay_within_response_budget", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 10 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/bench"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/bench rw - ext4 /dev/vdb rw,commit=30",
+		)
+		// Build 10 processes whose open fd targets are ~2.4 KiB each and include
+		// characters that expand under encoding/json (<, >, &, quotes, control bytes).
+		longTail := strings.Repeat("/seg<>&\"中文", 200)
+		for i := range 10 {
+			pidDir := filepath.Join(h.env.procRoot, strconv.Itoa(5000+i))
+			if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("worker\t<1>\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/mnt/bench"+longTail, filepath.Join(pidDir, "fd", "7")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetPath := hostPathUnderRoot(h.env.guestRoot, "/mnt/bench")
+		h.env.unmount = func(target string, flags int) error {
+			if target == targetPath && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		if len(out.BusyMountDiagnostics) != maxBusyMountDiagnostics {
+			t.Fatalf("len(BusyMountDiagnostics) = %d, want %d", len(out.BusyMountDiagnostics), maxBusyMountDiagnostics)
+		}
+		for i, entry := range out.BusyMountDiagnostics {
+			if !strings.HasSuffix(entry, busyDiagnosticEllipsis) {
+				t.Fatalf("entry[%d] not truncated: %q", i, entry)
+			}
+			if strings.ContainsAny(entry, "\t\r\n") {
+				t.Fatalf("entry[%d] contains unsanitized control char: %q", i, entry)
+			}
+			encodedEntry, err := json.Marshal(entry)
+			if err != nil {
+				t.Fatalf("marshal entry[%d]: %v", i, err)
+			}
+			if len(encodedEntry) > maxBusyMountDiagnosticEntryBytes {
+				t.Fatalf("entry[%d] JSON len = %d > %d", i, len(encodedEntry), maxBusyMountDiagnosticEntryBytes)
+			}
+		}
+		encodedList, err := json.Marshal(out.BusyMountDiagnostics)
+		if err != nil {
+			t.Fatalf("marshal BusyMountDiagnostics: %v", err)
+		}
+		if len(encodedList) > maxBusyMountDiagnosticTotalBytes+2 {
+			t.Fatalf("BusyMountDiagnostics JSON len = %d > %d", len(encodedList), maxBusyMountDiagnosticTotalBytes+2)
+		}
+		encodedResp, err := json.Marshal(out)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if len(encodedResp)+1 > MaxRequestBytes {
+			t.Fatalf("response JSON len = %d exceeds MaxRequestBytes (%d)", len(encodedResp)+1, MaxRequestBytes)
 		}
 		h.service.Close()
 	})

@@ -19,22 +19,24 @@ import (
 )
 
 const (
-	volumeStagingBase               = "/.fast/volumes"
-	defaultDevDir                   = "/dev"
-	bootMountsReadyPath             = "/run/fsb-boot-mounts.ready"
-	bootVolInitFlag                 = "fsb.vol_init=1"
-	ext4FSType                      = "ext4"
-	defaultVolumeFreezeLease        = 15 * time.Second
-	maxVolumeFreezeLease            = time.Minute
-	defaultMountBudget              = mountVolumesRequestDeadline - 2*time.Second
-	defaultThawRetryInterval        = 500 * time.Millisecond
-	defaultUnmountBusyRetryTimeout  = 250 * time.Millisecond
-	defaultUnmountBusyRetryInterval = 10 * time.Millisecond
-	maxUnmountBusyRetryInterval     = 80 * time.Millisecond
-	maxBusyMountDiagnostics         = 8
-	pciRescanTimeout                = 3 * time.Second
-	pciRescanInterval               = 25 * time.Millisecond
-	maxE2fsckOutputBytes            = 4096
+	volumeStagingBase                = "/.fast/volumes"
+	defaultDevDir                    = "/dev"
+	bootMountsReadyPath              = "/run/fsb-boot-mounts.ready"
+	bootVolInitFlag                  = "fsb.vol_init=1"
+	ext4FSType                       = "ext4"
+	defaultVolumeFreezeLease         = 15 * time.Second
+	maxVolumeFreezeLease             = time.Minute
+	defaultMountBudget               = mountVolumesRequestDeadline - 2*time.Second
+	defaultThawRetryInterval         = 500 * time.Millisecond
+	defaultUnmountBusyRetryTimeout   = 250 * time.Millisecond
+	defaultUnmountBusyRetryInterval  = 10 * time.Millisecond
+	maxUnmountBusyRetryInterval      = 80 * time.Millisecond
+	maxBusyMountDiagnostics          = 8
+	maxBusyMountDiagnosticEntryBytes = 256
+	maxBusyMountDiagnosticTotalBytes = 2048
+	pciRescanTimeout                 = 3 * time.Second
+	pciRescanInterval                = 25 * time.Millisecond
+	maxE2fsckOutputBytes             = 4096
 )
 
 type volumeEnv struct {
