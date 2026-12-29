@@ -6,23 +6,31 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 type busyDiagCollector struct {
-	entries   []string
-	usedBytes int
+	entries        []string
+	usedBytes      int
+	scanTimeout    time.Duration
+	scanDeadline   time.Time
+	maxSteps       int
+	stepsUsed      int
+	budgetExceeded bool
 }
 
 const (
 	execdBinaryPath        = "/opt/opensandbox/execd"
 	deletedPathSuffix      = " (deleted)"
 	busyDiagnosticEllipsis = "..."
+	busyDiagReadDirBatch   = 64
 	maxProcAncestorDepth   = 64
 )
 
@@ -182,16 +190,17 @@ func checkMountPathCollisions(procRoot, canonicalTarget string, selfPID int, exp
 	return nil
 }
 
-func findProcessCollision(pidDir, base string) string {
-	match := func(p string) bool {
-		p = strings.TrimSuffix(p, deletedPathSuffix)
-		if !strings.HasPrefix(p, "/") {
-			return false
-		}
-		p = filepath.Clean(p)
-		return p == base || strings.HasPrefix(p, base+"/")
+func matchMountPath(p, base string) bool {
+	p = strings.TrimSuffix(p, deletedPathSuffix)
+	if !strings.HasPrefix(p, "/") {
+		return false
 	}
-	if cwd, err := os.Readlink(filepath.Join(pidDir, "cwd")); err == nil && match(cwd) {
+	p = filepath.Clean(p)
+	return p == base || strings.HasPrefix(p, base+"/")
+}
+
+func findProcessCollision(pidDir, base string) string {
+	if cwd, err := os.Readlink(filepath.Join(pidDir, "cwd")); err == nil && matchMountPath(cwd, base) {
 		return "cwd:" + cwd
 	}
 	fds, err := os.ReadDir(filepath.Join(pidDir, "fd"))
@@ -199,49 +208,141 @@ func findProcessCollision(pidDir, base string) string {
 		return ""
 	}
 	for _, fd := range fds {
-		if link, err := os.Readlink(filepath.Join(pidDir, "fd", fd.Name())); err == nil && match(link) {
+		if link, err := os.Readlink(filepath.Join(pidDir, "fd", fd.Name())); err == nil && matchMountPath(link, base) {
 			return "fd/" + fd.Name() + ":" + link
 		}
 	}
 	return ""
 }
 
-// appendForMount performs a bounded best-effort scan of procRoot for processes
-// referencing mountPoint via cwd or open descriptors so host logs can attribute
-// persistent EBUSY unmount fallbacks without risking oversized guest-control
-// JSON responses.
+func newBusyDiagCollector(scanTimeout time.Duration, maxSteps int) busyDiagCollector {
+	if scanTimeout <= 0 {
+		scanTimeout = defaultBusyDiagScanTimeout
+	}
+	if maxSteps <= 0 {
+		maxSteps = defaultBusyDiagScanSteps
+	}
+	return busyDiagCollector{
+		scanTimeout: scanTimeout,
+		maxSteps:    maxSteps,
+	}
+}
+
+func (c *busyDiagCollector) remainingSteps() int {
+	return max(0, c.maxSteps-c.stepsUsed)
+}
+
+func (c *busyDiagCollector) isScanBudgetExhausted() bool {
+	if c.budgetExceeded {
+		return true
+	}
+	if c.stepsUsed >= c.maxSteps || (!c.scanDeadline.IsZero() && time.Now().After(c.scanDeadline)) {
+		c.budgetExceeded = true
+		return true
+	}
+	return false
+}
+
+func (c *busyDiagCollector) consumeStep() bool {
+	if c.isScanBudgetExhausted() {
+		return false
+	}
+	c.stepsUsed++
+	return true
+}
+
+func (c *busyDiagCollector) findProcessCollisionBounded(pidDir, base string) string {
+	if cwd, err := os.Readlink(filepath.Join(pidDir, "cwd")); err == nil && matchMountPath(cwd, base) {
+		return "cwd:" + cwd
+	}
+	fdDir, err := os.Open(filepath.Join(pidDir, "fd")) // #nosec G304 -- scanning /proc/<pid>/fd for busy mount holders
+	if err != nil {
+		return ""
+	}
+	defer fdDir.Close()
+	for !c.isScanBudgetExhausted() {
+		batch := min(busyDiagReadDirBatch, c.remainingSteps())
+		fds, readErr := fdDir.ReadDir(batch)
+		for _, fd := range fds {
+			if !c.consumeStep() {
+				return ""
+			}
+			if link, err := os.Readlink(filepath.Join(pidDir, "fd", fd.Name())); err == nil && matchMountPath(link, base) {
+				return "fd/" + fd.Name() + ":" + link
+			}
+		}
+		if readErr != nil {
+			return ""
+		}
+	}
+	return ""
+}
+
+// appendForMount performs a time- and work-bounded best-effort scan of procRoot
+// for processes referencing mountPoint via cwd or open descriptors so host logs
+// can attribute persistent EBUSY unmount fallbacks without risking oversized
+// responses or overrunning the host quiesce deadline.
 func (c *busyDiagCollector) appendForMount(procRoot, mountPoint string, selfPID int) {
 	if !c.canAdd() {
 		return
 	}
 	canonical := filepath.Clean(mountPoint)
-	entries, err := os.ReadDir(procRoot)
+	if c.scanDeadline.IsZero() {
+		c.scanDeadline = time.Now().Add(c.scanTimeout)
+	}
+	if c.isScanBudgetExhausted() {
+		c.add(canonical + ":proc_scan_budget_exceeded")
+		return
+	}
+	procDir, err := os.Open(procRoot) // #nosec G304 -- scanning procRoot for busy mount holders
 	if err != nil {
 		c.add(fmt.Sprintf("%s:proc_scan_error=%v", canonical, err))
 		return
 	}
+	defer procDir.Close()
 	added := 0
+	for c.canAdd() && !c.isScanBudgetExhausted() {
+		batch := min(busyDiagReadDirBatch, c.remainingSteps())
+		entries, readErr := procDir.ReadDir(batch)
+		c.scanProcBatch(procRoot, canonical, selfPID, entries, &added)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			if added == 0 {
+				c.add(fmt.Sprintf("%s:proc_scan_error=%v", canonical, readErr))
+			}
+			return
+		}
+	}
+	if added == 0 {
+		if c.budgetExceeded {
+			c.add(canonical + ":proc_scan_budget_exceeded")
+		} else {
+			c.add(canonical + ":no_proc_holder_found")
+		}
+	}
+}
+
+func (c *busyDiagCollector) scanProcBatch(procRoot, canonical string, selfPID int, entries []os.DirEntry, added *int) {
 	for _, entry := range entries {
+		if !c.canAdd() || !c.consumeStep() {
+			return
+		}
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil || pid <= 0 || pid == selfPID {
 			continue
 		}
 		pidDir := filepath.Join(procRoot, entry.Name())
-		hit := findProcessCollision(pidDir, canonical)
+		hit := c.findProcessCollisionBounded(pidDir, canonical)
 		if hit == "" {
 			continue
 		}
 		comm := readProcessComm(pidDir)
 		if !c.add(fmt.Sprintf("%s:pid=%d(%s):%s", canonical, pid, comm, hit)) {
-			break
+			return
 		}
-		added++
-		if !c.canAdd() {
-			break
-		}
-	}
-	if added == 0 {
-		c.add(canonical + ":no_proc_holder_found")
+		*added++
 	}
 }
 

@@ -34,6 +34,8 @@ const (
 	maxBusyMountDiagnostics          = 8
 	maxBusyMountDiagnosticEntryBytes = 256
 	maxBusyMountDiagnosticTotalBytes = 2048
+	defaultBusyDiagScanTimeout       = 100 * time.Millisecond
+	defaultBusyDiagScanSteps         = 4096
 	pciRescanTimeout                 = 3 * time.Second
 	pciRescanInterval                = 25 * time.Millisecond
 	maxE2fsckOutputBytes             = 4096
@@ -46,6 +48,8 @@ type volumeEnv struct {
 	selfPID                                                      int
 	pollTimeout, pollInterval, mountBudget, thawRetryInterval    time.Duration
 	unmountBusyRetryTimeout, unmountBusyRetryInterval            time.Duration
+	busyDiagScanTimeout                                          time.Duration
+	busyDiagScanSteps                                            int
 
 	mount         func(src, target, fstype string, flags uintptr, data string) error
 	unmount       func(target string, flags int) error
@@ -82,6 +86,8 @@ func defaultVolumeEnv() volumeEnv {
 		thawRetryInterval:        defaultThawRetryInterval,
 		unmountBusyRetryTimeout:  defaultUnmountBusyRetryTimeout,
 		unmountBusyRetryInterval: defaultUnmountBusyRetryInterval,
+		busyDiagScanTimeout:      defaultBusyDiagScanTimeout,
+		busyDiagScanSteps:        defaultBusyDiagScanSteps,
 		mount:                    unix.Mount,
 		unmount:                  unix.Unmount,
 		openTree:                 unix.OpenTree,

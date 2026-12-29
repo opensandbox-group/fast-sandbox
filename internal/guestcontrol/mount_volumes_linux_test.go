@@ -1857,4 +1857,56 @@ func TestUnmountVolumesBusyRetryAndHolderDiagnostics(t *testing.T) {
 		}
 		h.service.Close()
 	})
+
+	t.Run("scan_budget_caps_proc_work_and_still_freezes_and_detaches", func(t *testing.T) {
+		const uuidRW2 = "88888888-8888-5888-8888-888888888888"
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 10 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.env.busyDiagScanSteps = 6
+		h.env.busyDiagScanTimeout = time.Second
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuidRW2)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/one"}}},
+			{FSUUID: uuidRW2, Mounts: []VolumeMountTarget{{MountPath: "/mnt/two"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/one rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:32 / /mnt/two rw - ext4 /dev/vdc rw,commit=30",
+		)
+		// Populate a process with many unrelated fds so the shared step cap is
+		// exhausted without scanning all descriptors or re-scanning on mount 2.
+		pidDir := filepath.Join(h.env.procRoot, "6001")
+		if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for fd := range 32 {
+			if err := os.Symlink("/dev/null", filepath.Join(pidDir, "fd", strconv.Itoa(fd))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.freezes = nil
+		h.env.unmount = func(_ string, flags int) error {
+			if flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		wantDiag := []string{
+			"/mnt/two:proc_scan_budget_exceeded",
+			"/mnt/one:proc_scan_budget_exceeded",
+		}
+		if len(h.freezes) != 2 || !slices.Equal(out.BusyMountDiagnostics, wantDiag) {
+			t.Fatalf("unexpected budget-exceeded result: freezes=%v diag=%v out=%+v", h.freezes, out.BusyMountDiagnostics, out)
+		}
+		h.service.Close()
+	})
 }

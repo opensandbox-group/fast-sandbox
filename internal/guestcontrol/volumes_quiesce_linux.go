@@ -525,9 +525,9 @@ func (v *volumeState) syncOneWritableLocked(k, devBase string, h *volumeHandle, 
 func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) (map[string]bool, map[string]bool, []string, []error) {
 	var (
 		errs          []error
-		busyDiag      busyDiagCollector
 		retryDeadline time.Time
 	)
+	busyDiag := newBusyDiagCollector(v.env.busyDiagScanTimeout, v.env.busyDiagScanSteps)
 	frozenBusy := make(map[string]bool)
 	for devBase, h := range byDev {
 		if h != nil && !h.readOnly && h.busyDetached {
