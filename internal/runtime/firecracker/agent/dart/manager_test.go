@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func helperScript(t *testing.T, behavior string) string {
 	body := "#!/bin/sh\n"
 	switch behavior {
 	case "sleep":
-		body += "trap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n"
+		body += "trap 'echo stopped; exit 0' TERM INT\necho ready\nwhile true; do sleep 1; done\n"
 	case "exit":
 		body += "exit 7\n"
 	}
@@ -102,7 +103,7 @@ func TestManagerLogsUseComponentFileWithoutRedirectingChildOutput(t *testing.T) 
 
 	childOutput := &safeBuffer{}
 	manager := New(Config{Binary: filepath.Join(t.TempDir(), "missing-dart"), Log: childOutput})
-	_, _, err = manager.start(context.Background())
+	_, err = manager.start(context.Background())
 	require.Error(t, err)
 	require.Empty(t, childOutput.String())
 
@@ -111,7 +112,7 @@ func TestManagerLogsUseComponentFileWithoutRedirectingChildOutput(t *testing.T) 
 	manager = New(Config{Binary: binary, Log: childOutput})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, waitCh, err := manager.start(ctx)
+	waitCh, err := manager.start(ctx)
 	require.NoError(t, err)
 	require.NoError(t, <-waitCh)
 	require.Contains(t, childOutput.String(), "child stdout\n")
@@ -158,9 +159,10 @@ func TestManagerGracefulStopOnCancel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- manager.Run(ctx) }()
 
-	require.Eventually(t, func() bool { return manager.StartCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Contains(log.String(), "ready") }, 5*time.Second, 10*time.Millisecond)
 	cancel()
 	require.NoError(t, <-done, "Run must stop the child and return on cancel")
+	require.Contains(t, log.String(), "stopped", "the child must get to handle SIGTERM")
 }
 
 func TestManagerHealthTracksAdminPlane(t *testing.T) {

@@ -69,8 +69,8 @@ func main() {
 // run assembles the agent. It returns an error when the agent cannot serve.
 // Deferred cleanup (server stop, lease state close) runs only on a normal
 // return — the error path exits via os.Exit(1) in main after a klog.Flush.
-// The dart child (dart mode) stops when its Run goroutine observes the
-// signal context canceled (SIGTERM/SIGINT), not via defer.
+// The dart child (dart mode) stops only after the server has drained, because
+// pulls in flight still read through it.
 func run() error {
 	shutdownTracing, err := observability.Configure(context.Background(), "firecracker-runtime")
 	if err != nil {
@@ -195,10 +195,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	if dartManager != nil {
+		dartCtx, stopDart := context.WithCancel(context.Background())
+		dartDone := make(chan struct{})
 		go func() {
-			if err := dartManager.Run(ctx); err != nil {
+			defer close(dartDone)
+			if err := dartManager.Run(dartCtx); err != nil {
 				klog.ErrorS(err, "P2P supervisor stopped with an error")
 			}
+		}()
+		defer func() {
+			stopDart()
+			<-dartDone
 		}()
 	}
 	for _, prober := range gatewayProbers {

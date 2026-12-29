@@ -156,7 +156,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // cancellation is a clean stop; Run documents returning nil
 		}
-		cmd, waitCh, err := m.start(ctx)
+		waitCh, err := m.start(ctx)
 		if err != nil {
 			// The binary is missing or not executable: retrying in a loop
 			// would only spin, but a container restart (image fix) should
@@ -166,7 +166,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		m.runProbes(ctx, cmd, waitCh)
+		m.runProbes(ctx, waitCh)
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // cancellation is a clean stop; Run documents returning nil
 		}
@@ -188,15 +188,18 @@ func (w *lockedWriter) Write(payload []byte) (int, error) {
 	return w.writer.Write(payload)
 }
 
-// start spawns the child and returns its process and a channel that yields
-// the Wait error once it exits.
-func (m *Manager) start(ctx context.Context) (*exec.Cmd, <-chan error, error) {
+// start spawns the child and returns a channel that yields the Wait error
+// once it exits. Canceling ctx sends SIGTERM, then SIGKILL after
+// gracefulStopTimeout.
+func (m *Manager) start(ctx context.Context) (<-chan error, error) {
 	command := exec.CommandContext(ctx, m.config.Binary, m.Args()...)
+	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
+	command.WaitDelay = gracefulStopTimeout
 	command.Stdout = &lockedWriter{writer: m.log, mu: &m.logMu}
 	command.Stderr = &lockedWriter{writer: m.log, mu: &m.logMu}
 	if err := command.Start(); err != nil {
 		klog.ErrorS(err, "DART start failed")
-		return nil, nil, err
+		return nil, err
 	}
 	m.mu.Lock()
 	m.startCount++
@@ -205,20 +208,20 @@ func (m *Manager) start(ctx context.Context) (*exec.Cmd, <-chan error, error) {
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- command.Wait() }()
 	klog.InfoS("DART started", "pid", command.Process.Pid, "args", m.Args())
-	return command, waitCh, nil
+	return waitCh, nil
 }
 
 // runProbes loops the admin health probe while the child is alive; it
-// returns when the child exits or the context is canceled. On context
-// cancellation the child is stopped gracefully (SIGTERM, bounded wait).
-func (m *Manager) runProbes(ctx context.Context, cmd *exec.Cmd, waitCh <-chan error) {
+// returns once the child has exited, including after ctx is canceled.
+func (m *Manager) runProbes(ctx context.Context, waitCh <-chan error) {
 	ticker := time.NewTicker(healthProbeInterval)
 	defer ticker.Stop()
 	for {
 		m.probe()
 		select {
 		case <-ctx.Done():
-			m.stop(cmd, waitCh)
+			klog.InfoS("DART stopping")
+			<-waitCh
 			return
 		case <-ticker.C:
 		case err := <-waitCh:
@@ -228,21 +231,6 @@ func (m *Manager) runProbes(ctx context.Context, cmd *exec.Cmd, waitCh <-chan er
 			}
 			return
 		}
-	}
-}
-
-// stop terminates the child: SIGTERM first, then a bounded wait, then SIGKILL.
-func (m *Manager) stop(cmd *exec.Cmd, waitCh <-chan error) {
-	if cmd.Process == nil {
-		return
-	}
-	klog.InfoS("DART stopping", "pid", cmd.Process.Pid)
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-waitCh:
-	case <-time.After(gracefulStopTimeout):
-		_ = cmd.Process.Kill()
-		<-waitCh
 	}
 }
 
