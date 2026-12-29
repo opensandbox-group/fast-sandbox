@@ -19,18 +19,26 @@ import (
 )
 
 const (
-	volumeStagingBase        = "/.fast/volumes"
-	defaultDevDir            = "/dev"
-	bootMountsReadyPath      = "/run/fsb-boot-mounts.ready"
-	bootVolInitFlag          = "fsb.vol_init=1"
-	ext4FSType               = "ext4"
-	defaultVolumeFreezeLease = 15 * time.Second
-	maxVolumeFreezeLease     = time.Minute
-	defaultMountBudget       = mountVolumesRequestDeadline - 2*time.Second
-	defaultThawRetryInterval = 500 * time.Millisecond
-	pciRescanTimeout         = 3 * time.Second
-	pciRescanInterval        = 25 * time.Millisecond
-	maxE2fsckOutputBytes     = 4096
+	volumeStagingBase                = "/.fast/volumes"
+	defaultDevDir                    = "/dev"
+	bootMountsReadyPath              = "/run/fsb-boot-mounts.ready"
+	bootVolInitFlag                  = "fsb.vol_init=1"
+	ext4FSType                       = "ext4"
+	defaultVolumeFreezeLease         = 15 * time.Second
+	maxVolumeFreezeLease             = time.Minute
+	defaultMountBudget               = mountVolumesRequestDeadline - 2*time.Second
+	defaultThawRetryInterval         = 500 * time.Millisecond
+	defaultUnmountBusyRetryTimeout   = 250 * time.Millisecond
+	defaultUnmountBusyRetryInterval  = 10 * time.Millisecond
+	maxUnmountBusyRetryInterval      = 80 * time.Millisecond
+	maxBusyMountDiagnostics          = 8
+	maxBusyMountDiagnosticEntryBytes = 256
+	maxBusyMountDiagnosticTotalBytes = 2048
+	defaultBusyDiagScanTimeout       = 100 * time.Millisecond
+	defaultBusyDiagScanSteps         = 4096
+	pciRescanTimeout                 = 3 * time.Second
+	pciRescanInterval                = 25 * time.Millisecond
+	maxE2fsckOutputBytes             = 4096
 )
 
 type volumeEnv struct {
@@ -39,6 +47,9 @@ type volumeEnv struct {
 	e2fsckPaths                                                  []string
 	selfPID                                                      int
 	pollTimeout, pollInterval, mountBudget, thawRetryInterval    time.Duration
+	unmountBusyRetryTimeout, unmountBusyRetryInterval            time.Duration
+	busyDiagScanTimeout                                          time.Duration
+	busyDiagScanSteps                                            int
 
 	mount         func(src, target, fstype string, flags uintptr, data string) error
 	unmount       func(target string, flags int) error
@@ -58,35 +69,39 @@ type volumeEnv struct {
 
 func defaultVolumeEnv() volumeEnv {
 	return volumeEnv{
-		guestRoot:         "/",
-		stagingBase:       volumeStagingBase,
-		procRoot:          "/proc",
-		cmdlinePath:       "/proc/cmdline",
-		bootReadyPath:     bootMountsReadyPath,
-		pciRescanPath:     "/sys/bus/pci/rescan",
-		sysBlockDir:       "/sys/block",
-		devDir:            defaultDevDir,
-		mountInfoPath:     "/proc/self/mountinfo",
-		e2fsckPaths:       []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"},
-		selfPID:           os.Getpid(),
-		pollTimeout:       pciRescanTimeout,
-		pollInterval:      pciRescanInterval,
-		mountBudget:       defaultMountBudget,
-		thawRetryInterval: defaultThawRetryInterval,
-		mount:             unix.Mount,
-		unmount:           unix.Unmount,
-		openTree:          unix.OpenTree,
-		setAttr:           unix.MountSetattr,
-		moveMount:         unix.MoveMount,
-		mknod:             unix.Mknod,
-		openDirFD:         func(dir string) (int, error) { return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) },
-		closeFD:           unix.Close,
-		syncFS:            unix.Syncfs,
-		ioctlInt:          unix.IoctlSetInt,
-		readFDPath:        func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
-		readMountUUID:     readMountedFSUUID,
-		devMajorMinor:     blockDevMajorMinor,
-		fdMajorMinor:      fdDevMajorMinor,
+		guestRoot:                "/",
+		stagingBase:              volumeStagingBase,
+		procRoot:                 "/proc",
+		cmdlinePath:              "/proc/cmdline",
+		bootReadyPath:            bootMountsReadyPath,
+		pciRescanPath:            "/sys/bus/pci/rescan",
+		sysBlockDir:              "/sys/block",
+		devDir:                   defaultDevDir,
+		mountInfoPath:            "/proc/self/mountinfo",
+		e2fsckPaths:              []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"},
+		selfPID:                  os.Getpid(),
+		pollTimeout:              pciRescanTimeout,
+		pollInterval:             pciRescanInterval,
+		mountBudget:              defaultMountBudget,
+		thawRetryInterval:        defaultThawRetryInterval,
+		unmountBusyRetryTimeout:  defaultUnmountBusyRetryTimeout,
+		unmountBusyRetryInterval: defaultUnmountBusyRetryInterval,
+		busyDiagScanTimeout:      defaultBusyDiagScanTimeout,
+		busyDiagScanSteps:        defaultBusyDiagScanSteps,
+		mount:                    unix.Mount,
+		unmount:                  unix.Unmount,
+		openTree:                 unix.OpenTree,
+		setAttr:                  unix.MountSetattr,
+		moveMount:                unix.MoveMount,
+		mknod:                    unix.Mknod,
+		openDirFD:                func(dir string) (int, error) { return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) },
+		closeFD:                  unix.Close,
+		syncFS:                   unix.Syncfs,
+		ioctlInt:                 unix.IoctlSetInt,
+		readFDPath:               func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
+		readMountUUID:            readMountedFSUUID,
+		devMajorMinor:            blockDevMajorMinor,
+		fdMajorMinor:             fdDevMajorMinor,
 	}
 }
 

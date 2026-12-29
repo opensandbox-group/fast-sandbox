@@ -58,6 +58,7 @@ const (
 type VolumeQuiesceResult struct {
 	NeedsRecoveryVolumes   []string
 	VolumeRecoveryRequired bool
+	BusyMountDiagnostics   []string
 }
 
 // Request is a single-line JSON record on a stream authenticated as the host.
@@ -99,6 +100,9 @@ type Response struct {
 	// to FIFREEZE + MNT_DETACH without a resolved fsUuid, requiring all attached
 	// RWO volumes to be flagged for recovery.
 	VolumeRecoveryRequired bool `json:"volumeRecoveryRequired,omitempty"`
+	// BusyMountDiagnostics lists bounded best-effort guest process/mount holder
+	// summaries for writable mounts that remained EBUSY after retries.
+	BusyMountDiagnostics []string `json:"busyMountDiagnostics,omitempty"`
 }
 
 // Service binds each generation to a unique operation ID.
@@ -200,6 +204,7 @@ func (s *Service) Handle(r Request) Response {
 		res, err := s.handleQuiesceVolumes(r)
 		out.NeedsRecoveryVolumes = res.NeedsRecoveryVolumes
 		out.VolumeRecoveryRequired = res.VolumeRecoveryRequired
+		out.BusyMountDiagnostics = res.BusyMountDiagnostics
 		if err != nil {
 			return fail(err.Error())
 		}

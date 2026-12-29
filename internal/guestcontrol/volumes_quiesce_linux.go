@@ -406,13 +406,14 @@ func (v *volumeState) unmountVolumes() (VolumeQuiesceResult, error) {
 	v.freezeOwner = ""
 	byDev, thawFailedDevs, errs := v.syncWritableLocked()
 	mounts, occludedDevs, occluded := planTier2Unmounts(parseMountInfo(raw))
-	frozenBusy, failedDevs, detachErrs := v.detachTier2MountsLocked(mounts, byDev, thawFailedDevs)
+	frozenBusy, failedDevs, busyDiag, detachErrs := v.detachTier2MountsLocked(mounts, byDev, thawFailedDevs)
 	errs = append(errs, detachErrs...)
 	errs = append(errs, occluded...)
 	for devBase := range occludedDevs {
 		failedDevs[devBase] = true
 	}
 	res := collectRecoveryResult(frozenBusy, thawFailedDevs, byDev)
+	res.BusyMountDiagnostics = busyDiag
 	for k, h := range v.fds {
 		devBase := filepath.Base(h.devPath)
 		// Retain open descriptors for any failed, lazy-detached, or still-frozen
@@ -521,8 +522,12 @@ func (v *volumeState) syncOneWritableLocked(k, devBase string, h *volumeHandle, 
 	return nil
 }
 
-func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) (map[string]bool, map[string]bool, []error) {
-	var errs []error
+func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) (map[string]bool, map[string]bool, []string, []error) {
+	var (
+		errs          []error
+		retryDeadline time.Time
+	)
+	busyDiag := newBusyDiagCollector(v.env.busyDiagScanTimeout, v.env.busyDiagScanSteps)
 	frozenBusy := make(map[string]bool)
 	for devBase, h := range byDev {
 		if h != nil && !h.readOnly && h.busyDetached {
@@ -542,7 +547,7 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 			}
 			continue
 		}
-		err := v.env.unmount(target, 0)
+		err := v.unmountWithBusyRetryLocked(target, &retryDeadline)
 		if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			continue
 		}
@@ -551,24 +556,77 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 			errs = append(errs, fmt.Errorf("unmount %s: %w", m.mountPoint, err))
 			continue
 		}
-		if !frozenBusy[devBase] {
-			froze, fErr := v.freezeBusyLocked(byDev, devBase, m, target)
-			if froze {
-				frozenBusy[devBase] = true
-			}
-			if fErr != nil {
-				failedDevs[devBase] = true
-				errs = append(errs, fErr)
-				if !froze {
-					continue
-				}
-			}
+		errs = append(errs, v.handleBusyTier2MountLocked(m, target, devBase, byDev, frozenBusy, failedDevs, &busyDiag)...)
+	}
+	return frozenBusy, failedDevs, busyDiag.entries, errs
+}
+
+func (v *volumeState) handleBusyTier2MountLocked(
+	m mountInfoEntry,
+	target, devBase string,
+	byDev map[string]*volumeHandle,
+	frozenBusy, failedDevs map[string]bool,
+	busyDiag *busyDiagCollector,
+) []error {
+	var errs []error
+	if !isMountReadOnly(m, byDev[devBase]) {
+		busyDiag.appendForMount(v.env.procRoot, m.mountPoint, v.env.selfPID)
+	}
+	if !frozenBusy[devBase] {
+		froze, fErr := v.freezeBusyLocked(byDev, devBase, m, target)
+		if froze {
+			frozenBusy[devBase] = true
 		}
-		if err := v.lazyDetachMountLocked("busy", m, target, devBase, byDev, failedDevs); err != nil {
-			errs = append(errs, err)
+		if fErr != nil {
+			failedDevs[devBase] = true
+			errs = append(errs, fErr)
+			if !froze {
+				return errs
+			}
 		}
 	}
-	return frozenBusy, failedDevs, errs
+	if err := v.lazyDetachMountLocked("busy", m, target, devBase, byDev, failedDevs); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+func isMountReadOnly(m mountInfoEntry, h *volumeHandle) bool {
+	if h != nil {
+		return h.readOnly
+	}
+	return hasMountOpt(m.superOpts, "ro")
+}
+
+// unmountWithBusyRetryLocked absorbs brief post-command EBUSY windows before
+// escalating to FIFREEZE + MNT_DETACH and flagging RWO recovery. A single
+// shared deadline caps total retry latency across all mounts in one quiesce.
+func (v *volumeState) unmountWithBusyRetryLocked(target string, sharedDeadline *time.Time) error {
+	err := v.env.unmount(target, 0)
+	if !errors.Is(err, unix.EBUSY) || v.env.unmountBusyRetryTimeout <= 0 {
+		return err
+	}
+	if sharedDeadline.IsZero() {
+		*sharedDeadline = time.Now().Add(v.env.unmountBusyRetryTimeout)
+	}
+	interval := v.env.unmountBusyRetryInterval
+	if interval <= 0 {
+		interval = defaultUnmountBusyRetryInterval
+	}
+	maxInterval := max(interval, maxUnmountBusyRetryInterval)
+	for {
+		remaining := time.Until(*sharedDeadline)
+		if remaining <= 0 {
+			return err
+		}
+		sleep := min(interval, remaining)
+		time.Sleep(sleep)
+		err = v.env.unmount(target, 0)
+		if !errors.Is(err, unix.EBUSY) {
+			return err
+		}
+		interval = min(interval*2, maxInterval)
+	}
 }
 
 func (v *volumeState) lazyDetachMountLocked(label string, m mountInfoEntry, target, devBase string, byDev map[string]*volumeHandle, failedDevs map[string]bool) error {
