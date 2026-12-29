@@ -829,8 +829,9 @@ func (o *Orchestrator) ObserveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 }
 
 // DefaultDeleteWaitMillis bounds how long DeleteRuntimeAndWait asks Fastlet to
-// await synchronous teardown before returning so normal deletions finish in one
-// RPC instead of falling back to a 1s DeletionPollInterval requeue.
+// await synchronous teardown before returning so volume-bearing deletions can
+// release CleanupFinalizer and RWO volume claims in one reconcile pass instead
+// of falling back to a 1s DeletionPollInterval requeue.
 const DefaultDeleteWaitMillis int64 = 350
 
 func (o *Orchestrator) DeleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {

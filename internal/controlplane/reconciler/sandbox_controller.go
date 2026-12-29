@@ -1541,6 +1541,10 @@ func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Con
 	return done, err
 }
 
+func sandboxNeedsSyncDeleteWait(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && len(sandbox.Spec.Volumes) > 0
+}
+
 func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
@@ -1550,8 +1554,13 @@ func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Con
 	)
 	if releasePaused {
 		released, err = orchestrator.DeletePausedRuntime(ctx, sandbox)
-	} else {
+	} else if sandboxNeedsSyncDeleteWait(sandbox) {
+		// Wait synchronously only when CleanupFinalizer removal gates volume
+		// claim release or unassigned volume cleanup; non-volume Sandboxes use
+		// non-blocking DeleteRuntime so reconciler workers fan out bulk drains.
 		released, err = orchestrator.DeleteRuntimeAndWait(ctx, sandbox)
+	} else {
+		err = orchestrator.DeleteRuntime(ctx, sandbox)
 	}
 	if err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
