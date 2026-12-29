@@ -1685,3 +1685,56 @@ func TestCreateSandboxRejectsVolumesBeforeSideEffects(t *testing.T) {
 	require.Zero(t, rt.ensureCalls)
 	require.Zero(t, resp.Admission.Used)
 }
+
+type blockingDeleteRuntime struct {
+	*admissionRuntime
+	block <-chan struct{}
+}
+
+func (r *blockingDeleteRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if r.block != nil {
+		<-r.block
+	}
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
+}
+
+func TestDeleteSandboxWaitMillisReportsRuntimeReleased(t *testing.T) {
+	t.Run("fast delete completes within WaitMillis and reports RuntimeReleased", func(t *testing.T) {
+		rt := newAdmissionRuntime()
+		mgr := newAdmissionManager(t, rt, 1)
+		req := ensureRequest("sandbox-fast-del", 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		delResp, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{
+			Identity:   req.Identity,
+			WaitMillis: 350,
+		})
+		require.NoError(t, err)
+		require.True(t, delResp.RuntimeReleased)
+		require.Zero(t, delResp.Admission.Used)
+	})
+
+	t.Run("slow delete returns RuntimeReleased=false when WaitMillis expires", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		rt := &blockingDeleteRuntime{admissionRuntime: newAdmissionRuntime(), block: releaseCh}
+		mgr := newAdmissionManager(t, rt, 1)
+		req := ensureRequest("sandbox-slow-del", 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		delResp, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{
+			Identity:   req.Identity,
+			WaitMillis: 25,
+		})
+		require.NoError(t, err)
+		require.False(t, delResp.RuntimeReleased)
+		require.Equal(t, 1, delResp.Admission.Used)
+
+		close(releaseCh)
+		require.Eventually(t, func() bool {
+			_, inspectErr := mgr.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: req.Identity})
+			return inspectErr != nil
+		}, time.Second, 5*time.Millisecond)
+	})
+}

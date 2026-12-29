@@ -1084,13 +1084,22 @@ func TestSyncPauseAndMarkMountedRevalidateFenceUnderControlLock(t *testing.T) {
 		store := newTestStore(t, mountPath, nil)
 		defer func() { require.NoError(t, store.Close()) }()
 
-		owner := testIdentity("mm-uid")
-		_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		// Seed NeedsRecovery=true so MarkMounted takes the recovery-clearing path.
+		seeder := testIdentity("mm-seeder")
+		_, err := store.Prepare(ctx, seeder, volumecontract.VolumeRequest{
 			ClaimName:         "mm-race-vol",
 			SizeBytes:         4 << 20,
 			CreateIfNotExists: true,
 		})
 		require.NoError(t, err)
+		require.NoError(t, store.Release(ctx, seeder, "mm-race-vol", volumecontract.ReleaseOptions{NeedsRecovery: true}))
+
+		owner := testIdentity("mm-uid")
+		prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName: "mm-race-vol",
+		})
+		require.NoError(t, err)
+		require.True(t, prep.NeedsRecovery)
 
 		ctlPath := store.Layout().ClaimLeaseCtlLockPath("default", "mm-race-vol")
 		ctlHold, err := store.Locker().Lock(ctx, ctlPath, LockExclusive)
@@ -1118,6 +1127,34 @@ func TestSyncPauseAndMarkMountedRevalidateFenceUnderControlLock(t *testing.T) {
 		after, err := ReadMeta(metaPath)
 		require.NoError(t, err)
 		assert.True(t, after.NeedsRecovery, "late MarkMounted must not clear NeedsRecovery after Release")
+	})
+
+	t.Run("clean RWO MarkMounted fast-path skips control lock", func(t *testing.T) {
+		mountPath := t.TempDir()
+		store := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, store.Close()) }()
+
+		owner := testIdentity("mm-fast-uid")
+		prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "mm-fast-vol",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		require.False(t, prep.NeedsRecovery)
+
+		// Hold an exclusive lock on .ctl.lock: clean RWO MarkMounted must return
+		// immediately without acquiring .ctl.lock or reading meta.json.
+		ctlPath := store.Layout().ClaimLeaseCtlLockPath("default", "mm-fast-vol")
+		ctlHold, err := store.Locker().Lock(ctx, ctlPath, LockExclusive)
+		require.NoError(t, err)
+		defer func() { _ = ctlHold.Unlock() }()
+
+		fastCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		require.NoError(t, store.MarkMounted(fastCtx, owner, "mm-fast-vol"))
+		_ = ctlHold.Unlock()
+		require.NoError(t, store.Release(ctx, owner, "mm-fast-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
 	})
 }
 
@@ -1728,4 +1765,55 @@ func TestConcurrentROXCreateIfNotExistsProvisionsSingleClaim(t *testing.T) {
 	for i := range workers {
 		require.NoError(t, stores[i%len(stores)].Release(ctx, owners[i], "rox-lazy-create", volumecontract.ReleaseOptions{}))
 	}
+}
+
+func TestAutoDeleteAndWarmPrepareEpochProgression(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	// Auto-delete release with NeedsRecovery=true must remove the claim cleanly without stranding staging directories.
+	ephemeralOwner := testIdentity("auto-del-uid")
+	prepEphemeral, err := store.Prepare(ctx, ephemeralOwner, volumecontract.VolumeRequest{
+		ClaimName:           "ephemeral-rwo",
+		SizeBytes:           4 << 20,
+		CreateIfNotExists:   true,
+		DeleteOnTermination: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), prepEphemeral.VolumeEpoch)
+	require.NoError(t, store.MarkMounted(ctx, ephemeralOwner, "ephemeral-rwo"))
+	require.NoError(t, store.Release(ctx, ephemeralOwner, "ephemeral-rwo", volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+		NeedsRecovery:       true,
+	}))
+	entries, err := os.ReadDir(store.Layout().NamespaceDir("default"))
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+
+	// Persistent RWO warm reattach must advance VolumeEpoch atomically while keeping NeedsRecovery=false after clean unmount.
+	owner1 := testIdentity("warm-uid-1")
+	prep1, err := store.Prepare(ctx, owner1, volumecontract.VolumeRequest{
+		ClaimName:         "persistent-rwo",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), prep1.VolumeEpoch)
+	require.False(t, prep1.NeedsRecovery)
+	require.NoError(t, store.MarkMounted(ctx, owner1, "persistent-rwo"))
+	require.NoError(t, store.Release(ctx, owner1, "persistent-rwo", volumecontract.ReleaseOptions{}))
+
+	owner2 := testIdentity("warm-uid-2")
+	prep2, err := store.Prepare(ctx, owner2, volumecontract.VolumeRequest{
+		ClaimName: "persistent-rwo",
+		SizeBytes: 4 << 20,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), prep2.VolumeEpoch)
+	assert.Equal(t, prep1.FSUUID, prep2.FSUUID)
+	assert.False(t, prep2.NeedsRecovery)
+	require.NoError(t, store.MarkMounted(ctx, owner2, "persistent-rwo"))
+	require.NoError(t, store.Release(ctx, owner2, "persistent-rwo", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
 }

@@ -377,6 +377,7 @@ type VMMVolumeValidator interface {
 type VolumeQuiesceResult struct {
 	NeedsRecoveryFSUUIDs []string
 	AllRWONeedRecovery   bool
+	BusyMountDiagnostics []string
 }
 
 // VMMVolumeQuiescer is the optional engine extension that flushes and unmounts

@@ -599,6 +599,10 @@ type DeleteSandboxRequest struct {
 	// completes asynchronously in the background. Older Fastlets ignore this
 	// field and return RuntimeReleased=false, falling back to RuntimeGone polling.
 	ReleasePaused bool `json:"releasePaused,omitempty"`
+	// WaitMillis asks Fastlet to await asynchronous runtime teardown for up to
+	// the specified bounded duration (in milliseconds) before returning,
+	// setting RuntimeReleased=true when teardown finishes cleanly within budget.
+	WaitMillis int64 `json:"waitMillis,omitempty"`
 }
 
 type DeleteSandboxResponse struct {

@@ -70,6 +70,7 @@ const (
 type VolumeQuiesceResult struct {
 	NeedsRecoveryVolumes   []string
 	VolumeRecoveryRequired bool
+	BusyMountDiagnostics   []string
 }
 
 // PauseOptimizeOptions configures per-step timeout budgets (in milliseconds)
@@ -143,14 +144,17 @@ type Response struct {
 	// VolumeRecoveryRequired reports that at least one writable volume fell back
 	// to FIFREEZE + MNT_DETACH without a resolved fsUuid, requiring all attached
 	// RWO volumes to be flagged for recovery.
-	VolumeRecoveryRequired bool                 `json:"volumeRecoveryRequired,omitempty"`
-	SupportedMethods       []string             `json:"supportedMethods,omitempty"`
-	MemoryBefore           *GuestMemoryStats    `json:"memoryBefore,omitempty"`
-	MemoryAfter            *GuestMemoryStats    `json:"memoryAfter,omitempty"`
-	WorkloadsFrozen        bool                 `json:"workloadsFrozen,omitempty"`
-	FrozenCgroup           string               `json:"frozenCgroup,omitempty"`
-	FPRFlushed             bool                 `json:"fprFlushed,omitempty"`
-	OptimizeSteps          []OptimizeStepResult `json:"optimizeSteps,omitempty"`
+	VolumeRecoveryRequired bool `json:"volumeRecoveryRequired,omitempty"`
+	// BusyMountDiagnostics lists bounded best-effort guest process/mount holder
+	// summaries for writable mounts that remained EBUSY after retries.
+	BusyMountDiagnostics []string             `json:"busyMountDiagnostics,omitempty"`
+	SupportedMethods     []string             `json:"supportedMethods,omitempty"`
+	MemoryBefore         *GuestMemoryStats    `json:"memoryBefore,omitempty"`
+	MemoryAfter          *GuestMemoryStats    `json:"memoryAfter,omitempty"`
+	WorkloadsFrozen      bool                 `json:"workloadsFrozen,omitempty"`
+	FrozenCgroup         string               `json:"frozenCgroup,omitempty"`
+	FPRFlushed           bool                 `json:"fprFlushed,omitempty"`
+	OptimizeSteps        []OptimizeStepResult `json:"optimizeSteps,omitempty"`
 }
 
 // SupportsMethod reports whether a capabilities response advertises method.
@@ -301,6 +305,7 @@ func (s *Service) handleWithAdmission(r Request, admissionEpoch uint64) Response
 		res, err := s.handleQuiesceVolumes(r)
 		out.NeedsRecoveryVolumes = res.NeedsRecoveryVolumes
 		out.VolumeRecoveryRequired = res.VolumeRecoveryRequired
+		out.BusyMountDiagnostics = res.BusyMountDiagnostics
 		if err != nil {
 			return fail(err.Error())
 		}

@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	volumecontract "fast-sandbox/internal/volume/contract"
@@ -631,15 +634,21 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	return captureErr
 }
 
-func (c *Coordinator) syncPauseVolumes(ctx context.Context, record InstanceRecord) ([]volumecontract.PausedVolumeHandle, error) {
+func (c *Coordinator) syncPauseVolumes(ctx context.Context, record InstanceRecord) (handles []volumecontract.PausedVolumeHandle, retErr error) {
 	if len(record.Volumes) == 0 {
 		return nil, nil
 	}
+	ctx, span := observability.Start(
+		ctx,
+		"fastlet.volume.sync_pause",
+		attribute.Int("fast_sandbox.volume_count", len(record.Volumes)),
+	)
+	defer func() { observability.End(span, retErr) }()
 	if c.volumeDriver == nil {
 		return nil, fmt.Errorf("%w: checkpoint pause of volume-attached sandbox requires a configured VolumeDriver",
 			runtimecontract.ErrRuntimeCapabilityUnavailable)
 	}
-	handles := make([]volumecontract.PausedVolumeHandle, 0, len(record.Volumes))
+	handles = make([]volumecontract.PausedVolumeHandle, 0, len(record.Volumes))
 	for _, att := range record.Volumes {
 		handle, err := c.volumeDriver.SyncPause(ctx, record.Config.Identity, att.ClaimName)
 		if err != nil {

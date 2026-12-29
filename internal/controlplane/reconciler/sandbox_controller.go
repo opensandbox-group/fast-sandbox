@@ -1544,24 +1544,24 @@ func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Con
 func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
+	var (
+		released bool
+		err      error
+	)
 	if releasePaused {
-		released, err := orchestrator.DeletePausedRuntime(ctx, sandbox)
-		if err != nil {
-			if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
-				lost, podErr := r.assignedPodLost(ctx, sandbox)
-				return lost, lost, podErr
-			}
-			return false, false, err
-		}
-		if released {
-			return true, false, nil
-		}
-	} else if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
+		released, err = orchestrator.DeletePausedRuntime(ctx, sandbox)
+	} else {
+		released, err = orchestrator.DeleteRuntimeAndWait(ctx, sandbox)
+	}
+	if err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
 			lost, podErr := r.assignedPodLost(ctx, sandbox)
 			return lost, lost, podErr
 		}
 		return false, false, err
+	}
+	if released {
+		return true, false, nil
 	}
 	gone, inspectErr := orchestrator.RuntimeGone(ctx, sandbox)
 	if gone {
