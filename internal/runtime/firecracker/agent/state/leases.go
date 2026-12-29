@@ -434,7 +434,7 @@ func (s *State) rememberCompleted(id agentprotocol.Identity, op Op, lease *agent
 // trailing partial line (crash mid-append) truncates the log.
 func (s *State) recover() error {
 	intents := make(map[string]journalEntry)
-	truncateLength, err := s.journal.replay(func(entry journalEntry) error {
+	completeLength, tornTail, err := s.journal.replay(func(entry journalEntry) error {
 		if len(entry.Result) == 0 {
 			if entry.RequestID == "" {
 				return nil
@@ -452,11 +452,11 @@ func (s *State) recover() error {
 	if err != nil {
 		return err
 	}
-	if truncateLength > 0 {
+	if tornTail {
 		// A crash-torn journal tail changes which intents replay; recovery
 		// decisions must be auditable.
-		klog.InfoS("recovered agent lease journal; truncating torn tail", "truncateLength", truncateLength)
-		if err := s.journal.truncate(truncateLength); err != nil {
+		klog.InfoS("recovered agent lease journal; truncating torn tail", "truncateLength", completeLength)
+		if err := s.journal.truncate(completeLength); err != nil {
 			return fmt.Errorf("truncate agent journal tail: %w", err)
 		}
 	}
