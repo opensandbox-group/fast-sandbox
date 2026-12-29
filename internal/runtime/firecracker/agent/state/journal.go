@@ -82,20 +82,18 @@ func (j *journal) append(entry journalEntry) error {
 }
 
 // replay reads the log and visits every complete line in order. A trailing
-// line without a newline (a crash mid-append) is reported so the caller can
-// truncate it; a malformed line elsewhere is a genuine corruption and fails
-// the replay.
-func (j *journal) replay(visit func(journalEntry) error) (truncateLength int64, err error) {
+// line without a newline (a crash mid-append) is not visited: tornTail
+// reports it, and completeLength is where the caller truncates the log. A
+// malformed line elsewhere is a genuine corruption and fails the replay.
+func (j *journal) replay(visit func(journalEntry) error) (completeLength int64, tornTail bool, err error) {
 	payload, err := os.ReadFile(j.path)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	complete := payload
 	if len(payload) > 0 && payload[len(payload)-1] != '\n' {
-		// A final segment without a newline: a partial write from a
-		// crash. It is dropped and the log is truncated below.
-		truncateLength = int64(bytes.LastIndexByte(payload, '\n') + 1)
-		complete = payload[:truncateLength]
+		complete = payload[:bytes.LastIndexByte(payload, '\n')+1]
+		tornTail = true
 	}
 	for _, line := range bytes.Split(complete, []byte{'\n'}) {
 		if len(line) == 0 {
@@ -103,13 +101,13 @@ func (j *journal) replay(visit func(journalEntry) error) (truncateLength int64, 
 		}
 		var entry journalEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
-			return 0, fmt.Errorf("agent journal %s: corrupt line: %w", j.path, err)
+			return 0, false, fmt.Errorf("agent journal %s: corrupt line: %w", j.path, err)
 		}
 		if err := visit(entry); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
-	return truncateLength, nil
+	return int64(len(complete)), tornTail, nil
 }
 
 // truncate resizes the log to length, dropping a trailing partial line.

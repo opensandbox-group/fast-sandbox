@@ -108,8 +108,10 @@ type SandboxManager struct {
 	routePublisher   RoutePublisher
 	dataPlaneWorkers map[string]dataPlaneWorker
 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
-	// one Sandbox concurrently.
+	// one Sandbox concurrently; deleteDone signals completion of the active
+	// worker pass (including any coalesced retry).
 	deleteWorkers        map[string]*SandboxMetadata
+	deleteDone           map[string]chan struct{}
 	deleteRetryRequested map[string]*SandboxMetadata
 	// releasePausedDeletes remembers SandboxMetadata entries whose deletion was
 	// requested with ReleasePaused=true so transient route/stop retries stay on
@@ -240,6 +242,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		routePublisher:         config.RoutePublisher,
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
 		deleteWorkers:          make(map[string]*SandboxMetadata),
+		deleteDone:             make(map[string]chan struct{}),
 		deleteRetryRequested:   make(map[string]*SandboxMetadata),
 		releasePausedDeletes:   make(map[string]*SandboxMetadata),
 		reaping:                make(map[string]*reapingEntry),
@@ -473,36 +476,52 @@ func (m *SandboxManager) retryFailedDeletion(meta SandboxMetadata) {
 }
 
 func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expected *SandboxMetadata) {
-	const gracefulTimeout = 10 * time.Second
+	_ = m.startOrJoinAsyncDelete(ctx, sandboxID, expected)
+}
+
+func (m *SandboxManager) startOrJoinAsyncDelete(ctx context.Context, sandboxID string, expected *SandboxMetadata) <-chan struct{} {
+	if expected == nil {
+		return nil
+	}
 	m.mu.Lock()
 	if m.sandboxes[sandboxID] != expected {
 		m.mu.Unlock()
-		return
+		return nil
 	}
 	if m.deleteWorkers[sandboxID] == expected {
 		m.deleteRetryRequested[sandboxID] = expected
+		done := m.deleteDone[sandboxID]
 		m.mu.Unlock()
-		return
+		return done
 	}
 	if m.releasePausedDeletes[sandboxID] == expected && m.caps.AsyncReaper != nil {
 		m.mu.Unlock()
 		if _, handled, _ := m.tryReleasePausedSync(ctx, sandboxID, expected, false); handled {
-			return
+			return nil
 		}
 		m.mu.Lock()
 		if m.sandboxes[sandboxID] != expected {
 			m.mu.Unlock()
-			return
+			return nil
 		}
 		if m.deleteWorkers[sandboxID] == expected {
 			m.deleteRetryRequested[sandboxID] = expected
+			done := m.deleteDone[sandboxID]
 			m.mu.Unlock()
-			return
+			return done
 		}
 	}
+	done := make(chan struct{})
 	m.deleteWorkers[sandboxID] = expected
+	m.deleteDone[sandboxID] = done
 	delete(m.deleteRetryRequested, sandboxID)
 	m.mu.Unlock()
+	go m.runAsyncDeleteWorker(ctx, sandboxID, expected, done)
+	return done
+}
+
+func (m *SandboxManager) runAsyncDeleteWorker(ctx context.Context, sandboxID string, expected *SandboxMetadata, done chan struct{}) {
+	const gracefulTimeout = 10 * time.Second
 	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), gracefulTimeout+5*time.Second)
 	defer cancel()
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(expected.Config.Identity))
@@ -511,16 +530,24 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 	defer func() {
 		observability.End(span, deleteErr)
 		m.mu.Lock()
-		if m.deleteWorkers[sandboxID] == expected {
-			delete(m.deleteWorkers, sandboxID)
-		}
 		retry := m.deleteRetryRequested[sandboxID] == expected && m.sandboxes[sandboxID] == expected
 		if m.deleteRetryRequested[sandboxID] == expected {
 			delete(m.deleteRetryRequested, sandboxID)
 		}
+		if !retry {
+			if m.deleteWorkers[sandboxID] == expected {
+				delete(m.deleteWorkers, sandboxID)
+			}
+			if done != nil && m.deleteDone[sandboxID] == done {
+				delete(m.deleteDone, sandboxID)
+			}
+			if done != nil {
+				close(done)
+			}
+		}
 		m.mu.Unlock()
 		if retry {
-			go m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected)
+			go m.runAsyncDeleteWorker(observability.DetachRequest(ctx), sandboxID, expected, done)
 		}
 	}()
 	if routeErr := m.removeRoute(ctx, expected); routeErr != nil {

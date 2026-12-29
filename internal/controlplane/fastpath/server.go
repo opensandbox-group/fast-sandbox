@@ -1773,7 +1773,9 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		if err != nil {
 			return status.Errorf(codes.InvalidArgument, "invalid reset_revision: %v", err)
 		}
-		sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		if current := sandbox.Spec.ResetRevision; current == nil || parsed.After(current.Time) {
+			sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		}
 	case *fastpathv2.UpdateSandboxRequest_FailurePolicy:
 		if value.FailurePolicy != fastpathv2.FailurePolicy_MANUAL && value.FailurePolicy != fastpathv2.FailurePolicy_AUTO_RECREATE {
 			return status.Error(codes.InvalidArgument, "failure_policy is invalid")
@@ -2048,6 +2050,7 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 		return response, nil //nolint:nilerr // diagnostics endpoint reports the error in the response instead of failing the call
 	}
 	if envelope == nil {
+		response.Sandbox = s.sandboxInfoFromCRD(&sandbox)
 		response.AssignmentState, response.FastletError = "unassigned", "Sandbox has no durable assignment"
 		return response, nil
 	}

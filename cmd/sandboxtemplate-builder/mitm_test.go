@@ -355,10 +355,10 @@ func TestMITMCAReadinessGateBehavior(t *testing.T) {
 		wantFailure bool
 	}{
 		{name: "debian installed", tool: "update-ca-certificates", anchor: certPEM, bundle: append([]byte("root\n"), certPEM...), wantLog: "mitm CA verified in system trust store (update-ca-certificates)"},
-		{name: "debian missing anchor", tool: "update-ca-certificates", bundle: certPEM, wantFailure: true},
-		{name: "debian missing from bundle", tool: "update-ca-certificates", anchor: certPEM, bundle: otherPEM, wantFailure: true},
+		{name: "debian missing anchor", tool: "update-ca-certificates", bundle: certPEM, wantLog: "mitm_ca_gate: debian anchor missing or empty", wantFailure: true},
+		{name: "debian missing from bundle", tool: "update-ca-certificates", anchor: certPEM, bundle: otherPEM, wantLog: "mitm_ca_gate: baked CA line absent from", wantFailure: true},
 		{name: "rhel installed", tool: "update-ca-trust", anchor: certPEM, bundle: append([]byte("root\n"), certPEM...), wantLog: "mitm CA verified in system trust store (update-ca-trust)"},
-		{name: "rhel missing from bundle", tool: "update-ca-trust", anchor: certPEM, bundle: otherPEM, wantFailure: true},
+		{name: "rhel missing from bundle", tool: "update-ca-trust", anchor: certPEM, bundle: otherPEM, wantLog: "mitm_ca_gate: baked CA line absent from", wantFailure: true},
 		{name: "minimal image without trust tooling", tool: "", wantLog: "mitm CA trust-store check skipped (no update-ca-certificates or update-ca-trust)"},
 	}
 
@@ -432,6 +432,9 @@ func TestMITMCAReadinessGateBehavior(t *testing.T) {
 				}
 				if !strings.Contains(string(out), "SANDBOX_STARTUP_FAILED mitm_ca_not_installed") {
 					t.Fatalf("expected mitm_ca_not_installed marker, got:\n%s", out)
+				}
+				if test.wantLog != "" && !strings.Contains(string(out), test.wantLog) {
+					t.Fatalf("expected diagnostic log %q, got:\n%s", test.wantLog, out)
 				}
 				return
 			}

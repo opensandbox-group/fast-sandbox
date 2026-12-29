@@ -42,6 +42,8 @@ type snapshotTask struct {
 	identity        fastletapi.SnapshotIdentity
 	kind            fastletapi.SnapshotKind
 	templateName    string
+	optimize        bool
+	optimizeKnown   bool
 	snapshotID      string
 	phase           fastletapi.SnapshotPhase
 	reason          string
@@ -329,7 +331,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	}
 	task := &snapshotTask{
 		mode: fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode), identity: req.Identity, kind: req.Snapshot.Kind, templateName: req.Snapshot.TemplateName,
-		snapshotID: snapshotID, phase: fastletapi.SnapshotPhasePending,
+		optimize: req.Snapshot.Optimize, optimizeKnown: true, snapshotID: snapshotID, phase: fastletapi.SnapshotPhasePending,
 		consumableCh: make(chan struct{}),
 	}
 	workerCtx, cancel := m.prepareSnapshotWorkerLocked(ctx, task)
@@ -489,6 +491,7 @@ func (m *SandboxManager) runSnapshotWorker(workerCtx context.Context, cancel con
 		Kind:             task.kind,
 		TemplateName:     task.templateName,
 		KeepPaused:       keepPausedForSnapshotKind(task.kind),
+		Optimize:         task.optimize,
 		// The driver reports Publishing once the pause window closed and the
 		// staged set is complete: from that moment the task no longer
 		// touches the VM and the sandbox fence releases.
@@ -854,7 +857,11 @@ func (m *SandboxManager) recoverLiveSourceOnCheckpointDelete(ctx context.Context
 }
 
 func sameSnapshotRequest(existing *snapshotTask, req *fastletapi.CreateSnapshotRequest) bool {
-	return sameSnapshotSandboxClaim(existing.identity.Sandbox, req.Identity.Sandbox) && fastletapi.NormalizeSnapshotMode(existing.mode) == fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode) && existing.kind == req.Snapshot.Kind && existing.templateName == req.Snapshot.TemplateName
+	return sameSnapshotSandboxClaim(existing.identity.Sandbox, req.Identity.Sandbox) &&
+		fastletapi.NormalizeSnapshotMode(existing.mode) == fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode) &&
+		existing.kind == req.Snapshot.Kind &&
+		existing.templateName == req.Snapshot.TemplateName &&
+		(!existing.optimizeKnown || existing.optimize == req.Snapshot.Optimize)
 }
 
 func (m *SandboxManager) snapshotTemplateConflictLocked(req *fastletapi.CreateSnapshotRequest) *fastletapi.FastletError {

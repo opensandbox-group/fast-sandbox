@@ -190,15 +190,16 @@ func ProvisionDisk(ctx context.Context, layout Layout, dstTmpPath string, sizeBy
 
 	seedPath, seedSize, found := findBestSeed(layout, sizeBytes)
 	if found {
+		if seedSize == sizeBytes {
+			return cloneSeedAndStampToTemp(seedPath, dstTmpPath, sizeBytes, fsUUID, opts.Clone)
+		}
 		clonedMethod, err := cloneSeedToTemp(seedPath, dstTmpPath, sizeBytes, opts.Clone)
 		if err != nil {
 			return "", err
 		}
 		method = clonedMethod
-		if seedSize < sizeBytes {
-			if err := opts.resizeExt4(ctx, dstTmpPath, sizeBytes); err != nil {
-				return "", err
-			}
+		if err := opts.resizeExt4(ctx, dstTmpPath, sizeBytes); err != nil {
+			return "", err
 		}
 	} else {
 		f, err := openNoFollow(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm)
@@ -220,6 +221,35 @@ func ProvisionDisk(ctx context.Context, layout Layout, dstTmpPath string, sizeBy
 
 	if err := StampUUIDFile(dstTmpPath, fsUUID); err != nil {
 		return "", err
+	}
+	return method, nil
+}
+
+func cloneSeedAndStampToTemp(seedPath, dstTmpPath string, sizeBytes int64, fsUUID string, cloneOpts CloneOptions) (CloneMethod, error) {
+	src, err := os.Open(seedPath) //nolint:gosec // validated seed path
+	if err != nil {
+		return "", fmt.Errorf("open seed %q: %w", seedPath, err)
+	}
+	defer src.Close()
+
+	dst, err := openNoFollow(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm)
+	if err != nil {
+		return "", fmt.Errorf("create disk temp file %q: %w", dstTmpPath, err)
+	}
+	method, cloneErr := CloneFile(src, dst, sizeBytes, cloneOpts)
+	var stampErr error
+	if cloneErr == nil {
+		stampErr = StampUUIDFromReader(src, dst, fsUUID)
+	}
+	closeErr := dst.Close()
+	if cloneErr != nil {
+		return "", cloneErr
+	}
+	if stampErr != nil {
+		return "", stampErr
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("close cloned disk temp file: %w", closeErr)
 	}
 	return method, nil
 }

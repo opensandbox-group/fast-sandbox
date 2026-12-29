@@ -16,6 +16,7 @@ import (
 	"fmt"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -92,9 +93,13 @@ func (o *Orchestrator) CreateCheckpoint(ctx context.Context, sandbox *apiv1alpha
 	if err != nil {
 		return nil, err
 	}
+	pauseRecord, _ := lifecycle.ReadPause(sandbox)
 	request := &fastletapi.CreateSnapshotRequest{
 		RequestID: checkpointID, Identity: identity,
-		Snapshot: fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint},
+		Snapshot: fastletapi.SnapshotSpec{
+			Kind:     fastletapi.SnapshotKindCheckpoint,
+			Optimize: pauseRecord != nil && pauseRecord.Optimize,
+		},
 	}
 	response, callErr := o.FastletClient.CreateSnapshot(ctx, fastlet.PodIP, request)
 	if callErr == nil && response != nil &&

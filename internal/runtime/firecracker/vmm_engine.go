@@ -100,6 +100,7 @@ type VMMEngineConfig struct {
 	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
 	RootfsCaptureHooks     *rootfsCaptureHooks
+	PauseOptimizeHooks     *pauseOptimizeHooks
 }
 
 type trackedVM struct {
@@ -1081,7 +1082,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 
-	tracked, _ := e.getTracked(sandboxID)
+	tracked, hasTracked := e.getTracked(sandboxID)
 	binaryPath, jailerPath := e.resolveVMMPaths(state, tracked)
 	binaryName := filepath.Base(binaryPath)
 	jailed := jailerPath != ""
@@ -1141,6 +1142,15 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 			_ = os.RemoveAll(plan.staging)
 			return directvm.BootArtifact{}, capErr
 		}
+	}
+
+	// Best-effort pre-pause optimization runs strictly after capacity admission
+	// (preserving zero-side-effect ErrInsufficientStorage rejection) and strictly
+	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
+	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
+	if optErr := e.maybeOptimizeCapture(ctx, spec, kind, sandboxID, state, e.resolvedPID(state, tracked, hasTracked), endpoint, prevalidatedDiff != nil); optErr != nil {
+		_ = os.RemoveAll(plan.staging)
+		return directvm.BootArtifact{}, optErr
 	}
 
 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
@@ -1442,7 +1452,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
-	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
@@ -1451,7 +1460,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	dumpSpan.SetAttributes(
 		attribute.Bool("fast_sandbox.spilled", plan.spilled),
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
-		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
 		attribute.Bool("fast_sandbox.oci_root", isOCI),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 		attribute.Int64("fast_sandbox.spill_wait_ms", acquired.waitDuration.Milliseconds()),
@@ -1469,6 +1477,12 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	if err := e.pauseVMForFullSnapshotWindow(ctx, client, endpoint, plan, state, pauseStarted); err != nil {
 		return err
 	}
+
+	// Clone native rootfs strictly after PauseVM so live guest writeback
+	// (including a timed-out optimize_pause syncfs) cannot race the staged
+	// disk against the paused memory snapshot.
+	rootfsCloned := !isOCI && e.cfg.LocalStorage.cloneFunc()(targets.rootfs, stagedRootfs) == nil
+	dumpSpan.SetAttributes(attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned))
 
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
 	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)

@@ -1207,6 +1207,69 @@ func TestSandboxReferenceExpectedUIDFencesAllMutatingAndRoutingAPIs(t *testing.T
 	require.Equal(t, codes.Aborted, status.Code(err))
 }
 
+func TestUpdateSandboxResetRevisionIsMonotonic(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+
+	const first = "2026-12-20T12:00:00.000000001Z"
+	const second = "2026-12-20T12:00:00.000000002Z"
+	for _, step := range []struct{ revision, want string }{
+		{first, first},
+		{second, second},
+		{"2026-12-20T07:00:00.000000002-05:00", second},
+		{"2026-12-20T13:00:00.000000001+01:00", second},
+		{first, second},
+	} {
+		_, err := server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+			Sandbox: expectedReference(key.Name, key.Namespace),
+			Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: step.revision},
+		})
+		require.NoError(t, err)
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+		require.NotNil(t, persisted.Spec.ResetRevision)
+		require.Equal(t, step.want, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano), step.revision)
+	}
+}
+
+func TestUpdateSandboxKeepsNewerResetRevisionOnConflict(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+	var stale apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &stale))
+
+	const newer = "2026-12-20T12:00:01Z"
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox: expectedReference(key.Name, key.Namespace),
+		Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: newer},
+	})
+	require.NoError(t, err)
+
+	// A cache hit at the original resource version forces a conflict on the first write.
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(&stale).Build()
+	_, getsBefore, _, _ := k8sClient.counts()
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox:        expectedReference(key.Name, key.Namespace),
+		Update:         &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: "2026-12-20T12:00:00Z"},
+		MetadataUpsert: map[string]string{"team": "runtime"},
+	})
+	require.NoError(t, err)
+	_, getsAfter, _, _ := k8sClient.counts()
+	require.Greater(t, getsAfter, getsBefore, "retry must read the latest Sandbox")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+	require.NotNil(t, persisted.Spec.ResetRevision)
+	require.Equal(t, newer, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano))
+	require.Equal(t, "runtime", persisted.Labels[metadataLabelKey("team")])
+}
+
 func TestMetadataUpdateDoesNotChangeSpecGeneration(t *testing.T) {
 	server, k8sClient, _, _ := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))
@@ -1291,6 +1354,33 @@ func TestPoolInfoExposesResourceAwareRequestsAndLimits(t *testing.T) {
 	require.Equal(t, int64(256), info.SandboxResourceProfile.Pids)
 }
 
+func TestGetSandboxDiagnosticsAfterPause(t *testing.T) {
+	server, _, _, fastlet := newV2Server(t)
+	fastlet.createSnapFn = succeededCheckpointFn("sandbox-a")
+	ctx := t.Context()
+	ref := expectedReference("sandbox-a", "default")
+	_, err := server.CreateSandbox(ctx, createRequest("sandbox-a"))
+	require.NoError(t, err)
+	_, err = server.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	got, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, got.Sandbox.GetRuntime().GetState())
+	require.NotEmpty(t, got.Sandbox.GetCheckpoint().GetCheckpointId())
+
+	diagnostics, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{SandboxName: "sandbox-a", Namespace: "default"})
+	require.NoError(t, err)
+	require.Equal(t, "unassigned", diagnostics.AssignmentState)
+	require.False(t, diagnostics.FastletReachable)
+	require.Equal(t, "Sandbox has no durable assignment", diagnostics.FastletError)
+	require.Empty(t, diagnostics.Events)
+	require.NotNil(t, diagnostics.Sandbox)
+	require.Equal(t, got.Sandbox.GetIdentity().GetUid(), diagnostics.Sandbox.GetIdentity().GetUid())
+	require.Equal(t, got.Sandbox.GetRuntime().GetState(), diagnostics.Sandbox.GetRuntime().GetState())
+	require.Equal(t, got.Sandbox.GetCheckpoint().GetCheckpointId(), diagnostics.Sandbox.GetCheckpoint().GetCheckpointId())
+	require.False(t, diagnostics.Sandbox.GetReady())
+}
+
 func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	server, _, _, fastlet := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))
@@ -1303,6 +1393,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, diagnostics.FastletReachable)
 	require.Equal(t, "status-projection-pending", diagnostics.AssignmentState)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, diagnostics.Sandbox.GetRuntime().GetState())
 	require.Equal(t, "ready", diagnostics.Events[0].Message)
 
 	fastlet.diagnostics, fastlet.diagnosticsErr = nil, errors.New("connection refused")
@@ -1310,6 +1401,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, diagnostics.FastletReachable)
 	require.Contains(t, diagnostics.FastletError, "connection refused")
+	require.Empty(t, diagnostics.Events)
 }
 
 func newV2Server(t *testing.T) (*Server, *countingUIDClient, *fastpathRegistry, *fastpathFastlet) {

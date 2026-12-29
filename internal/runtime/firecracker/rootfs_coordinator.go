@@ -267,10 +267,15 @@ func captureGuestForVM(ctx context.Context, pid int, m artifacts.VMManifest, c *
 	return guest, caps, nil
 }
 
+var (
+	errGuestControlUnsupported = errors.New("template missing supported guest control")
+	errGuestControlNoVSock     = errors.New("VMM has no vsock device")
+)
+
 // Capture and restart recovery share actual vsock path resolution; the Guest need not be running here.
 func resolveCaptureGuestByPID(ctx context.Context, pid int, gc *artifacts.VMGuestControl, c *Client) (guestcontrol.Client, error) {
 	if gc == nil || gc.Port != 1234 {
-		return guestcontrol.Client{}, errors.New("template missing supported guest control")
+		return guestcontrol.Client{}, errGuestControlUnsupported
 	}
 	var config struct {
 		VSock *struct {
@@ -281,7 +286,7 @@ func resolveCaptureGuestByPID(ctx context.Context, pid int, gc *artifacts.VMGues
 		return guestcontrol.Client{}, err
 	}
 	if config.VSock == nil {
-		return guestcontrol.Client{}, errors.New("VMM has no vsock device")
+		return guestcontrol.Client{}, errGuestControlNoVSock
 	}
 	// Restore may retain a build-time socket name; use the actual VMM configuration rather than guessing a new path.
 	socket := config.VSock.Path
