@@ -2043,6 +2043,7 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 		return response, nil //nolint:nilerr // diagnostics endpoint reports the error in the response instead of failing the call
 	}
 	if envelope == nil {
+		response.Sandbox = s.sandboxInfoFromCRD(&sandbox)
 		response.AssignmentState, response.FastletError = "unassigned", "Sandbox has no durable assignment"
 		return response, nil
 	}

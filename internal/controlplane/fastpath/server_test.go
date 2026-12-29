@@ -1354,6 +1354,33 @@ func TestPoolInfoExposesResourceAwareRequestsAndLimits(t *testing.T) {
 	require.Equal(t, int64(256), info.SandboxResourceProfile.Pids)
 }
 
+func TestGetSandboxDiagnosticsAfterPause(t *testing.T) {
+	server, _, _, fastlet := newV2Server(t)
+	fastlet.createSnapFn = succeededCheckpointFn("sandbox-a")
+	ctx := t.Context()
+	ref := expectedReference("sandbox-a", "default")
+	_, err := server.CreateSandbox(ctx, createRequest("sandbox-a"))
+	require.NoError(t, err)
+	_, err = server.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	got, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, got.Sandbox.GetRuntime().GetState())
+	require.NotEmpty(t, got.Sandbox.GetCheckpoint().GetCheckpointId())
+
+	diagnostics, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{SandboxName: "sandbox-a", Namespace: "default"})
+	require.NoError(t, err)
+	require.Equal(t, "unassigned", diagnostics.AssignmentState)
+	require.False(t, diagnostics.FastletReachable)
+	require.Equal(t, "Sandbox has no durable assignment", diagnostics.FastletError)
+	require.Empty(t, diagnostics.Events)
+	require.NotNil(t, diagnostics.Sandbox)
+	require.Equal(t, got.Sandbox.GetIdentity().GetUid(), diagnostics.Sandbox.GetIdentity().GetUid())
+	require.Equal(t, got.Sandbox.GetRuntime().GetState(), diagnostics.Sandbox.GetRuntime().GetState())
+	require.Equal(t, got.Sandbox.GetCheckpoint().GetCheckpointId(), diagnostics.Sandbox.GetCheckpoint().GetCheckpointId())
+	require.False(t, diagnostics.Sandbox.GetReady())
+}
+
 func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	server, _, _, fastlet := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))
@@ -1366,6 +1393,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, diagnostics.FastletReachable)
 	require.Equal(t, "status-projection-pending", diagnostics.AssignmentState)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, diagnostics.Sandbox.GetRuntime().GetState())
 	require.Equal(t, "ready", diagnostics.Events[0].Message)
 
 	fastlet.diagnostics, fastlet.diagnosticsErr = nil, errors.New("connection refused")
@@ -1373,6 +1401,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, diagnostics.FastletReachable)
 	require.Contains(t, diagnostics.FastletError, "connection refused")
+	require.Empty(t, diagnostics.Events)
 }
 
 func newV2Server(t *testing.T) (*Server, *countingUIDClient, *fastpathRegistry, *fastpathFastlet) {
