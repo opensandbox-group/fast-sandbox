@@ -555,6 +555,7 @@ func waitPauseOptimizeFPR(
 	hardDeadline := waitStarted.Add(pauseOptimizeTotalFPRBudget)
 	targetDrop := uint64(float64(guestFreed) * pauseOptimizeTargetRatio)
 	minRSS, rssAfter, lastDropAt := rssBefore, rssBefore, waitStarted
+	waves := 0
 	waitOutcome := pauseOptimizeOutcomeTimeoutPartial
 	var waitErr error
 
@@ -566,16 +567,24 @@ func waitPauseOptimizeFPR(
 			break
 		}
 		rssAfter = currentRSS
+		now := h.now()
 		if currentRSS < minRSS && minRSS-currentRSS >= pauseOptimizeMinDropDeltaBytes {
+			if waves == 0 || now.Sub(lastDropAt) >= pauseOptimizeSettleWindow {
+				waves++
+			}
 			minRSS = currentRSS
-			lastDropAt = h.now()
+			lastDropAt = now
 		}
 		if saturatingSubU64(rssBefore, rssAfter) >= targetDrop {
 			waitOutcome = pauseOptimizeOutcomeApplied
 			break
 		}
-		now := h.now()
-		if now.Sub(waitStarted) >= pauseOptimizeMinWaveWait && now.Sub(lastDropAt) >= pauseOptimizeSettleWindow {
+		// Linux mm/page_reporting.c spaces waves by PAGE_REPORTING_DELAY (2s).
+		// Require either a full inter-wave quiet window since the last drop or
+		// a short settle window after >=2 distinct waves so the 400ms settle
+		// window never mistakes the 2s Wave 1 -> Wave 2 gap for convergence.
+		if now.Sub(lastDropAt) >= pauseOptimizeMinWaveWait ||
+			(waves >= 2 && now.Sub(waitStarted) >= pauseOptimizeMinWaveWait && now.Sub(lastDropAt) >= pauseOptimizeSettleWindow) {
 			waitOutcome = pauseOptimizeOutcomeApplied
 			break
 		}

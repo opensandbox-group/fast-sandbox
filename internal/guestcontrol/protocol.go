@@ -23,6 +23,7 @@ const (
 	mountVolumesRequestDeadline   = 30 * time.Second
 	quiesceVolumesRequestDeadline = 15 * time.Second
 	maxVolumeFreezeLease          = time.Minute
+	maxThawedVolumeOps            = 64
 	// Leave headroom inside quiesceVolumesRequestDeadline so a barrier timeout
 	// encodes its structured JSON error before the socket deadline expires.
 	defaultOptimizeBarrierTimeout = quiesceVolumesRequestDeadline - 2*time.Second
@@ -176,10 +177,21 @@ type Service struct {
 	optimizeMu             sync.Mutex
 	optimizeDone           chan struct{}
 	freezePending          int
+	volThawEpoch           uint64
+	volThawedOps           map[string]struct{}
+	volThawedOrder         []string
+	volThawNotify          chan struct{}
 	optimizePauseFn        func(PauseOptimizeOptions, uint64, string, *sync.WaitGroup) (optimizePauseResult, error)
 	unfreezeWorkloadsFn    func(string) error
 	optimizeBarrierTimeout time.Duration
 }
+
+type admissionEpochs struct {
+	workloadThaw uint64
+	volumeThaw   uint64
+}
+
+var errVolumeFreezeSuperseded = errors.New("volume freeze superseded by concurrent thaw")
 
 func NewService(manager *Manager) (*Service, error) {
 	if manager == nil {
@@ -210,6 +222,7 @@ func NewService(manager *Manager) (*Service, error) {
 // Close releases retained volume descriptors and cancels any pending volume or
 // workload auto-thaw timers when the service exits.
 func (s *Service) Close() {
+	s.recordVolumeThaw("")
 	if s.workloadFreeze != nil {
 		s.workloadFreeze.close()
 	}
@@ -258,18 +271,38 @@ func (s *Service) currentWorkloadThawEpoch() uint64 {
 	return s.workloadFreeze.currentThawEpoch()
 }
 
+func (s *Service) currentVolumeThawEpoch() uint64 {
+	s.optimizeMu.Lock()
+	defer s.optimizeMu.Unlock()
+	return s.volThawEpoch
+}
+
+func (s *Service) currentAdmissionEpochs() admissionEpochs {
+	return admissionEpochs{
+		workloadThaw: s.currentWorkloadThawEpoch(),
+		volumeThaw:   s.currentVolumeThawEpoch(),
+	}
+}
+
 func (s *Service) Handle(r Request) Response {
-	return s.handleWithAdmission(r, s.currentWorkloadThawEpoch())
+	return s.handleWithEpochs(r, s.currentAdmissionEpochs())
 }
 
 func (s *Service) handleWithAdmission(r Request, admissionEpoch uint64) Response {
+	return s.handleWithEpochs(r, admissionEpochs{
+		workloadThaw: admissionEpoch,
+		volumeThaw:   s.currentVolumeThawEpoch(),
+	})
+}
+
+func (s *Service) handleWithEpochs(r Request, admitted admissionEpochs) Response {
 	// Dispatch optimize_pause and unfreeze_workloads before acquiring s.mu so
 	// slow syncfs/compaction never blocks capabilities/status/thaw or races
 	// with freeze generation.
 	if r.Protocol == Protocol {
 		switch r.Method {
 		case methodOptimizePause:
-			return s.handleOptimizePauseRequest(r, admissionEpoch)
+			return s.handleOptimizePauseRequest(r, admitted.workloadThaw)
 		case methodUnfreezeWorkloads:
 			return s.handleUnfreezeWorkloadsRequest(r)
 		}
@@ -302,7 +335,7 @@ func (s *Service) handleWithAdmission(r Request, admissionEpoch uint64) Response
 		return out
 	case methodQuiesceVolumes:
 		s.mu.Unlock()
-		res, err := s.handleQuiesceVolumes(r)
+		res, err := s.handleQuiesceVolumes(r, admitted.volumeThaw)
 		out.NeedsRecoveryVolumes = res.NeedsRecoveryVolumes
 		out.VolumeRecoveryRequired = res.VolumeRecoveryRequired
 		out.BusyMountDiagnostics = res.BusyMountDiagnostics
@@ -375,10 +408,17 @@ func (s *Service) handleStateMachineLocked(r Request, out Response, fail func(st
 // ServeOne rejects malformed or oversized frames before executing any mutation.
 // The transport must enforce deadlines and limit concurrent connections.
 func (s *Service) ServeOne(reader io.Reader, writer io.Writer) error {
-	return s.serveOneWithAdmission(reader, writer, s.currentWorkloadThawEpoch())
+	return s.serveOneWithEpochs(reader, writer, s.currentAdmissionEpochs())
 }
 
 func (s *Service) serveOneWithAdmission(reader io.Reader, writer io.Writer, admissionEpoch uint64) error {
+	return s.serveOneWithEpochs(reader, writer, admissionEpochs{
+		workloadThaw: admissionEpoch,
+		volumeThaw:   s.currentVolumeThawEpoch(),
+	})
+}
+
+func (s *Service) serveOneWithEpochs(reader io.Reader, writer io.Writer, admitted admissionEpochs) error {
 	// Read byte by byte to avoid waiting for EOF on an active connection.
 	// Requests are intentionally small, with one operation per connection.
 	frame := make([]byte, 0, 256)
@@ -413,7 +453,7 @@ func (s *Service) serveOneWithAdmission(reader io.Reader, writer io.Writer, admi
 			return err
 		}
 	}
-	return json.NewEncoder(writer).Encode(s.handleWithAdmission(req, admissionEpoch))
+	return json.NewEncoder(writer).Encode(s.handleWithEpochs(req, admitted))
 }
 
 type deadlineSetter interface {
@@ -450,23 +490,27 @@ func (s *Service) handleMountVolumes(r Request) error {
 	return s.volumes.mountVolumes(r.Volumes, r.ExpectEntrypointRestart)
 }
 
-func (s *Service) handleQuiesceVolumes(r Request) (VolumeQuiesceResult, error) {
+func (s *Service) handleQuiesceVolumes(r Request, admittedVolumeThawEpoch uint64) (VolumeQuiesceResult, error) {
 	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 || r.Optimize != nil {
 		return VolumeQuiesceResult{}, errors.New("unexpected fields on quiesce_volumes request")
 	}
 	if r.QuiesceAction == VolumeQuiesceUnmount && r.OperationID != "" {
 		return VolumeQuiesceResult{}, errors.New("operationId only allowed on freeze/thaw")
 	}
+	var freezeFence func() error
 	if r.QuiesceAction == VolumeQuiesceFreeze {
 		if r.LeaseMillis < 0 || r.LeaseMillis > maxVolumeFreezeLease.Milliseconds() {
 			return VolumeQuiesceResult{}, errors.New("invalid lease")
 		}
-		if err := s.beginVolumeFreezeBarrier(); err != nil {
+		if err := s.beginVolumeFreezeBarrier(admittedVolumeThawEpoch, r.OperationID); err != nil {
 			return VolumeQuiesceResult{}, err
 		}
 		defer s.endVolumeFreezeBarrier()
+		freezeFence = func() error {
+			return s.checkVolumeFreezeAllowed(admittedVolumeThawEpoch, r.OperationID)
+		}
 	}
-	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
+	return s.volumes.quiesceVolumesWithFence(r.QuiesceAction, r.LeaseMillis, r.OperationID, freezeFence, s.recordVolumeThaw)
 }
 
 func (s *Service) handleOptimizePauseRequest(r Request, attemptEpoch uint64) Response {
@@ -571,10 +615,62 @@ func (s *Service) releaseOptimizeDone(done chan struct{}) {
 	s.optimizeMu.Unlock()
 }
 
-func (s *Service) beginVolumeFreezeBarrier() error {
+func (s *Service) recordVolumeThaw(opID string) {
 	s.optimizeMu.Lock()
+	defer s.optimizeMu.Unlock()
+	s.volThawEpoch++
+	if opID != "" {
+		if s.volThawedOps == nil {
+			s.volThawedOps = make(map[string]struct{}, maxThawedVolumeOps)
+		}
+		if _, exists := s.volThawedOps[opID]; !exists {
+			if len(s.volThawedOrder) >= maxThawedVolumeOps {
+				delete(s.volThawedOps, s.volThawedOrder[0])
+				s.volThawedOrder = s.volThawedOrder[1:]
+			}
+			s.volThawedOps[opID] = struct{}{}
+			s.volThawedOrder = append(s.volThawedOrder, opID)
+		}
+	}
+	if s.volThawNotify != nil {
+		close(s.volThawNotify)
+		s.volThawNotify = nil
+	}
+}
+
+func (s *Service) isVolumeFreezeSupersededLocked(admittedEpoch uint64, opID string) bool {
+	if s.volThawEpoch != admittedEpoch {
+		return true
+	}
+	if opID != "" {
+		if _, thawed := s.volThawedOps[opID]; thawed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) checkVolumeFreezeAllowed(admittedEpoch uint64, opID string) error {
+	s.optimizeMu.Lock()
+	defer s.optimizeMu.Unlock()
+	if s.isVolumeFreezeSupersededLocked(admittedEpoch, opID) {
+		return errVolumeFreezeSuperseded
+	}
+	return nil
+}
+
+func (s *Service) beginVolumeFreezeBarrier(admittedEpoch uint64, opID string) error {
+	s.optimizeMu.Lock()
+	if s.isVolumeFreezeSupersededLocked(admittedEpoch, opID) {
+		s.optimizeMu.Unlock()
+		return errVolumeFreezeSuperseded
+	}
 	s.freezePending++
 	done := s.optimizeDone
+	if done != nil && s.volThawNotify == nil {
+		s.volThawNotify = make(chan struct{})
+	}
+	thawNotify := s.volThawNotify
 	s.optimizeMu.Unlock()
 
 	// Unfreeze any frozen workload cgroup before waiting so a frozen process
@@ -592,9 +688,17 @@ func (s *Service) beginVolumeFreezeBarrier() error {
 		select {
 		case <-done:
 			timer.Stop()
+		case <-thawNotify:
+			timer.Stop()
+			s.endVolumeFreezeBarrier()
+			return errVolumeFreezeSuperseded
 		case <-timer.C:
 			s.endVolumeFreezeBarrier()
 			return errors.New("timed out waiting for in-flight optimize_pause to complete")
+		}
+		if err := s.checkVolumeFreezeAllowed(admittedEpoch, opID); err != nil {
+			s.endVolumeFreezeBarrier()
+			return err
 		}
 		// Re-run idempotent unfreeze in case optimize_pause armed cgroup.freeze
 		// while we were waiting on optimizeDone.

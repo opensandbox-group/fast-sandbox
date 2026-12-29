@@ -38,6 +38,117 @@ func TestOptimizePauseRejectedWhileVolumesFrozen(t *testing.T) {
 	}
 }
 
+func TestQuiesceVolumesRollbackThawPreventsDelayedFreeze(t *testing.T) {
+	const uuidRW = "55555555-5555-5555-8555-555555555555"
+	h := newVolHarness(t)
+	h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+	if out := h.callMount([]VolumeSpec{
+		{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/work"}}},
+	}, false); out.Error != "" {
+		t.Fatalf("mount failed: %s", out.Error)
+	}
+
+	s := h.service
+	s.unfreezeWorkloadsFn = func(string) error { return nil }
+	s.optimizeBarrierTimeout = 2 * time.Second
+
+	// Case 1: Empty-OperationID rollback thaw (as sent by Firecracker freezeRWVolumesForPause)
+	// arrives while freeze is blocked on optimizeDone; FIFREEZE must never run.
+	stragglerStarted, releaseStraggler := make(chan struct{}), make(chan struct{})
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, _ uint64, _ string, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			close(stragglerStarted)
+			<-releaseStraggler
+		}()
+		<-stragglerStarted
+		return optimizePauseResult{HasStraggler: true}, nil
+	}
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "" {
+		t.Fatalf("optimize_pause failed: %+v", resp)
+	}
+
+	freezeDone := make(chan Response, 1)
+	go func() {
+		freezeDone <- h.callQuiesce(VolumeQuiesceFreeze, 15000)
+	}()
+	select {
+	case resp := <-freezeDone:
+		t.Fatalf("freeze returned before rollback thaw: %+v", resp)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	if resp := h.callQuiesce(VolumeQuiesceThaw, 0); resp.Error != "" {
+		t.Fatalf("rollback thaw failed: %+v", resp)
+	}
+	select {
+	case resp := <-freezeDone:
+		if resp.Error != errVolumeFreezeSuperseded.Error() {
+			t.Fatalf("superseded freeze error = %q, want %q", resp.Error, errVolumeFreezeSuperseded.Error())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("waiting freeze did not abort after rollback thaw")
+	}
+	close(releaseStraggler)
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		s.optimizeMu.Lock()
+		done := s.optimizeDone
+		s.optimizeMu.Unlock()
+		if done == nil {
+			break
+		}
+	}
+	h.mu.Lock()
+	freezeCount := len(h.freezes)
+	h.mu.Unlock()
+	if freezeCount != 0 || s.volumes.hasFrozenVolumes() {
+		t.Fatalf("expected zero FIFREEZE calls after rollback thaw, got freezes=%d frozen=%v", freezeCount, s.volumes.hasFrozenVolumes())
+	}
+
+	// Case 2: Queued freeze admitted before rollback thaw (and out-of-order opID reuse)
+	// must be rejected before FIFREEZE, while a fresh subsequent freeze still succeeds.
+	preThawEpochs := s.currentAdmissionEpochs()
+	if resp := h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-queued"); resp.Error != "" {
+		t.Fatalf("thaw op-queued failed: %+v", resp)
+	}
+	var buf bytes.Buffer
+	rawFreeze, err := json.Marshal(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze, LeaseMillis: 5000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.serveOneWithEpochs(bytes.NewReader(append(rawFreeze, '\n')), &buf, preThawEpochs); err != nil {
+		t.Fatalf("serveOneWithEpochs: %v", err)
+	}
+	var queuedResp Response
+	if err := json.Unmarshal(buf.Bytes(), &queuedResp); err != nil {
+		t.Fatalf("decode queuedResp: %v", err)
+	}
+	if queuedResp.Error != errVolumeFreezeSuperseded.Error() {
+		t.Fatalf("queued pre-thaw freeze error = %q, want %q", queuedResp.Error, errVolumeFreezeSuperseded.Error())
+	}
+	if resp := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-queued"); resp.Error != errVolumeFreezeSuperseded.Error() {
+		t.Fatalf("out-of-order thawed opID freeze error = %q, want %q", resp.Error, errVolumeFreezeSuperseded.Error())
+	}
+	h.mu.Lock()
+	freezeCount = len(h.freezes)
+	h.mu.Unlock()
+	if freezeCount != 0 {
+		t.Fatalf("expected zero FIFREEZE calls for superseded freezes, got %d", freezeCount)
+	}
+
+	// Fresh freeze after rollback succeeds cleanly and can be thawed normally.
+	if resp := h.callQuiesce(VolumeQuiesceFreeze, 5000); resp.Error != "" {
+		t.Fatalf("fresh post-rollback freeze failed: %+v", resp)
+	}
+	if !s.volumes.hasFrozenVolumes() {
+		t.Fatal("expected volume frozen after fresh freeze")
+	}
+	if resp := h.callQuiesce(VolumeQuiesceThaw, 0); resp.Error != "" {
+		t.Fatalf("final thaw failed: %+v", resp)
+	}
+}
+
 func TestCgroupTargetSelectionSelfAndAncestorExclusion(t *testing.T) {
 	mkLeaf := func(root, rel string) string {
 		dir := filepath.Join(root, rel)

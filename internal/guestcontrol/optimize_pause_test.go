@@ -270,7 +270,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 		t.Fatalf("straggler overlap error = %q", resp.Error)
 	}
 
-	// quiesce_volumes(freeze) invokes unfreezeWorkloads and blocks until straggler completes; thaw stays unblocked.
+	// quiesce_volumes(freeze) invokes unfreezeWorkloads and blocks until straggler completes.
 	freezeDone := make(chan Response, 1)
 	go func() {
 		freezeDone <- s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze, OperationID: "op-f1"})
@@ -284,27 +284,70 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 		t.Fatalf("expected unfreezeWorkloads before waiting on optimizeDone, got %d", unfreezeCount.Load())
 	}
 
-	thawCh := make(chan Response, 1)
-	go func() {
-		thawCh <- s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceThaw})
-	}()
-	select {
-	case <-thawCh:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("quiesce_volumes(thaw) blocked on optimizeDone")
-	}
-
 	close(releaseStraggler)
 	select {
 	case resp := <-freezeDone:
-		if resp.Error == "timed out waiting for in-flight optimize_pause to complete" {
-			t.Fatalf("freeze timed out unexpectedly: %+v", resp)
+		if resp.Error == "timed out waiting for in-flight optimize_pause to complete" || resp.Error == errVolumeFreezeSuperseded.Error() {
+			t.Fatalf("freeze failed unexpectedly: %+v", resp)
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("freeze did not unblock after straggler finished")
 	}
 	if unfreezeCount.Load() < 2 {
 		t.Fatalf("expected post-wait idempotent unfreezeWorkloads, got %d", unfreezeCount.Load())
+	}
+
+	// Rollback quiesce_volumes(thaw) arriving while quiesce_volumes(freeze) is waiting on
+	// optimizeDone must not block and must supersede the waiting freeze immediately.
+	rollbackStarted, releaseRollback := make(chan struct{}), make(chan struct{})
+	s.optimizePauseFn = func(_ PauseOptimizeOptions, _ uint64, _ string, bgWG *sync.WaitGroup) (optimizePauseResult, error) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			close(rollbackStarted)
+			<-releaseRollback
+		}()
+		<-rollbackStarted
+		return optimizePauseResult{HasStraggler: true}, nil
+	}
+	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "" {
+		t.Fatalf("optimize_pause (rollback test) failed: %+v", resp)
+	}
+	supersededDone := make(chan Response, 1)
+	go func() {
+		supersededDone <- s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceFreeze, OperationID: "op-rb"})
+	}()
+	select {
+	case resp := <-supersededDone:
+		t.Fatalf("freeze returned before rollback thaw: %+v", resp)
+	case <-time.After(40 * time.Millisecond):
+	}
+	thawCh := make(chan Response, 1)
+	go func() {
+		thawCh <- s.Handle(Request{Protocol: Protocol, Method: methodQuiesceVolumes, Epoch: s.epoch, QuiesceAction: VolumeQuiesceThaw, OperationID: "op-rb"})
+	}()
+	select {
+	case <-thawCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("quiesce_volumes(thaw) blocked on optimizeDone")
+	}
+	select {
+	case resp := <-supersededDone:
+		if resp.Error != errVolumeFreezeSuperseded.Error() {
+			t.Fatalf("waiting freeze error = %q, want %q", resp.Error, errVolumeFreezeSuperseded.Error())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("waiting freeze did not abort promptly on concurrent rollback thaw")
+	}
+	close(releaseRollback)
+	// Wait for straggler goroutine to release optimizeDone before continuing.
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		s.optimizeMu.Lock()
+		done := s.optimizeDone
+		s.optimizeMu.Unlock()
+		if done == nil {
+			break
+		}
 	}
 
 	// Barrier timeout returns explicit error and releases freezePending cleanly.
@@ -327,7 +370,7 @@ func TestQuiesceVolumesFreezeBarrierUnfreezesAndAwaitsStraggler(t *testing.T) {
 	<-optDone
 
 	// TOCTOU guard: active freeze barrier rejects new optimize_pause; releasing allows it again.
-	if err := s.beginVolumeFreezeBarrier(); err != nil {
+	if err := s.beginVolumeFreezeBarrier(s.currentVolumeThawEpoch(), ""); err != nil {
 		t.Fatalf("beginVolumeFreezeBarrier: %v", err)
 	}
 	if resp := s.Handle(Request{Protocol: Protocol, Method: methodOptimizePause, Epoch: s.epoch}); resp.Error != "volumes are freezing or frozen" {

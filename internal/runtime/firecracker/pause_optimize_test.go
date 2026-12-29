@@ -408,10 +408,40 @@ func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 				if d < 100*time.Millisecond {
 					return 2500 << 20
 				}
-				return 1200 << 20 // 65% flat plateau settles after minWaveWait
+				return 1200 << 20 // 65% flat plateau settles after full 2.2s inter-wave quiet window
 			},
 			wantOutcome: pauseOptimizeOutcomeApplied,
-			wantWait:    pauseOptimizeMinWaveWait,
+			wantWait:    100*time.Millisecond + pauseOptimizeMinWaveWait,
+		},
+		{
+			name: "wave1_at_1000ms_waits_for_wave2_at_2900ms_instead_of_premature_2200ms_exit",
+			rssAt: func(d time.Duration) uint64 {
+				switch {
+				case d < 1000*time.Millisecond:
+					return 2500 << 20
+				case d < 2900*time.Millisecond:
+					return 1500 << 20 // Wave 1: 50% (must not exit early at 2200ms)
+				default:
+					return 700 << 20 // Wave 2 (+1.9s later): 90% >= 80% targetDrop
+				}
+			},
+			wantOutcome: pauseOptimizeOutcomeApplied,
+			wantWait:    2900 * time.Millisecond,
+		},
+		{
+			name: "two_waves_below_80pct_settle_after_400ms",
+			rssAt: func(d time.Duration) uint64 {
+				switch {
+				case d < 200*time.Millisecond:
+					return 2500 << 20
+				case d < 2100*time.Millisecond:
+					return 1700 << 20 // Wave 1: 40%
+				default:
+					return 1100 << 20 // Wave 2: 70%, settles 400ms later at 2500ms
+				}
+			},
+			wantOutcome: pauseOptimizeOutcomeApplied,
+			wantWait:    2100*time.Millisecond + pauseOptimizeSettleWindow,
 		},
 		{
 			name: "continuous_drain_hits_3000ms_ceiling",

@@ -47,11 +47,11 @@ func (s *Service) ServeVSock(port uint32) error {
 			unix.Close(conn)
 			continue
 		}
-		// Capture the workload thaw epoch at accept time before spawning the
-		// handler goroutine so an unfreeze_workloads arriving after this
-		// connection is accepted invalidates queued optimize_pause attempts.
-		admissionEpoch := s.currentWorkloadThawEpoch()
-		go func(epoch uint64) {
+		// Capture workload and volume thaw epochs at accept time before spawning the
+		// handler goroutine so an unfreeze_workloads or rollback quiesce_volumes(thaw)
+		// arriving after this connection is accepted invalidates queued freeze attempts.
+		admitted := s.currentAdmissionEpochs()
+		go func(epochs admissionEpochs) {
 			defer func() { <-slots }()
 			file := os.NewFile(uintptr(conn), "guest-control-vsock")
 			defer file.Close()
@@ -60,7 +60,7 @@ func (s *Service) ServeVSock(port uint32) error {
 			}
 			// Disconnecting does not cancel protection. The lease and explicit thaw handle lost responses,
 			// including requests accepted before the caller times out.
-			_ = s.serveOneWithAdmission(file, file, epoch)
-		}(admissionEpoch)
+			_ = s.serveOneWithEpochs(file, file, epochs)
+		}(admitted)
 	}
 }

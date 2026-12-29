@@ -15,3 +15,28 @@ func (*volumeState) mountVolumes([]VolumeSpec, bool) error { return errVolumesUn
 func (*volumeState) quiesceVolumes(VolumeQuiesceAction, int64, string) (VolumeQuiesceResult, error) {
 	return VolumeQuiesceResult{}, errVolumesUnsupported
 }
+func (*volumeState) quiesceVolumesWithFence(
+	action VolumeQuiesceAction,
+	_ int64,
+	operationID string,
+	freezeFence func() error,
+	onThaw func(string),
+) (VolumeQuiesceResult, error) {
+	switch action {
+	case VolumeQuiesceFreeze:
+		if freezeFence != nil {
+			if err := freezeFence(); err != nil {
+				return VolumeQuiesceResult{}, err
+			}
+		}
+	case VolumeQuiesceThaw:
+		if onThaw != nil {
+			onThaw(operationID)
+		}
+	case VolumeQuiesceUnmount:
+		if onThaw != nil {
+			onThaw("")
+		}
+	}
+	return VolumeQuiesceResult{}, errVolumesUnsupported
+}

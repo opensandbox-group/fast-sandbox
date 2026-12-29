@@ -15,6 +15,16 @@ import (
 )
 
 func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) (VolumeQuiesceResult, error) {
+	return v.quiesceVolumesWithFence(action, leaseMillis, operationID, nil, nil)
+}
+
+func (v *volumeState) quiesceVolumesWithFence(
+	action VolumeQuiesceAction,
+	leaseMillis int64,
+	operationID string,
+	freezeFence func() error,
+	onThaw func(string),
+) (VolumeQuiesceResult, error) {
 	v.opMu.Lock()
 	defer v.opMu.Unlock()
 	switch action {
@@ -26,15 +36,27 @@ func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int
 		if leaseMillis > 0 {
 			lease = time.Duration(leaseMillis) * time.Millisecond
 		}
+		if freezeFence != nil {
+			if err := freezeFence(); err != nil {
+				return VolumeQuiesceResult{}, err
+			}
+		}
 		return VolumeQuiesceResult{}, v.freezeVolumes(lease, operationID)
 	case VolumeQuiesceThaw:
 		if leaseMillis != 0 {
 			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
 		}
-		return VolumeQuiesceResult{}, v.thawVolumes(operationID)
+		err := v.thawVolumes(operationID)
+		if err == nil && onThaw != nil {
+			onThaw(operationID)
+		}
+		return VolumeQuiesceResult{}, err
 	case VolumeQuiesceUnmount:
 		if leaseMillis != 0 {
 			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
+		}
+		if onThaw != nil {
+			onThaw("")
 		}
 		return v.unmountVolumes()
 	default:
