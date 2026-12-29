@@ -1184,7 +1184,7 @@ func resolveQuiesceRecoveryDisposition(
 ) rwoRecoveryDisposition {
 	if res.AllRWONeedRecovery {
 		klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unattributed busy RWO mount; flagging all RWO volumes for recovery",
-			"sandboxUID", sandboxUID)
+			"sandboxUID", sandboxUID, "busyMounts", res.BusyMountDiagnostics)
 		return rwoRecoveryDisposition{all: true}
 	}
 	if len(res.NeedsRecoveryFSUUIDs) == 0 {
@@ -1205,7 +1205,7 @@ func resolveQuiesceRecoveryDisposition(
 		claims := rwoClaimsByUUID[uuid]
 		if uuid == "" || len(claims) == 0 {
 			klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unmatched busy RWO fsUuid; flagging all RWO volumes for recovery",
-				"sandboxUID", sandboxUID, "fsUuid", rawUUID)
+				"sandboxUID", sandboxUID, "fsUuid", rawUUID, "busyMounts", res.BusyMountDiagnostics)
 			return rwoRecoveryDisposition{all: true}
 		}
 		for _, claim := range claims {
@@ -1218,7 +1218,7 @@ func resolveQuiesceRecoveryDisposition(
 	}
 	sort.Strings(claimList)
 	klog.FromContext(ctx).Info("pre-stop guest volume quiesce lazy-detached busy RWO volume(s); flagging for recovery",
-		"sandboxUID", sandboxUID, "claims", claimList)
+		"sandboxUID", sandboxUID, "claims", claimList, "busyMounts", res.BusyMountDiagnostics)
 	return rwoRecoveryDisposition{claims: dirtyClaims}
 }
 

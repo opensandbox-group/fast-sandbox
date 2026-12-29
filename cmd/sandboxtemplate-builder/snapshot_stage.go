@@ -25,8 +25,9 @@ import (
 
 const (
 	// Snapshot create/load of multi-GiB memory images can take minutes.
-	apiTimeout         = 5 * time.Minute
-	snapshotReportName = "snapshot-phases.json"
+	apiTimeout          = 5 * time.Minute
+	snapshotReportName  = "snapshot-phases.json"
+	consoleLogTailBytes = 4096
 )
 
 var errInstanceStart = errors.New("instance start failed")
@@ -181,7 +182,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	}
 	if marker == startupFailedMarker {
 		vm.stop()
-		startupErr := fmt.Errorf("guest init startup failed: %s", lastMarkerLine(bootLog, startupFailedMarker))
+		startupErr := formatStartupFailureError(bootLog)
 		klog.ErrorS(startupErr, "snapshot stage phase failed", "phase", "readiness", "durationMs", time.Since(phaseStarted).Milliseconds())
 		return nil, snapshotPhaseTimings{}, startupErr
 	}
@@ -504,13 +505,7 @@ func waitForAnyMarker(logPath string, timeout time.Duration, markers ...string) 
 			}
 		}
 		if time.Now().After(deadline) {
-			tail := ""
-			if payload, err := os.ReadFile(logPath); err == nil {
-				if len(payload) > 4096 {
-					payload = payload[len(payload)-4096:]
-				}
-				tail = string(payload)
-			}
+			tail := readConsoleLogTail(logPath, consoleLogTailBytes)
 			return "", fmt.Errorf("timed out waiting for %q in %s\n%s", strings.Join(markers, "|"), logPath, tail)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -524,6 +519,29 @@ func matchMarker(window []byte, markers []string) string {
 		}
 	}
 	return ""
+}
+
+func formatStartupFailureError(bootLog string) error {
+	markerLine := lastMarkerLine(bootLog, startupFailedMarker)
+	tail := readConsoleLogTail(bootLog, consoleLogTailBytes)
+	if tail == "" || tail == markerLine {
+		return fmt.Errorf("guest init startup failed: %s", markerLine)
+	}
+	return fmt.Errorf("guest init startup failed: %s\nconsole tail (%s):\n%s", markerLine, bootLog, tail)
+}
+
+func readConsoleLogTail(logPath string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	payload, err := os.ReadFile(logPath)
+	if err != nil {
+		return ""
+	}
+	if len(payload) > maxBytes {
+		payload = payload[len(payload)-maxBytes:]
+	}
+	return strings.TrimSpace(string(payload))
 }
 
 func lastMarkerLine(logPath, marker string) string {

@@ -199,6 +199,56 @@ func findProcessCollision(pidDir, base string) string {
 	return ""
 }
 
+// describeBusyMountHolders performs a bounded best-effort scan of procRoot for
+// processes referencing mountPoint via cwd or open descriptors so host logs can
+// attribute persistent EBUSY unmount fallbacks.
+func describeBusyMountHolders(procRoot, mountPoint string, selfPID, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	canonical := filepath.Clean(mountPoint)
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return []string{fmt.Sprintf("%s:proc_scan_error=%v", canonical, err)}
+	}
+	holders := make([]string, 0, min(limit, 4))
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		pidDir := filepath.Join(procRoot, entry.Name())
+		hit := findProcessCollision(pidDir, canonical)
+		if hit == "" {
+			continue
+		}
+		comm := readProcessComm(pidDir)
+		holders = append(holders, fmt.Sprintf("%s:pid=%d(%s):%s", canonical, pid, comm, hit))
+		if len(holders) >= limit {
+			break
+		}
+	}
+	if len(holders) == 0 {
+		return []string{fmt.Sprintf("%s:no_proc_holder_found", canonical)}
+	}
+	return holders
+}
+
+func readProcessComm(pidDir string) string {
+	raw, err := os.ReadFile(filepath.Join(pidDir, "comm")) // #nosec G304 -- reading /proc/<pid>/comm
+	if err != nil {
+		return "?"
+	}
+	comm := strings.TrimSpace(string(raw))
+	if comm == "" {
+		return "?"
+	}
+	if len(comm) > 32 {
+		comm = comm[:32]
+	}
+	return comm
+}
+
 func isSupervisedByExecdInit(procRoot string, pid int) bool {
 	visited := map[int]bool{pid: true}
 	cur, ok := readPPid(procRoot, pid)
