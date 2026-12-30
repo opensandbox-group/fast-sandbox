@@ -52,30 +52,48 @@ func pauseLifecycleEligible(sandbox *apiv1alpha2.Sandbox) bool {
 	}
 }
 
-// reconcilePauseLifecycle materializes pause acceptance and declarative resume
-// transitions via durable CAS before expiration checks evaluate the Sandbox,
-// refreshing sandbox in place so the current reconcile pass can proceed
-// without an extra requeue round-trip.
+type pauseLifecycleAction uint8
+
+const (
+	pauseLifecycleNone pauseLifecycleAction = iota
+	pauseLifecycleAccept
+	pauseLifecycleResume
+	pauseLifecycleSyncRetention
+)
+
+// reconcilePauseLifecycle materializes pause acceptance, declarative
+// pausedRetention updates, and declarative resume transitions via durable CAS
+// before expiration checks evaluate the Sandbox, refreshing sandbox in place so
+// the current reconcile pass can proceed without an extra requeue round-trip.
 func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) error {
 	cfg := r.retentionConfig()
 	pause, err := lifecycle.ReadPause(sandbox)
 	if err != nil {
 		return err
 	}
-	needsPause := sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
+	action := pauseLifecycleNone
+	switch {
+	case sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
 		pause == nil &&
 		pauseLifecycleEligible(sandbox) &&
-		!lifecycle.Expired(sandbox, r.now(), cfg)
-	needsResume := sandbox.Spec.State == apiv1alpha2.SandboxStateRunning &&
-		(pause != nil || lifecycle.LegacyPausedCheckpoint(sandbox))
-	if !needsPause && !needsResume {
+		!lifecycle.Expired(sandbox, r.now(), cfg):
+		action = pauseLifecycleAccept
+	case sandbox.Spec.State == apiv1alpha2.SandboxStateRunning &&
+		(pause != nil || lifecycle.LegacyPausedCheckpoint(sandbox)):
+		action = pauseLifecycleResume
+	case sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
+		pause != nil &&
+		lifecycle.PausedRetentionNeedsSync(sandbox, r.now(), cfg):
+		action = pauseLifecycleSyncRetention
+	}
+	if action == pauseLifecycleNone {
 		return r.syncPausedExpireStatus(ctx, orchestrator, sandbox, pause)
 	}
 	expectedPauseID := ""
 	if pause != nil {
 		expectedPauseID = pause.ID
 	}
-	updated, err := r.commitPauseLifecycleUpdate(ctx, orchestrator, sandbox, needsPause, expectedPauseID)
+	updated, err := r.commitPauseLifecycleUpdate(ctx, orchestrator, sandbox, action, expectedPauseID)
 	if err != nil {
 		var invalidErr *invalidDeclarativeResumeError
 		if errors.As(err, &invalidErr) {
@@ -88,11 +106,13 @@ func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchest
 	if updated == nil {
 		return nil
 	}
-	wantPausedExp := lifecycle.PausedExpiration(updated, cfg)
-	if err := r.patchStatus(ctx, updated, func(status *apiv1alpha2.SandboxStatus) {
-		status.Runtime.PausedExpireTime = wantPausedExp.DeepCopy()
-	}); err != nil {
-		return err
+	if !lifecycle.Expired(updated, r.now(), cfg) {
+		wantPausedExp := lifecycle.PausedExpiration(updated, cfg)
+		if err := r.patchStatus(ctx, updated, func(status *apiv1alpha2.SandboxStatus) {
+			status.Runtime.PausedExpireTime = wantPausedExp.DeepCopy()
+		}); err != nil {
+			return err
+		}
 	}
 	var refreshed apiv1alpha2.Sandbox
 	if err := r.durableClient(orchestrator).Get(ctx, client.ObjectKeyFromObject(updated), &refreshed); err == nil {
@@ -130,7 +150,7 @@ func (r *SandboxReconciler) syncPausedExpireStatus(ctx context.Context, orchestr
 	return nil
 }
 
-func (r *SandboxReconciler) commitPauseLifecycleUpdate(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, needsPause bool, expectedPauseID string) (*apiv1alpha2.Sandbox, error) {
+func (r *SandboxReconciler) commitPauseLifecycleUpdate(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, action pauseLifecycleAction, expectedPauseID string) (*apiv1alpha2.Sandbox, error) {
 	durable := r.durableClient(orchestrator)
 	var updated *apiv1alpha2.Sandbox
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -141,7 +161,7 @@ func (r *SandboxReconciler) commitPauseLifecycleUpdate(ctx context.Context, orch
 		if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
 			return nil
 		}
-		changed, prepErr := r.preparePauseLifecycle(&current, needsPause, expectedPauseID)
+		changed, prepErr := r.preparePauseLifecycle(&current, action, expectedPauseID)
 		if prepErr != nil || !changed {
 			return prepErr
 		}
@@ -154,7 +174,7 @@ func (r *SandboxReconciler) commitPauseLifecycleUpdate(ctx context.Context, orch
 	return updated, err
 }
 
-func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, needsPause bool, expectedPauseID string) (bool, error) {
+func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, action pauseLifecycleAction, expectedPauseID string) (bool, error) {
 	cfg := r.retentionConfig()
 	pause, err := lifecycle.ReadPause(current)
 	if err != nil {
@@ -163,7 +183,8 @@ func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, 
 	if current.Annotations[lifecycle.AnnotationExpiration] != "" {
 		return false, nil
 	}
-	if needsPause {
+	switch action {
+	case pauseLifecycleAccept:
 		if current.Spec.State != apiv1alpha2.SandboxStatePaused || pause != nil || !pauseLifecycleEligible(current) {
 			return false, nil
 		}
@@ -172,22 +193,30 @@ func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, 
 			return false, nil
 		}
 		return err == nil, err
-	}
-	if current.Spec.State != apiv1alpha2.SandboxStateRunning {
-		return false, nil
-	}
-	if pause != nil {
-		if pause.ID != expectedPauseID {
+	case pauseLifecycleSyncRetention:
+		if current.Spec.State != apiv1alpha2.SandboxStatePaused || pause == nil || pause.ID != expectedPauseID {
 			return false, nil
 		}
-	} else if expectedPauseID != "" || !lifecycle.LegacyPausedCheckpoint(current) {
+		return lifecycle.SyncPausedRetentionDeadline(current, r.now(), cfg)
+	case pauseLifecycleResume:
+		if current.Spec.State != apiv1alpha2.SandboxStateRunning {
+			return false, nil
+		}
+		if pause != nil {
+			if pause.ID != expectedPauseID {
+				return false, nil
+			}
+		} else if expectedPauseID != "" || !lifecycle.LegacyPausedCheckpoint(current) {
+			return false, nil
+		}
+		// Do not revive a paused Sandbox whose retention deadline already elapsed.
+		if pausedExp := lifecycle.EffectiveExpiration(current, cfg); pausedExp != nil && !r.now().Before(pausedExp.Time) {
+			return false, nil
+		}
+		return true, r.prepareDeclarativeResume(current, pause)
+	default:
 		return false, nil
 	}
-	// Do not revive a paused Sandbox whose retention deadline already elapsed.
-	if pausedExp := lifecycle.EffectiveExpiration(current, cfg); pausedExp != nil && !r.now().Before(pausedExp.Time) {
-		return false, nil
-	}
-	return true, r.prepareDeclarativeResume(current, pause)
 }
 
 func (r *SandboxReconciler) surfaceInvalidDeclarativeResumeCondition(ctx context.Context, sandbox *apiv1alpha2.Sandbox, message string) error {

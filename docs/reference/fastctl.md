@@ -65,6 +65,8 @@ Update:
 ```bash
 fastctl update my-sandbox --expire-time 1785376800
 fastctl update my-sandbox --expire-time 0
+fastctl update my-sandbox --paused-retention 720h
+fastctl update my-sandbox --paused-retention unlimited
 fastctl update my-sandbox --metadata owner=team-b
 fastctl update my-sandbox --delete-metadata tier
 fastctl update my-sandbox --failure-policy AutoRecreate

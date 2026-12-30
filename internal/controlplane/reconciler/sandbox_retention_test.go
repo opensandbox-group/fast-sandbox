@@ -999,3 +999,155 @@ func TestReconcilerDeclarativeResumeOfPreUpgradePausedCheckpoint(t *testing.T) {
 		fastlet.mu.Unlock()
 	})
 }
+
+func TestReconcilerDeclarativePausedRetentionUpdate(t *testing.T) {
+	baseNow := time.Date(2026, time.December, 29, 10, 0, 0, 0, time.UTC)
+
+	t.Run("extend_switch_unlimited_and_tighten_requeue", func(t *testing.T) {
+		now := baseNow
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 24 * time.Hour},
+		}
+		_, err := lifecycle.AcceptPause(current, "", baseNow, reconciler.Retention)
+		require.NoError(t, err)
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.PausedExpireTime = lifecycle.PausedExpiration(current, reconciler.Retention)
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-decl-1", ManifestRef: "s3://bucket/decl1/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &metav1.Time{Time: baseNow},
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		// Declaratively extend to 72h at baseNow + 2h.
+		now = baseNow.Add(2 * time.Hour)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 72 * time.Hour},
+		}
+		require.NoError(t, reconciler.Update(t.Context(), current))
+
+		res, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, PausedRequeueInterval, res.RequeueAfter)
+
+		afterExtend := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.NotNil(t, afterExtend.Status.Runtime.PausedExpireTime)
+		require.Equal(t, baseNow.Add(72*time.Hour).UTC(), afterExtend.Status.Runtime.PausedExpireTime.UTC())
+
+		// Declaratively switch to Unlimited -> clears PausedExpireTime and stops periodic requeue.
+		afterExtend.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode: apiv1alpha2.PausedRetentionModeUnlimited,
+		}
+		require.NoError(t, reconciler.Update(t.Context(), afterExtend))
+
+		res, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+
+		afterUnlim := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Nil(t, afterUnlim.Status.Runtime.PausedExpireTime)
+		require.Nil(t, lifecycle.PausedExpiration(afterUnlim, reconciler.Retention))
+
+		// Declaratively shorten to 2h10m (10m remaining from baseNow+2h) -> tightens RequeueAfter to 10m.
+		afterUnlim.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 2*time.Hour + 10*time.Minute},
+		}
+		require.NoError(t, reconciler.Update(t.Context(), afterUnlim))
+
+		res, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, 10*time.Minute, res.RequeueAfter)
+
+		afterShorten := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.NotNil(t, afterShorten.Status.Runtime.PausedExpireTime)
+		require.Equal(t, baseNow.Add(2*time.Hour+10*time.Minute).UTC(), afterShorten.Status.Runtime.PausedExpireTime.UTC())
+	})
+
+	t.Run("shorten_past_now_expires_immediately", func(t *testing.T) {
+		now := baseNow.Add(2 * time.Hour)
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 24 * time.Hour},
+		}
+		_, err := lifecycle.AcceptPause(current, "", baseNow, reconciler.Retention)
+		require.NoError(t, err)
+		// Direct CRD patch shortens duration to 1h while 2h have already elapsed.
+		current.Spec.PausedRetention.Duration = &metav1.Duration{Duration: time.Hour}
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-decl-short", ManifestRef: "s3://bucket/declshort/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &metav1.Time{Time: baseNow},
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		requirePausedSandboxExpired(t, reconciler, sandbox.Name)
+		after := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.True(t, lifecycle.PausedExpired(after))
+	})
+
+	t.Run("anti_resurrection_after_old_deadline_elapsed", func(t *testing.T) {
+		now := baseNow.Add(25 * time.Hour)
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 24 * time.Hour},
+		}
+		_, err := lifecycle.AcceptPause(current, "", baseNow, reconciler.Retention)
+		require.NoError(t, err)
+		// After old 24h deadline elapsed, caller tries to extend to Unlimited via CRD patch.
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode: apiv1alpha2.PausedRetentionModeUnlimited,
+		}
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-decl-no-revive", ManifestRef: "s3://bucket/norevive/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &metav1.Time{Time: baseNow},
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		requirePausedSandboxExpired(t, reconciler, sandbox.Name)
+		after := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.True(t, lifecycle.PausedExpired(after))
+	})
+}

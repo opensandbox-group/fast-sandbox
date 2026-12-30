@@ -1788,6 +1788,8 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		sandbox.Spec.RecoveryTimeoutSeconds = value.RecoveryTimeoutSeconds
 	case *fastpathv2.UpdateSandboxRequest_ActionBindings:
 		return s.applyActionBindingsUpdate(ctx, sandbox, value.ActionBindings)
+	case *fastpathv2.UpdateSandboxRequest_PausedRetention:
+		return s.applyPausedRetentionUpdate(sandbox, value.PausedRetention)
 	default:
 		return status.Error(codes.InvalidArgument, "unknown Sandbox update")
 	}

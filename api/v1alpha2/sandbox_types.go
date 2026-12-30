@@ -194,10 +194,11 @@ type SandboxSpec struct {
 	ExpireTime *metav1.Time `json:"expireTime,omitempty"`
 
 	// PausedRetention controls how long a paused Sandbox and its checkpoint
-	// remain resumable after each Pause is accepted. Immutable after creation
-	// by convention (enforced on FastPath; CRDs ship without CEL for Kubernetes
-	// 1.22+ compatibility). When omitted on create, the control plane applies
-	// the cluster default.
+	// remain resumable after each Pause is accepted. When omitted on create,
+	// the control plane applies the cluster default. Updates while Running
+	// apply to subsequent pauses; updates while Paused recompute
+	// status.runtime.pausedExpireTime from pause acceptance when the active
+	// pause has not yet expired.
 	// +optional
 	PausedRetention *PausedRetentionPolicy `json:"pausedRetention,omitempty"`
 

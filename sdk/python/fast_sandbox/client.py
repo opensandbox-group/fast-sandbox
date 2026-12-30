@@ -187,6 +187,25 @@ class Client:
             metadata=grpc_metadata(),
         )
 
+    def set_paused_retention(
+        self,
+        name: str,
+        paused_retention: int | str,
+        namespace: Optional[str] = None,
+        *,
+        expected_generation: int = 0,
+        expected_uid: str = "",
+    ):
+        """Update the paused checkpoint retention policy on an existing Sandbox."""
+        return self._stub.UpdateSandbox(
+            fastpath_pb2.UpdateSandboxRequest(
+                sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
+                expected_generation=expected_generation,
+                paused_retention=_paused_retention(paused_retention),
+            ),
+            metadata=grpc_metadata(),
+        )
+
     def resolve_endpoint(
         self,
         name: str,

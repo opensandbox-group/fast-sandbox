@@ -463,3 +463,160 @@ func TestPauseRecordOptimizeSingleUseLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyPausedRetentionUpdate(t *testing.T) {
+	now := time.Date(2026, time.December, 29, 10, 0, 0, 0, time.UTC)
+	cfg := RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+	}
+
+	// Running Sandbox: updates spec.pausedRetention for subsequent pauses.
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-mut", UID: "uid-mut", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State: apiv1alpha2.SandboxStateRunning,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeDuration,
+				Duration: &metav1.Duration{Duration: 24 * time.Hour},
+			},
+		},
+	}
+	err := ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 48 * time.Hour},
+	}, now, cfg)
+	require.NoError(t, err)
+	require.Equal(t, 48*time.Hour, sb.Spec.PausedRetention.Duration.Duration)
+
+	// Pause at now: deadline is now + 48h.
+	pauseRec, err := AcceptPause(sb, "p1", now, cfg)
+	require.NoError(t, err)
+	origPauseID := pauseRec.ID
+	require.Equal(t, now.Add(48*time.Hour), pauseRec.PausedExpireTime.Time)
+
+	// Extend while paused at now + 10h: recomputed from pause.AcceptedAt (not now), PauseID preserved.
+	later := now.Add(10 * time.Hour)
+	err = ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 72 * time.Hour},
+	}, later, cfg)
+	require.NoError(t, err)
+	updatedRec, err := ReadPause(sb)
+	require.NoError(t, err)
+	require.Equal(t, origPauseID, updatedRec.ID)
+	require.Equal(t, now.Add(72*time.Hour).UTC(), updatedRec.PausedExpireTime.UTC())
+
+	// Shorten below elapsed duration (10h elapsed, requesting 8h) fails fast with ErrPausedRetentionElapsed.
+	err = ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 8 * time.Hour},
+	}, later, cfg)
+	require.ErrorIs(t, err, ErrPausedRetentionElapsed)
+	// Previous deadline must remain intact.
+	require.Equal(t, now.Add(72*time.Hour).UTC(), PausedExpiration(sb, cfg).UTC())
+
+	// Switch to Unlimited clears PausedExpireTime.
+	err = ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode: apiv1alpha2.PausedRetentionModeUnlimited,
+	}, later, cfg)
+	require.NoError(t, err)
+	require.Nil(t, PausedExpiration(sb, cfg))
+
+	// Switch back to finite 20h (> 10h elapsed) sets deadline to now + 20h.
+	err = ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 20 * time.Hour},
+	}, later, cfg)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(20*time.Hour).UTC(), PausedExpiration(sb, cfg).UTC())
+
+	// Anti-resurrection: once old deadline (now + 20h) has elapsed, extending fails with ErrExpired.
+	err = ApplyPausedRetentionUpdate(sb, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 96 * time.Hour},
+	}, now.Add(20*time.Hour), cfg)
+	require.ErrorIs(t, err, ErrExpired)
+
+	// LegacyPausedCheckpoint without AnnotationPause materializes PauseRecord and updates deadline.
+	legacyPausedAt := metav1.NewTime(now)
+	legacyOldExpire := metav1.NewTime(now.Add(24 * time.Hour))
+	legacy := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-legacy", UID: "uid-legacy", Generation: 2, ResourceVersion: "5"},
+		Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStatePaused},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:            apiv1alpha2.RuntimePaused,
+				PausedExpireTime: &legacyOldExpire,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID: "ckpt-legacy",
+					PausedAt:     &legacyPausedAt,
+				},
+			},
+		},
+	}
+	err = ApplyPausedRetentionUpdate(legacy, &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 72 * time.Hour},
+	}, now.Add(2*time.Hour), cfg)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(72*time.Hour).UTC(), PausedExpiration(legacy, cfg).UTC())
+}
+
+func TestSyncPausedRetentionDeadline(t *testing.T) {
+	now := time.Date(2026, time.December, 29, 10, 0, 0, 0, time.UTC)
+	cfg := RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+	}
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-sync", UID: "uid-sync", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State: apiv1alpha2.SandboxStateRunning,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeDuration,
+				Duration: &metav1.Duration{Duration: 24 * time.Hour},
+			},
+		},
+	}
+	_, err := AcceptPause(sb, "", now, cfg)
+	require.NoError(t, err)
+	require.False(t, PausedRetentionNeedsSync(sb, now.Add(time.Hour), cfg))
+
+	// Declarative CRD edit to 72h while unexpired -> needs sync and updates PauseRecord.
+	sb.Spec.PausedRetention.Duration = &metav1.Duration{Duration: 72 * time.Hour}
+	require.True(t, PausedRetentionNeedsSync(sb, now.Add(time.Hour), cfg))
+	changed, err := SyncPausedRetentionDeadline(sb, now.Add(time.Hour), cfg)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, now.Add(72*time.Hour).UTC(), PausedExpiration(sb, cfg).UTC())
+	require.False(t, PausedRetentionNeedsSync(sb, now.Add(time.Hour), cfg))
+
+	// Declarative CRD edit to Unlimited -> clears deadline.
+	sb.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+	changed, err = SyncPausedRetentionDeadline(sb, now.Add(2*time.Hour), cfg)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Nil(t, PausedExpiration(sb, cfg))
+
+	// Declarative CRD edit back to 10h at now+2h -> sets deadline to now+10h.
+	sb.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 10 * time.Hour},
+	}
+	changed, err = SyncPausedRetentionDeadline(sb, now.Add(2*time.Hour), cfg)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, now.Add(10*time.Hour).UTC(), PausedExpiration(sb, cfg).UTC())
+
+	// Anti-resurrection: after old deadline (now+10h) elapses, patching spec to 96h must NOT sync.
+	sb.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+		Mode:     apiv1alpha2.PausedRetentionModeDuration,
+		Duration: &metav1.Duration{Duration: 96 * time.Hour},
+	}
+	require.False(t, PausedRetentionNeedsSync(sb, now.Add(10*time.Hour), cfg))
+	changed, err = SyncPausedRetentionDeadline(sb, now.Add(10*time.Hour), cfg)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, now.Add(10*time.Hour).UTC(), PausedExpiration(sb, cfg).UTC())
+}

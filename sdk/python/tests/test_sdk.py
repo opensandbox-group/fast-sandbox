@@ -280,6 +280,26 @@ class SDKTest(unittest.TestCase):
         sandbox.resume(request_id="resume-2")
         self.assertFalse(self.stub.resume_requests[-1].HasField("expires_at_unix_seconds"))
 
+        prev_gen = sandbox.generation
+        resp = sandbox.set_paused_retention(172800)
+        update_req = self.stub.update_requests[-1]
+        self.assertEqual("sandbox-ret", update_req.sandbox.namespaced_name.name)
+        self.assertEqual(sandbox.sandbox_uid, update_req.sandbox.expected_uid)
+        self.assertEqual(prev_gen, update_req.expected_generation)
+        self.assertEqual(
+            fastpath_pb2.PAUSED_RETENTION_MODE_DURATION,
+            update_req.paused_retention.mode,
+        )
+        self.assertEqual(172800, update_req.paused_retention.duration_seconds)
+        self.assertEqual(resp.committed_generation, sandbox.generation)
+
+        sandbox.set_paused_retention("unlimited")
+        self.assertEqual(
+            fastpath_pb2.PAUSED_RETENTION_MODE_UNLIMITED,
+            self.stub.update_requests[-1].paused_retention.mode,
+        )
+        self.assertEqual(0, self.stub.update_requests[-1].paused_retention.duration_seconds)
+
 
 if __name__ == "__main__":
     unittest.main()

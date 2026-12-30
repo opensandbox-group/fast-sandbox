@@ -949,9 +949,7 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 			supersededPublishing = current.Status.Runtime.Checkpoint.DeepCopy()
 		}
 		current.Status.Runtime.Checkpoint = checkpoint.DeepCopy()
-		if pause, err := lifecycle.ReadPause(&current); err == nil && pause != nil {
-			current.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
-		}
+		current.Status.Runtime.PausedExpireTime = lifecycle.PausedExpiration(&current, r.retentionConfig())
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
