@@ -133,28 +133,30 @@ func (l *lazyDeviceLister) release(ctx context.Context, token fastReleaseToken, 
 	return nil, relErr
 }
 
+var persistDeleteState = writeStateAtomic
+
 func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLayout, state *sandboxState) error {
 	var failures []error
-	persistWithStatus := func() bool {
+	persistState := func() (bool, error) {
 		// The home may already be gone (a create that crashed before its
 		// first write); there is nothing to record into then. Use atomic
 		// tmp+rename without fsync: process-crash retries see the renamed
 		// state.json in page cache, while a host reboot invalidates ublkd's
 		// socket generation stamp and falls back to /v1/list automatically.
 		if !pathExists(layout.home) {
-			return false
+			return false, nil
 		}
-		if err := writeStateAtomic(layout.home, state); err != nil {
+		if err := persistDeleteState(layout.home, state); err != nil {
 			failures = append(failures, err)
-			return false
+			return false, err
 		}
-		return true
+		return true, nil
 	}
 	if err := syncSharedSnapfilesAlias(layout.home, state); err != nil {
 		return err
 	}
 	state.Phase = phaseDeleting
-	persistWithStatus()
+	_, _ = persistState()
 
 	// The VMM holds both devices open; nothing below is safe while it runs.
 	if err := stopFirecracker(state.Firecracker, layout.apiSocket); err != nil {
@@ -183,7 +185,14 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 	// Clear the one-shot fast-release socket tokens on disk before dialing
 	// /v1/release so an interrupted delete retry always falls back to /v1/list
 	// config matching and can never release a pooled dev_id recycled to another VM.
-	if !persistWithStatus() {
+	// If a valid token could not be cleared on disk, return a retryable error
+	// before either release path runs so ublkd cannot recycle dev_id while the
+	// stale token still sits on disk.
+	persisted, persistErr := persistState()
+	if !persisted {
+		if persistErr != nil && (rootfsToken.valid || snapToken.valid) {
+			return errors.Join(failures...)
+		}
 		rootfsToken.valid = false
 		snapToken.valid = false
 	}
@@ -217,7 +226,7 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 			failures = append(failures, err)
 		}
 	}
-	persistWithStatus()
+	_, _ = persistState()
 	return errors.Join(failures...)
 }
 
