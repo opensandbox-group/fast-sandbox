@@ -234,6 +234,7 @@ func TestActiveStandbyFastPathFailoverLifecycle(t *testing.T) {
 		onServing:            labeler0.Claim,
 		maintainWhileServing: labeler0.Maintain,
 		beforeShutdown:       labeler0.Release,
+		fastDrainBudget:      25 * time.Millisecond,
 		gracefulStopTimeout:  2 * time.Second,
 	}
 
@@ -299,8 +300,10 @@ func TestActiveStandbyFastPathFailoverLifecycle(t *testing.T) {
 		t.Fatal("timed out waiting for in-flight RPC on leader 0")
 	}
 
-	// Trigger leader 0 shutdown: it must clear fast-sandbox.io/leader BEFORE
-	// finishing GracefulStop of the slow in-flight RPC.
+	// Trigger leader 0 shutdown: it must clear fast-sandbox.io/leader immediately
+	// AND return from Start(ctx0) after fastDrainBudget so controller-runtime can
+	// release the Lease without waiting up to 20s for the slow RPC, while
+	// WaitForDrain() keeps draining the slow in-flight RPC in the background.
 	cancel0()
 	require.Eventually(t, func() bool {
 		var p0 corev1.Pod
@@ -308,19 +311,25 @@ func TestActiveStandbyFastPathFailoverLifecycle(t *testing.T) {
 			return false
 		}
 		return p0.Labels[leaderPodLabelKey] == ""
-	}, time.Second, 10*time.Millisecond, "leader label must be removed immediately before slow RPC finishes draining")
+	}, time.Second, 10*time.Millisecond, "leader label must be removed immediately")
 
 	select {
-	case exitErr := <-errCh0:
-		t.Fatalf("leader 0 exited before draining in-flight RPC: %v", exitErr)
-	default:
+	case startErr := <-errCh0:
+		require.NoError(t, startErr)
+	case <-time.After(time.Second):
+		t.Fatal("Start(ctx0) blocked Lease release instead of detaching slow RPC drain")
 	}
 
-	close(svc0.release)
-	require.NoError(t, <-inFlightCh)
-	require.NoError(t, <-errCh0)
+	drainDone0 := make(chan error, 1)
+	go func() { drainDone0 <- srv0.WaitForDrain() }()
+	select {
+	case drainErr := <-drainDone0:
+		t.Fatalf("WaitForDrain exited before slow in-flight RPC completed: %v", drainErr)
+	case <-time.After(30 * time.Millisecond):
+	}
 
-	// Standby replica 1 now wins the Lease and starts serving immediately.
+	// Standby replica 1 immediately wins the Lease and serves new traffic WHILE
+	// leader 0 is still finishing its detached slow RPC drain.
 	ctx1, cancel1 := context.WithCancel(t.Context())
 	defer cancel1()
 	errCh1 := make(chan error, 1)
@@ -341,8 +350,14 @@ func TestActiveStandbyFastPathFailoverLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "promoted", resp1.GetName())
 
+	// Now let leader 0's slow RPC complete and verify WaitForDrain finishes cleanly.
+	close(svc0.release)
+	require.NoError(t, <-inFlightCh)
+	require.NoError(t, <-drainDone0)
+
 	cancel1()
 	require.NoError(t, <-errCh1)
+	require.NoError(t, srv1.WaitForDrain())
 }
 
 func TestAllInOneAndNetworkPolicyManifestContracts(t *testing.T) {
@@ -378,7 +393,7 @@ func TestAllInOneAndNetworkPolicyManifestContracts(t *testing.T) {
 		require.NoError(t, json.Unmarshal(mergedJSON, &merged))
 		require.Equal(t, appsv1.RollingUpdateDeploymentStrategyType, merged.Spec.Strategy.Type)
 		require.NotNil(t, merged.Spec.Template.Spec.TerminationGracePeriodSeconds)
-		require.GreaterOrEqual(t, *merged.Spec.Template.Spec.TerminationGracePeriodSeconds, int64(35))
+		require.GreaterOrEqual(t, *merged.Spec.Template.Spec.TerminationGracePeriodSeconds, int64(60))
 
 		envNames := make(map[string]bool)
 		for _, env := range merged.Spec.Template.Spec.Containers[0].Env {

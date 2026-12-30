@@ -93,7 +93,7 @@ Scale to 2–3 replicas for Active-Standby HA with no flag or `Service` edits:
 kubectl -n fast-sandbox-system scale deployment/fast-sandbox-controller --replicas=3
 ```
 
-On graceful shutdown (`SIGTERM`), the terminating Leader removes `fast-sandbox.io/leader` first, drains in-flight Fast-Path RPCs via `GracefulStop()` (emitting HTTP/2 `GOAWAY`), and releases `fast-sandbox-reconciler.sandbox.fast.io` so a warm Standby immediately starts serving `:9090` and claims `fast-sandbox.io/leader=true`. For production clusters, replace `fast-sandbox-route-keys` with secret-manager credentials rather than inheriting `config/dev`.
+On graceful shutdown (`SIGTERM`), the terminating Leader removes `fast-sandbox.io/leader` first, initiates `GracefulStop()` (closing `:9090` and emitting HTTP/2 `GOAWAY`), and detaches any slow (`>50ms`) in-flight RPC drain so `controller-runtime` immediately releases `fast-sandbox-reconciler.sandbox.fast.io` to a warm Standby without waiting up to 20s; the retiring Leader then finishes draining its remaining in-flight RPCs before process exit (`terminationGracePeriodSeconds: 60`). For production clusters, replace `fast-sandbox-route-keys` with secret-manager credentials rather than inheriting `config/dev`.
 
 ### Zero-downtime migration between `--role=all` and split-role
 

@@ -19,7 +19,7 @@ spec:
         app: fast-sandbox-controller
         fast-sandbox.io/control-plane-role: controller
     spec:
-      terminationGracePeriodSeconds: 35
+      terminationGracePeriodSeconds: 60
       serviceAccountName: fast-sandbox-controller
       containers:
       - name: manager
@@ -95,7 +95,7 @@ spec:
         app: fast-sandbox-fastpath
         fast-sandbox.io/control-plane-role: fastpath
     spec:
-      terminationGracePeriodSeconds: 35
+      terminationGracePeriodSeconds: 60
       serviceAccountName: fast-sandbox-fastpath
       containers:
       - name: manager

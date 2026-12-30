@@ -452,6 +452,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		os.Exit(1)
 	}
 
+	var fastPathRunnable *fastPathServer
 	if role.RunsFastPath() {
 		if _, _, splitErr := net.SplitHostPort(fastPathAddress); splitErr != nil {
 			klog.ErrorS(splitErr, "Invalid FastPath bind address", "address", fastPathAddress)
@@ -492,7 +493,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			VolumeClaimTracker: volumeClaimTracker,
 		})
 		httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer)
-		fastPathRunnable := &fastPathServer{
+		fastPathRunnable = &fastPathServer{
 			address:        fastPathAddress,
 			leaderElection: role == controlplane.RoleAll && leaderElect,
 			grpcServer:     grpcServer,
@@ -532,8 +533,17 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		klog.ErrorS(http.ListenAndServe("localhost:6060", nil), "pprof server exited")
 	}()
 	klog.InfoS("starting control plane", "role", role, "leaderElection", leaderElect)
-	if err := manager.Start(runContext); err != nil {
-		klog.ErrorS(err, "Control-plane manager exited")
+	managerErr := manager.Start(runContext)
+	if fastPathRunnable != nil {
+		if drainErr := fastPathRunnable.WaitForDrain(); drainErr != nil {
+			klog.ErrorS(drainErr, "FastPath server drain failed")
+			if managerErr == nil {
+				managerErr = drainErr
+			}
+		}
+	}
+	if managerErr != nil {
+		klog.ErrorS(managerErr, "Control-plane manager exited")
 		os.Exit(1)
 	}
 }

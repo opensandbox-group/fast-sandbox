@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -18,6 +19,7 @@ const (
 	defaultFastPathGracefulStopTimeout  = 20 * time.Second
 	defaultFastPathHTTPShutdownTimeout  = 10 * time.Second
 	defaultFastPathForceStopWait        = 2 * time.Second
+	defaultFastPathFastDrainBudget      = 50 * time.Millisecond
 	defaultFastPathBeforeShutdownBudget = defaultLeaderLabelReleaseTimeout
 )
 
@@ -26,10 +28,15 @@ var (
 	_ manager.LeaderElectionRunnable = (*fastPathServer)(nil)
 )
 
+type fastPathDrainState struct {
+	done chan struct{}
+	err  error
+}
+
 // fastPathServer runs the FastPath gRPC server and optional gRPC-Web HTTP
 // server together as a controller-runtime Runnable so they start after caches
 // sync (and after winning the Lease when leaderElection is enabled) and drain
-// in-flight RPCs before caches stop.
+// in-flight RPCs cleanly on shutdown.
 type fastPathServer struct {
 	address              string
 	leaderElection       bool
@@ -43,8 +50,12 @@ type fastPathServer struct {
 	maintainWhileServing func(context.Context)
 	beforeShutdown       func(context.Context) error
 	beforeShutdownBudget time.Duration
+	fastDrainBudget      time.Duration
 	gracefulStopTimeout  time.Duration
 	forceStopWait        time.Duration
+
+	drainMu    sync.Mutex
+	drainState *fastPathDrainState
 }
 
 func (s *fastPathServer) NeedLeaderElection() bool {
@@ -126,8 +137,7 @@ func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-c
 	select {
 	case <-ctx.Done():
 		preDrain()
-		grpcErr, httpErr := s.drainBothServers(grpcErrCh, httpErrCh)
-		return ignoreExpectedShutdownErrors(grpcErr, httpErr)
+		return s.drainOnCancel(grpcErrCh, httpErrCh)
 	case grpcErr := <-grpcErrCh:
 		preDrain()
 		s.shutdownHTTP(time.Now().Add(s.effectiveGracefulStopTimeout()))
@@ -148,6 +158,63 @@ func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-c
 		}
 		return fmt.Errorf("fastpath HTTP server exited: %w", httpErr)
 	}
+}
+
+// drainOnCancel initiates HTTP Shutdown and gRPC GracefulStop immediately (closing
+// listening sockets and broadcasting HTTP/2 GOAWAY). When leaderElection is
+// enabled, Start(ctx) only blocks up to fastDrainBudget so controller-runtime's
+// engageStopProcedure can release the Lease without a 20s zero-endpoint gap;
+// any slower in-flight RPCs continue draining and are awaited by WaitForDrain
+// before process exit.
+func (s *fastPathServer) drainOnCancel(grpcErrCh, httpErrCh <-chan error) error {
+	state := &fastPathDrainState{done: make(chan struct{})}
+	s.drainMu.Lock()
+	s.drainState = state
+	s.drainMu.Unlock()
+
+	go func() {
+		defer close(state.done)
+		grpcErr, httpErr := s.drainBothServers(grpcErrCh, httpErrCh)
+		state.err = ignoreExpectedShutdownErrors(grpcErr, httpErr)
+	}()
+
+	if !s.leaderElection {
+		<-state.done
+		return state.err
+	}
+
+	fastBudget := min(s.effectiveFastDrainBudget(), s.effectiveGracefulStopTimeout())
+	timer := time.NewTimer(fastBudget)
+	defer timer.Stop()
+	select {
+	case <-state.done:
+		return state.err
+	case <-timer.C:
+		klog.InfoS("FastPath detaching slow in-flight RPC drain so leader election Lease can release immediately",
+			"fastDrainBudget", fastBudget.String(),
+			"gracefulStopTimeout", s.effectiveGracefulStopTimeout().String())
+		return nil
+	}
+}
+
+// WaitForDrain awaits completion of any slow in-flight RPC drain that detached
+// from Start(ctx) during leader step-down. Safe to call when Start never ran.
+func (s *fastPathServer) WaitForDrain() error {
+	s.drainMu.Lock()
+	state := s.drainState
+	s.drainMu.Unlock()
+	if state == nil {
+		return nil
+	}
+	<-state.done
+	return state.err
+}
+
+func (s *fastPathServer) effectiveFastDrainBudget() time.Duration {
+	if s.fastDrainBudget > 0 {
+		return s.fastDrainBudget
+	}
+	return defaultFastPathFastDrainBudget
 }
 
 func (s *fastPathServer) ensureListeners(ctx context.Context) error {

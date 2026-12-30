@@ -17,7 +17,7 @@ spec:
       labels:
         fast-sandbox.io/control-plane-role: all
     spec:
-      terminationGracePeriodSeconds: 35
+      terminationGracePeriodSeconds: 60
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

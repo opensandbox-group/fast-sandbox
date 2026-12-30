@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -614,4 +619,75 @@ func TestFastPathServerOnServingErrorStopsCleanly(t *testing.T) {
 		_ = dialConn.Close()
 		t.Fatalf("expected FastPath listener %s to be closed after onServing failure", boundAddr)
 	}
+}
+
+func TestBuildFastPathHTTPListenFunc(t *testing.T) {
+	require.Nil(t, buildFastPathHTTPListenFunc(nil, nil))
+
+	plainServer := newFastPathHTTPServer(8090, grpc.NewServer())
+	require.NotNil(t, plainServer)
+	plainServer.Server.Addr = "127.0.0.1:0"
+	plainListen := buildFastPathHTTPListenFunc(plainServer, nil)
+	require.NotNil(t, plainListen)
+
+	plainLis, err := plainListen(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, plainLis.Addr().String())
+	require.NoError(t, plainLis.Close())
+
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pubKey, privKey)
+	require.NoError(t, err)
+
+	baseTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2"},
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privKey}},
+	}
+	tlsServer := newFastPathHTTPServer(8443, grpc.NewServer())
+	tlsServer.Server.Addr = "127.0.0.1:0"
+	tlsListen := buildFastPathHTTPListenFunc(tlsServer, baseTLS)
+	require.NotNil(t, tlsListen)
+
+	tlsLis, err := tlsListen(t.Context())
+	require.NoError(t, err)
+	defer tlsLis.Close()
+	// Base TLS config used by native HTTP/2 gRPC must not be mutated.
+	require.Equal(t, []string{"h2"}, baseTLS.NextProtos)
+
+	acceptDone := make(chan error, 1)
+	go func() {
+		srvConn, acceptErr := tlsLis.Accept()
+		if acceptErr != nil {
+			acceptDone <- acceptErr
+			return
+		}
+		defer srvConn.Close()
+		acceptDone <- srvConn.(*tls.Conn).HandshakeContext(t.Context())
+	}()
+
+	roots := x509.NewCertPool()
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots.AddCert(cert)
+	clientConn, err := tls.Dial("tcp", tlsLis.Addr().String(), &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: "localhost",
+		RootCAs:    roots,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "http/1.1", clientConn.ConnectionState().NegotiatedProtocol)
+	require.NoError(t, clientConn.Close())
+	require.NoError(t, <-acceptDone)
 }
