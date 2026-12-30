@@ -88,7 +88,7 @@ func TestGuestVMNetNSDriverPrepare(t *testing.T) {
 	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1")
 	require.NotContains(t, joined, "net.ipv4.conf.all.proxy_arp=1")
 	// Best-effort ARP retransmit tuning is combined into one call.
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100")
+	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=15 net.ipv4.neigh.vmtap0.mcast_solicit=20 net.ipv4.neigh.eth0.retrans_time_ms=100")
 	// The filter rules (OUTPUT + FORWARD) accept the gateway, reject siblings,
 	// accept guest egress/ingress, and accept established connections — without
 	// redundant -C probes on a fresh namespace.
@@ -319,7 +319,7 @@ func TestGuestNATBatchPrepareAndReplay(t *testing.T) {
 		"ip -batch -",
 		"ip -n ns-2 -batch -",
 		"ip netns exec ns-2 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1",
-		"ip netns exec ns-2 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100",
+		"ip netns exec ns-2 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=15 net.ipv4.neigh.vmtap0.mcast_solicit=20 net.ipv4.neigh.eth0.retrans_time_ms=100",
 		"ip netns exec ns-2 iptables-restore --noflush",
 	}, runner.commands)
 }
