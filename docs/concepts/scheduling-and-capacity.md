@@ -159,7 +159,7 @@ Fastlet heartbeats report an image inventory and cache revision. Normalized imag
 
 Inventory is a placement hint. It does not prove that a specific Create avoided pull or unpack work, so per-request cache metrics remain `unknown` unless the runtime backend reports a trustworthy result.
 
-`warmImages` are prepared asynchronously. Firecracker OCI template metadata can be evicted by the node's metadata LRU. Fastlets can become Ready before prewarming finishes, and the scheduler uses cache state as it arrives.
+`warmImages` are prepared asynchronously. Firecracker OCI template metadata can be evicted by the node's metadata LRU. Fastlets can become Ready before prewarming finishes, and the scheduler uses cache state as it arrives. Pools opting into `fast-sandbox.io/warm-images-mode: push-v1` reconcile `spec.warmImages` additions, removals, and clears in place without triggering a Fastlet Pod rollout and report target acceptance via the `WarmImagesSynced` Pool condition.
 
 Protected cache classes include:
 

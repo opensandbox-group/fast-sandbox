@@ -342,13 +342,17 @@ func (m *Manager) ensureKindCluster(ctx context.Context) error {
 }
 
 func (m *Manager) ensureBaseImages(ctx context.Context) error {
-	if _, err := m.run(ctx, "docker", "image", "inspect", "alpine:latest"); err != nil {
-		if _, err := m.runLive(ctx, "docker", "pull", "alpine:latest"); err != nil {
+	for _, image := range []string{"alpine:latest", "alpine:3.19"} {
+		if _, err := m.run(ctx, "docker", "image", "inspect", image); err != nil {
+			if _, err := m.runLive(ctx, "docker", "pull", image); err != nil {
+				return err
+			}
+		}
+		if _, err := m.runLive(ctx, kindCommand, kindLoadSubcommand, kindLoadImageArg, image, flagName, m.settings.ClusterName); err != nil {
 			return err
 		}
 	}
-	_, err := m.runLive(ctx, kindCommand, kindLoadSubcommand, kindLoadImageArg, "alpine:latest", flagName, m.settings.ClusterName)
-	return err
+	return nil
 }
 
 func (m *Manager) kindConfigForCreate() (string, error) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -61,14 +62,17 @@ type FastletInfo struct {
 	PoolName  string
 	PoolUID   string
 
-	RuntimeName         apiv1alpha2.RuntimeName
-	RuntimeProfileHash  string
-	ResourceProfileHash string
-	InfraRevision       string
-	FastletRevision     string
-	InfraReady          bool
-	PreparedArtifacts   []string
-	WarmImages          []fastletapi.WarmImageState
+	RuntimeName          apiv1alpha2.RuntimeName
+	RuntimeProfileHash   string
+	ResourceProfileHash  string
+	InfraRevision        string
+	FastletRevision      string
+	InfraReady           bool
+	PreparedArtifacts    []string
+	PushWarmImages       bool
+	WarmImagesGeneration int64
+	WarmImagesRevision   string
+	WarmImages           []fastletapi.WarmImageState
 	// Capabilities are the heartbeat-advertised feature capabilities
 	// (fastletapi.CapabilityXxx). Dispatch sites gate on them so a request
 	// whose semantics an old Fastlet would silently ignore never reaches
@@ -393,6 +397,8 @@ func preserveHeartbeat(target *FastletInfo, previous FastletInfo) {
 	target.resourceFence = previous.resourceFence
 	target.Images = append([]string(nil), previous.Images...)
 	target.PreparedArtifacts = append([]string(nil), previous.PreparedArtifacts...)
+	target.WarmImagesGeneration = previous.WarmImagesGeneration
+	target.WarmImagesRevision = previous.WarmImagesRevision
 	target.WarmImages = cloneWarmImageStates(previous.WarmImages)
 	target.Capabilities = append([]string(nil), previous.Capabilities...)
 	target.CacheEpoch = previous.CacheEpoch
@@ -404,24 +410,41 @@ func preserveHeartbeat(target *FastletInfo, previous FastletInfo) {
 	target.RejectedUntil = previous.RejectedUntil
 }
 
+// HeartbeatObservation summarizes warm-image relevant state transitions
+// computed atomically while applying a heartbeat under the Fastlet slot lock,
+// avoiding extra FastletInfo copies on steady-state periodic heartbeats.
+type HeartbeatObservation struct {
+	Namespace         string
+	PoolName          string
+	PodName           string
+	PodUID            string
+	WarmSyncNeeded    bool
+	WarmStatusChanged bool
+}
+
 func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, heartbeat *fastletapi.HeartbeatResponse, observedAt time.Time) error {
+	_, err := r.ApplyHeartbeatWithObservation(id, expectedPodUID, heartbeat, observedAt)
+	return err
+}
+
+func (r *InMemoryRegistry) ApplyHeartbeatWithObservation(id FastletID, expectedPodUID string, heartbeat *fastletapi.HeartbeatResponse, observedAt time.Time) (HeartbeatObservation, error) {
 	if heartbeat == nil {
-		return errors.New("heartbeat is nil")
+		return HeartbeatObservation{}, errors.New("heartbeat is nil")
 	}
 	r.mu.RLock()
 	slot := r.fastlets[id]
 	r.mu.RUnlock()
 	if slot == nil {
-		return ErrFastletNotFound
+		return HeartbeatObservation{}, ErrFastletNotFound
 	}
 	slot.mu.Lock()
 	if slot.info.PodUID == "" || slot.info.PodUID != expectedPodUID || heartbeat.FastletPodUID != expectedPodUID {
 		slot.mu.Unlock()
-		return ErrStalePodIdentity
+		return HeartbeatObservation{}, ErrStalePodIdentity
 	}
 	if heartbeat.Cache.Epoch == slot.info.CacheEpoch && heartbeat.Sequence <= slot.info.HeartbeatSequence {
 		slot.mu.Unlock()
-		return ErrStaleHeartbeat
+		return HeartbeatObservation{}, ErrStaleHeartbeat
 	}
 	if (slot.info.RuntimeProfileHash != "" && heartbeat.RuntimeProfileHash != slot.info.RuntimeProfileHash) ||
 		(slot.info.ResourceProfileHash != "" && heartbeat.ResourceProfileHash != slot.info.ResourceProfileHash) ||
@@ -429,14 +452,18 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 		slot.info.RuntimeReady = false
 		slot.info.LastHeartbeat = observedAt
 		slot.mu.Unlock()
-		return ErrProfileMismatch
+		return HeartbeatObservation{}, ErrProfileMismatch
 	}
+
+	observation := computeHeartbeatObservation(&slot.info, heartbeat)
 
 	slot.info.RuntimeReady = heartbeat.RuntimeReady
 	slot.info.NodeRuntimeUnavailable = heartbeat.NodeRuntimeUnavailable
 	slot.info.InfraReady = heartbeat.InfraReady
 	slot.info.Draining = slot.info.DrainRequested || heartbeat.Draining
 	slot.info.PreparedArtifacts = append([]string(nil), heartbeat.PreparedArtifacts...)
+	slot.info.WarmImagesGeneration = heartbeat.WarmImagesGeneration
+	slot.info.WarmImagesRevision = heartbeat.WarmImagesRevision
 	slot.info.WarmImages = cloneWarmImageStates(heartbeat.WarmImages)
 	slot.info.Capabilities = append([]string(nil), heartbeat.Capabilities...)
 	applyHeartbeatAdmission(&slot.info, heartbeat.Admission, observedAt)
@@ -485,7 +512,25 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 			r.maybeClearNodeRuntimeFence(nodeRuntimeKey{nodeName: nodeName, runtimeName: runtimeName}, observedAt)
 		}
 	}
-	return nil
+	return observation, nil
+}
+
+func computeHeartbeatObservation(before *FastletInfo, incoming *fastletapi.HeartbeatResponse) HeartbeatObservation {
+	firstObservation := before.LastHeartbeat.IsZero()
+	capabilityAppeared := !before.SupportsCapability(fastletapi.CapabilityInPlaceWarmImages) &&
+		slices.Contains(incoming.Capabilities, fastletapi.CapabilityInPlaceWarmImages)
+	epochChanged := before.CacheEpoch != incoming.Cache.Epoch
+	revisionChanged := before.WarmImagesGeneration != incoming.WarmImagesGeneration ||
+		before.WarmImagesRevision != incoming.WarmImagesRevision
+	syncNeeded := before.PushWarmImages && (firstObservation || capabilityAppeared || epochChanged || revisionChanged)
+	return HeartbeatObservation{
+		Namespace:         before.Namespace,
+		PoolName:          before.PoolName,
+		PodName:           before.PodName,
+		PodUID:            before.PodUID,
+		WarmSyncNeeded:    syncNeeded,
+		WarmStatusChanged: syncNeeded || !slices.Equal(before.WarmImages, incoming.WarmImages),
+	}
 }
 
 func applyHeartbeatAdmission(info *FastletInfo, incoming fastletapi.AdmissionStatus, observedAt time.Time) {

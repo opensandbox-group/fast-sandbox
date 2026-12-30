@@ -398,6 +398,12 @@ type WarmImageStatus struct {
 	LastError          string `json:"lastError,omitempty"`
 }
 
+// Warm-images update mode annotation and supported dynamic mode value.
+const (
+	WarmImagesModeAnnotation = "fast-sandbox.io/warm-images-mode"
+	WarmImagesModePushV1     = "push-v1"
+)
+
 // Pool condition types
 const (
 	PoolConditionRuntimeReady       = "RuntimeReady"
@@ -405,24 +411,31 @@ const (
 	PoolConditionRegistryReady      = "RegistryReady"
 	PoolConditionCapacityAvailable  = "CapacityAvailable"
 	PoolConditionScaleDownCandidate = "ScaleDownCandidate"
+	PoolConditionWarmImagesSynced   = "WarmImagesSynced"
 )
 
 // Pool condition reasons
 const (
-	ReasonRuntimeAvailable         = "RuntimeAvailable"
-	ReasonRuntimeUnavailable       = "RuntimeUnavailable"
-	ReasonRuntimeProfileInvalid    = "RuntimeProfileInvalid"
-	ReasonRuntimeCapabilityPending = "RuntimeCapabilityPending"
-	ReasonRuntimeUnsupported       = "RuntimeUnsupported"
-	ReasonResourceProfileInvalid   = "ResourceProfileInvalid"
-	ReasonInfraComponentsInvalid   = "InfraComponentsInvalid"
-	ReasonInfraComponentsAvailable = "InfraComponentsAvailable"
-	ReasonRegistryInvalid          = "RegistryInvalid"
-	ReasonRegistryAvailable        = "RegistryAvailable"
-	ReasonCapacityAvailable        = "CapacityAvailable"
-	ReasonPoolMaxReached           = "PoolMaxReached"
-	ReasonExcessCapacity           = "ExcessCapacity"
-	ReasonDemandReturned           = "DemandReturned"
+	ReasonRuntimeAvailable            = "RuntimeAvailable"
+	ReasonRuntimeUnavailable          = "RuntimeUnavailable"
+	ReasonRuntimeProfileInvalid       = "RuntimeProfileInvalid"
+	ReasonRuntimeCapabilityPending    = "RuntimeCapabilityPending"
+	ReasonRuntimeUnsupported          = "RuntimeUnsupported"
+	ReasonResourceProfileInvalid      = "ResourceProfileInvalid"
+	ReasonInfraComponentsInvalid      = "InfraComponentsInvalid"
+	ReasonInfraComponentsAvailable    = "InfraComponentsAvailable"
+	ReasonRegistryInvalid             = "RegistryInvalid"
+	ReasonRegistryAvailable           = "RegistryAvailable"
+	ReasonCapacityAvailable           = "CapacityAvailable"
+	ReasonPoolMaxReached              = "PoolMaxReached"
+	ReasonExcessCapacity              = "ExcessCapacity"
+	ReasonDemandReturned              = "DemandReturned"
+	ReasonWarmImagesAllSynced         = "AllSynced"
+	ReasonWarmImagesNoActiveFastlets  = "NoActiveFastlets"
+	ReasonWarmImagesPendingHeartbeat  = "PendingHeartbeat"
+	ReasonWarmImagesCapabilityMissing = "CapabilityMissing"
+	ReasonWarmImagesSyncFailed        = "SyncFailed"
+	ReasonInvalidWarmImagesMode       = "InvalidWarmImagesMode"
 )
 
 // +kubebuilder:object:root=true
