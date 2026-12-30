@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -683,4 +684,119 @@ func TestUpdateSandboxPausedRetentionRejectsPreReleasePausingAndAllowsPublishing
 	})
 	require.NoError(t, err)
 	require.Equal(t, now.Add(48*time.Hour).Unix(), getResp.GetSandbox().GetPausedExpiresAtUnixSeconds())
+}
+
+func TestUpdateSandboxPausedRetentionIgnoresStaleRouteCache(t *testing.T) {
+	t.Run("pause_checkpoint_status_lag", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		server, k8sClient, _, fastlet := newV2Server(t)
+		server.now = func() time.Time { return now }
+		server.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		req := createRequest("sb-stale-pause-cache")
+		req.ExpiresAtUnixSeconds = now.Add(time.Hour).Unix()
+		_, err := server.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		key := types.NamespacedName{Namespace: "default", Name: "sb-stale-pause-cache"}
+		var step1Snapshot *apiv1alpha2.Sandbox
+		fastlet.createSnapFn = func(snapReq *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Simulate APIServer bumping metadata.generation on Step-1 patchSandboxState
+			// while Status.Runtime.Checkpoint is still nil before Status().Update commits it.
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(t.Context(), key, &cur))
+			cur.Generation = 2
+			require.NoError(t, k8sClient.Update(t.Context(), &cur))
+			step1Snapshot = cur.DeepCopy()
+			step1Snapshot.Status.Runtime.State = apiv1alpha2.RuntimePausing
+			step1Snapshot.Status.Runtime.Checkpoint = nil
+			return succeededCheckpointFn("stale-cache-1")(snapReq)
+		}
+
+		pauseResp, err := server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sb-stale-pause-cache", "default"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), pauseResp.GetGeneration())
+		require.NotNil(t, step1Snapshot)
+
+		// RouteCache lags behind Status().Update: same generation=2, but Checkpoint is still nil.
+		server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(step1Snapshot).Build()
+
+		server.now = func() time.Time { return now.Add(time.Minute) }
+		_, err = server.UpdateSandbox(t.Context(), &fastpathv2.UpdateSandboxRequest{
+			Sandbox:            expectedReference("sb-stale-pause-cache", "default"),
+			ExpectedGeneration: pauseResp.GetGeneration(),
+			Update: &fastpathv2.UpdateSandboxRequest_PausedRetention{
+				PausedRetention: &fastpathv2.PausedRetentionPolicy{
+					Mode:            fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION,
+					DurationSeconds: int64((72 * time.Hour) / time.Second),
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), key, &persisted))
+		require.Equal(t, 72*time.Hour, persisted.Spec.PausedRetention.Duration.Duration)
+		require.Equal(t, now.Add(72*time.Hour).UTC(), lifecycle.PausedExpiration(&persisted, server.Retention).UTC())
+	})
+
+	t.Run("reset_stopped_status_lag", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		server, k8sClient, _, _ := newV2Server(t)
+		server.now = func() time.Time { return now }
+		server.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		key := types.NamespacedName{Namespace: "default", Name: "sb-stale-reset-cache"}
+		live := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       key.Name,
+				Namespace:  key.Namespace,
+				UID:        "uid-stale-reset-cache",
+				Generation: 3,
+			},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image:   "alpine:3.19",
+				PoolRef: "pool-a",
+				State:   apiv1alpha2.SandboxStateRunning,
+				PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+					Mode:     apiv1alpha2.PausedRetentionModeDuration,
+					Duration: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: apiv1alpha2.SandboxStatus{
+				Runtime: apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimeReady},
+			},
+		}
+		require.NoError(t, k8sClient.Create(t.Context(), live))
+		require.NoError(t, k8sClient.Status().Update(t.Context(), live))
+
+		// RouteCache lags behind reconcileReset's Status().Update: same generation=3, but RuntimeState is still Stopped.
+		stale := live.DeepCopy()
+		stale.Status.Runtime.State = apiv1alpha2.RuntimeStopped
+		server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(stale).Build()
+
+		_, err := server.UpdateSandbox(t.Context(), &fastpathv2.UpdateSandboxRequest{
+			Sandbox:            expectedReference(key.Name, key.Namespace),
+			ExpectedGeneration: 3,
+			Update: &fastpathv2.UpdateSandboxRequest_PausedRetention{
+				PausedRetention: &fastpathv2.PausedRetentionPolicy{
+					Mode:            fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION,
+					DurationSeconds: int64((72 * time.Hour) / time.Second),
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), key, &persisted))
+		require.Equal(t, 72*time.Hour, persisted.Spec.PausedRetention.Duration.Duration)
+	})
 }

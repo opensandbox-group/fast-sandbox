@@ -1692,7 +1692,7 @@ func (s *Server) UpdateSandbox(ctx context.Context, request *fastpathv2.UpdateSa
 			return nil, status.Errorf(codes.InvalidArgument, "metadata delete key %q is invalid: %s", name, problems[0])
 		}
 	}
-	initial, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
+	initial, err := s.initialSandboxForUpdate(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -1745,6 +1745,16 @@ func (s *Server) UpdateSandbox(ctx context.Context, request *fastpathv2.UpdateSa
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox updated", "committedGeneration", updated.Generation)
 	return &fastpathv2.UpdateSandboxResponse{Sandbox: protoIdentity(&updated), CommittedGeneration: updated.Generation}, nil
+}
+
+func (s *Server) initialSandboxForUpdate(ctx context.Context, request *fastpathv2.UpdateSandboxRequest) (*apiv1alpha2.Sandbox, error) {
+	if _, ok := request.Update.(*fastpathv2.UpdateSandboxRequest_PausedRetention); ok {
+		// paused_retention preconditions inspect Status.Runtime.State and
+		// Status.Runtime.Checkpoint, which advance via Status().Update without
+		// bumping metadata.generation; read durable state directly like ResumeSandbox.
+		return s.durableSandboxFromReference(ctx, request.Sandbox, request.ExpectedGeneration)
+	}
+	return s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 }
 
 func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.UpdateSandboxRequest) error {
