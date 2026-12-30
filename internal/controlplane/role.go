@@ -24,7 +24,8 @@ func (r Role) RunsFastPath() bool { return r == RoleFastPath || r == RoleAll }
 
 func (r Role) RunsControllers() bool { return r == RoleController || r == RoleAll }
 
-// All is intentionally a single-process development mode.
-// Production controller replicas use leader election; production FastPath
-// replicas never do.
-func (r Role) LeaderElection() bool { return r == RoleController }
+// LeaderElection reports whether the role enables leader election by default.
+// Both controller and co-located all default to leader election so scaling a
+// Deployment above one replica is fail-safe out of the box; fastpath replicas
+// remain multi-active.
+func (r Role) LeaderElection() bool { return r == RoleController || r == RoleAll }

@@ -57,11 +57,9 @@ flowchart LR
 
 One `controller` binary provides three deployment roles:
 
-- `--role=fastpath` runs Fast-Path without leader election;
+- `--role=fastpath` runs multi-active Fast-Path replicas without leader election;
 - `--role=controller` runs leader-elected Reconcilers;
-- `--role=all` combines both for development.
-
-The all-in-one role is not a production high-availability topology.
+- `--role=all` co-locates both in Active-Standby mode (`--leader-elect=true` by default; `1` replica for local development or `2`–`3` replicas for compact production HA, where only the elected Leader serves Fast-Path RPCs, runs Reconcilers, and advertises `fast-sandbox.io/leader=true` while Standby replicas stay warm).
 
 ## Control and data paths
 

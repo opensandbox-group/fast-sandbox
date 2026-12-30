@@ -6,11 +6,11 @@ Fast Sandbox provides split-role production manifests, a development overlay, op
 
 | Overlay | Purpose | Control-plane topology |
 |---|---|---|
-| `config/default` | Production base | Multi-active Fast-Path plus leader-elected Controllers |
-| `config/dev` | Development | Default topology plus public development route keys |
-| `config/all-in-one` | Local development | One `--role=all` process without leader election |
+| `config/default` | Production split-role HA | Multi-active Fast-Path plus leader-elected Controllers |
+| `config/dev` | Development | Default split-role topology plus public development route keys |
+| `config/all-in-one` | Development & compact Active-Standby HA (`1`–`3` replicas) | Co-located `--role=all` with Active-Standby leader election (`--leader-elect=true` by default) |
 
-The all-in-one overlay is not a production high-availability topology.
+Note that `config/all-in-one` inherits `config/dev`'s sample route key for zero-prerequisite local clusters; production Active-Standby deployments must supply `fast-sandbox-route-keys` from a secret manager.
 
 ## Production base
 
@@ -79,15 +79,44 @@ Set `FAST_SANDBOX_NETWORK_CIDR` on the Controller Deployment during cluster boot
 
 Treat `FAST_SANDBOX_NETWORK_CIDR` as a cluster-bootstrap setting rather than a routine runtime toggle. Changing it on a live cluster rolls `SandboxPool` Fastlet Pods onto the new CIDR without rebuilding existing Firecracker `SandboxTemplate`s, which causes new sandbox creates from old templates to fail until those templates are manually rebuilt, and makes checkpoints and snapshots captured under the previous CIDR non-restorable on the new CIDR. See [Guest network CIDR](../reference/configuration.md#guest-network-cidr-fast_sandbox_network_cidr) for details.
 
-## All-in-one development mode
+## All-in-one and Active-Standby co-located mode
 
 ```bash
 kubectl apply -k config/all-in-one
 ```
 
-This overlay removes the separate Fast-Path Deployment, HPA, and PDB. The Fast-Path Service selects the single all-in-one Pod.
+This overlay removes the separate Fast-Path Deployment, HPA, and PDB, and runs `Deployment/fast-sandbox-controller` with `--role=all` (`--leader-elect=true` by default). Even at the default `replicas: 1`, `Service/fast-sandbox-fastpath` selects `fast-sandbox.io/leader: "true"` and the Deployment uses `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`) so a replacement Pod warms its informer caches and Fastlet heartbeats (`/readyz`) before the active Leader releases the Lease.
 
-Applying an overlay does not prune objects left by another overlay. When changing an existing split development deployment to all-in-one, explicitly delete the old Fast-Path Deployment, HPA, and PDB. Do not use a broad `--prune` operation.
+Scale to 2–3 replicas for Active-Standby HA with no flag or `Service` edits:
+
+```bash
+kubectl -n fast-sandbox-system scale deployment/fast-sandbox-controller --replicas=3
+```
+
+On graceful shutdown (`SIGTERM`), the terminating Leader removes `fast-sandbox.io/leader` first, drains in-flight Fast-Path RPCs via `GracefulStop()` (emitting HTTP/2 `GOAWAY`), and releases `fast-sandbox-reconciler.sandbox.fast.io` so a warm Standby immediately starts serving `:9090` and claims `fast-sandbox.io/leader=true`. For production clusters, replace `fast-sandbox-route-keys` with secret-manager credentials rather than inheriting `config/dev`.
+
+### Zero-downtime migration between `--role=all` and split-role
+
+Clusters can start on 1–3 replica Active-Standby `--role=all` and migrate online to split-role (`--role=controller` + multi-active `--role=fastpath`) — or consolidate back — without a control-plane blackout:
+
+**Prerequisites before migrating:**
+
+1. Keep `fast-sandbox.io/control-plane-role` in Pod template labels (`spec.template.metadata.labels`) and **out** of `Deployment.spec.selector.matchLabels` (already enforced in `config/manager/controller.yaml`) so `Deployment/fast-sandbox-controller` rolls in-place without hitting Kubernetes' immutable `selector` constraint and hands off the shared `fast-sandbox-reconciler.sandbox.fast.io` Lease seamlessly.
+2. If custom `--fastlet-auth-subjects` is configured (instead of the automatic platform default), include **both** `system:serviceaccount:<ns>:fast-sandbox-controller` and `system:serviceaccount:<ns>:fast-sandbox-fastpath` and let Fastlet Pools roll before switching traffic, preventing `403` responses during cutover.
+3. If `NetworkPolicy` is enabled, ensure the updated `config/network-policy/default.yaml` (covering `controller`, `fastpath`, and `all`) is applied first.
+4. Optionally set `--fastpath-max-connection-age` (for example `5m`) if external gRPC clients keep long-lived HTTP/2 connections without reacting to endpoint changes after rollout.
+
+**Split (`--role=all` → `--role=controller` + `--role=fastpath`):**
+
+1. Deploy `Deployment/fast-sandbox-fastpath` (`--role=fastpath`, plus its PDB/HPA) and wait for `kubectl -n fast-sandbox-system rollout status deployment/fast-sandbox-fastpath` so every Fast-Path Pod passes `/readyz`.
+2. Patch `Service/fast-sandbox-fastpath` selector from `{app: fast-sandbox-controller, fast-sandbox.io/control-plane-role: all, fast-sandbox.io/leader: "true"}` to `{app: fast-sandbox-fastpath, fast-sandbox.io/control-plane-role: fastpath}`. New connections immediately route to the multi-active Fast-Path Pods while the `--role=all` Leader continues serving any existing connections.
+3. Roll `Deployment/fast-sandbox-controller` in-place from `--role=all` to `--role=controller` (updating Pod template label `fast-sandbox.io/control-plane-role: controller`). As the old `--role=all` Leader terminates, it emits `GOAWAY` to drain pinned gRPC clients onto the new Service endpoints and hands off the reconciler Lease to a `--role=controller` Pod.
+
+**Consolidate (`--role=controller` + `--role=fastpath` → `--role=all`):**
+
+1. Roll `Deployment/fast-sandbox-controller` in-place to `--role=all` (ensuring `FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY`, `POD_NAME`, `POD_NAMESPACE`, `POD_UID`, and container port `9090` are present, with Pod template label `fast-sandbox.io/control-plane-role: all`) and wait until `kubectl -n fast-sandbox-system get pod -l app=fast-sandbox-controller,fast-sandbox.io/leader=true` reports `1/1 Ready`.
+2. Patch `Service/fast-sandbox-fastpath` selector to `{app: fast-sandbox-controller, fast-sandbox.io/control-plane-role: all, fast-sandbox.io/leader: "true"}`.
+3. Delete `HorizontalPodAutoscaler/fast-sandbox-fastpath`, `PodDisruptionBudget/fast-sandbox-fastpath`, and `Deployment/fast-sandbox-fastpath` (do not use broad `kubectl apply --prune`); terminating Fast-Path Pods drain in-flight RPCs via `GracefulStop()`.
 
 ## FastPath caller authentication
 
@@ -190,8 +219,9 @@ Runtime handlers, runtime paths, proxy sidecars, platform mounts, and security s
 ## NetworkPolicy
 
 `config/network-policy/default.yaml` demonstrates ingress isolation across the
-default system and resource namespaces. It is intentionally not included in
-`config/default`.
+default system and resource namespaces (covering `controller`, `fastpath`, and
+co-located `all` control-plane roles as well as online transitions between
+them). It is intentionally not included in `config/default`.
 
 Before applying it:
 

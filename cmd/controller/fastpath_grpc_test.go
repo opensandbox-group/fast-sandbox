@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -148,7 +149,7 @@ func TestNewFastPathGRPCServerRecoversPanics(t *testing.T) {
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := newFastPathGRPCServer(nil, nil)
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{})
 	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
 	server.RegisterService(&testPanicStreamServiceDesc, struct{}{})
 	go func() { _ = server.Serve(listener) }()
@@ -192,4 +193,40 @@ func TestNewFastPathGRPCServerRecoversPanics(t *testing.T) {
 	pool, err = client.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "after-stream-panic"})
 	require.NoError(t, err)
 	require.Equal(t, "after-stream-panic", pool.GetName())
+}
+
+func TestValidateFastPathKeepalive(t *testing.T) {
+	require.NoError(t, validateFastPathKeepalive(fastPathKeepaliveConfig{}))
+	require.NoError(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAge:      5 * time.Minute,
+		maxConnectionAgeGrace: 20 * time.Second,
+	}))
+	require.ErrorContains(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAge: -time.Second,
+	}), "--fastpath-max-connection-age")
+	require.ErrorContains(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAgeGrace: -time.Second,
+	}), "--fastpath-max-connection-age-grace")
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{
+		maxConnectionAge:      150 * time.Millisecond,
+		maxConnectionAgeGrace: 100 * time.Millisecond,
+	})
+	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+	})
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := fastpathv2.NewFastPathServiceClient(conn)
+
+	pool, err := client.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "aged-conn"})
+	require.NoError(t, err)
+	require.Equal(t, "aged-conn", pool.GetName())
 }

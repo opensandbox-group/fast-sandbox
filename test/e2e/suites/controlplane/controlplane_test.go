@@ -733,6 +733,18 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 	if !hasArgumentPrefix(manager.Args, "--fastpath-bind-address=") {
 		manager.Args = append(manager.Args, "--fastpath-bind-address=:9090")
 	}
+	if !hasEnv(manager.Env, "POD_NAME") {
+		manager.Env = append(manager.Env, corev1.EnvVar{
+			Name:      "POD_NAME",
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+		})
+	}
+	if !hasEnv(manager.Env, "POD_NAMESPACE") {
+		manager.Env = append(manager.Env, corev1.EnvVar{
+			Name:      "POD_NAMESPACE",
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}},
+		})
+	}
 	if !hasEnv(manager.Env, "FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY") {
 		manager.Env = append(manager.Env, corev1.EnvVar{
 			Name: "FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY",
@@ -751,7 +763,9 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 
 	service := originalService.DeepCopy()
 	service.Spec.Selector = map[string]string{
-		"app": "fast-sandbox-controller", "fast-sandbox.io/control-plane-role": "all",
+		"app":                                "fast-sandbox-controller",
+		"fast-sandbox.io/control-plane-role": "all",
+		"fast-sandbox.io/leader":             "true",
 	}
 	if err := k8sClient.Update(ctx, service); err != nil {
 		t.Fatalf("route FastPath Service to role=all Pod: %v", err)

@@ -1,8 +1,10 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# Development topology only: one process runs both the FastPath
-# API and reconcilers without leader election. Production uses config/default.
+# Co-located control-plane overlay (--role=all): one Deployment runs both the
+# FastPath API and reconcilers under Active-Standby leader election (1 replica
+# by default for single-node development; scales to 2-3 replicas for compact HA
+# once fast-sandbox-route-keys is supplied from a secret manager).
 resources:
 - ../dev
 

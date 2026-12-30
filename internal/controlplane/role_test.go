@@ -23,7 +23,7 @@ func TestRoleCapabilities(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, all.RunsFastPath())
 	require.True(t, all.RunsControllers())
-	require.False(t, all.LeaderElection())
+	require.True(t, all.LeaderElection())
 
 	_, err = ParseRole("unknown")
 	require.Error(t, err)

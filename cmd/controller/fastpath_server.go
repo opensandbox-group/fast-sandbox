@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -14,9 +15,10 @@ import (
 )
 
 const (
-	defaultFastPathGracefulStopTimeout = 20 * time.Second
-	defaultFastPathHTTPShutdownTimeout = 10 * time.Second
-	defaultFastPathForceStopWait       = 2 * time.Second
+	defaultFastPathGracefulStopTimeout  = 20 * time.Second
+	defaultFastPathHTTPShutdownTimeout  = 10 * time.Second
+	defaultFastPathForceStopWait        = 2 * time.Second
+	defaultFastPathBeforeShutdownBudget = defaultLeaderLabelReleaseTimeout
 )
 
 var (
@@ -25,24 +27,32 @@ var (
 )
 
 // fastPathServer runs the FastPath gRPC server and optional gRPC-Web HTTP
-// server together as a non-leader controller-runtime Runnable so they start
-// after caches sync and drain in-flight RPCs before caches stop.
+// server together as a controller-runtime Runnable so they start after caches
+// sync (and after winning the Lease when leaderElection is enabled) and drain
+// in-flight RPCs before caches stop.
 type fastPathServer struct {
-	address             string
-	grpcServer          *grpc.Server
-	grpcListener        net.Listener
-	httpServer          *manager.Server
-	beforeServe         func(context.Context) error
-	gracefulStopTimeout time.Duration
-	forceStopWait       time.Duration
+	address              string
+	leaderElection       bool
+	grpcServer           *grpc.Server
+	grpcListener         net.Listener
+	listenGRPC           func(context.Context) (net.Listener, error)
+	httpServer           *manager.Server
+	listenHTTP           func(context.Context) (net.Listener, error)
+	beforeServe          func(context.Context) error
+	onServing            func(context.Context) error
+	maintainWhileServing func(context.Context)
+	beforeShutdown       func(context.Context) error
+	beforeShutdownBudget time.Duration
+	gracefulStopTimeout  time.Duration
+	forceStopWait        time.Duration
 }
 
 func (s *fastPathServer) NeedLeaderElection() bool {
-	return false
+	return s.leaderElection
 }
 
 func (s *fastPathServer) Start(ctx context.Context) error {
-	if s.grpcServer == nil || s.grpcListener == nil {
+	if s.grpcServer == nil || (s.grpcListener == nil && s.listenGRPC == nil) {
 		return errors.New("fastpath gRPC server and listener are required")
 	}
 	select {
@@ -57,35 +67,69 @@ func (s *fastPathServer) Start(ctx context.Context) error {
 			return fmt.Errorf("prepare fastpath server: %w", err)
 		}
 	}
+	if err := s.ensureListeners(ctx); err != nil {
+		s.closeListeners()
+		return err
+	}
 
+	grpcErrCh, httpErrCh := s.launchServers()
+	if s.onServing != nil {
+		if err := s.onServing(ctx); err != nil {
+			_, _ = s.drainBothServers(grpcErrCh, httpErrCh)
+			return fmt.Errorf("advertise fastpath server: %w", err)
+		}
+	}
+
+	stopMaintain := s.startMaintainLoop(ctx)
+	return s.awaitStop(ctx, grpcErrCh, httpErrCh, func() {
+		stopMaintain()
+		s.runBeforeShutdown()
+	})
+}
+
+func (s *fastPathServer) launchServers() (<-chan error, <-chan error) {
+	serveAddr := s.address
+	if serveAddr == "" && s.grpcListener != nil {
+		serveAddr = s.grpcListener.Addr().String()
+	}
 	grpcErrCh := make(chan error, 1)
 	go func() {
-		klog.InfoS("fastPath serving", "address", s.address, "leaderElection", false)
+		klog.InfoS("fastPath serving", "address", serveAddr, "leaderElection", s.leaderElection)
 		grpcErrCh <- s.grpcServer.Serve(s.grpcListener)
 	}()
 
-	var httpErrCh chan error
-	if s.httpServer != nil && s.httpServer.Server != nil {
-		httpErrCh = make(chan error, 1)
-		go func() {
-			klog.InfoS("fastPath HTTP serving", "address", httpServerAddr(s.httpServer), "leaderElection", false)
-			httpErrCh <- serveFastPathHTTP(s.httpServer)
-		}()
+	if s.httpServer == nil || s.httpServer.Server == nil {
+		return grpcErrCh, nil
 	}
+	httpErrCh := make(chan error, 1)
+	go func() {
+		klog.InfoS("fastPath HTTP serving", "address", httpServerAddr(s.httpServer), "leaderElection", s.leaderElection)
+		httpErrCh <- serveFastPathHTTP(s.httpServer)
+	}()
+	return grpcErrCh, httpErrCh
+}
 
+func (s *fastPathServer) drainBothServers(grpcErrCh, httpErrCh <-chan error) (error, error) {
+	grpcStopped := s.shutdown(s.effectiveGracefulStopTimeout())
+	var grpcErr error
+	if grpcStopped {
+		grpcErr = <-grpcErrCh
+	}
+	var httpErr error
+	if httpErrCh != nil {
+		httpErr = <-httpErrCh
+	}
+	return grpcErr, httpErr
+}
+
+func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-chan error, preDrain func()) error {
 	select {
 	case <-ctx.Done():
-		grpcStopped := s.shutdown(s.effectiveGracefulStopTimeout())
-		var grpcErr error
-		if grpcStopped {
-			grpcErr = <-grpcErrCh
-		}
-		var httpErr error
-		if httpErrCh != nil {
-			httpErr = <-httpErrCh
-		}
+		preDrain()
+		grpcErr, httpErr := s.drainBothServers(grpcErrCh, httpErrCh)
 		return ignoreExpectedShutdownErrors(grpcErr, httpErr)
 	case grpcErr := <-grpcErrCh:
+		preDrain()
 		s.shutdownHTTP(time.Now().Add(s.effectiveGracefulStopTimeout()))
 		if httpErrCh != nil {
 			<-httpErrCh
@@ -95,6 +139,7 @@ func (s *fastPathServer) Start(ctx context.Context) error {
 		}
 		return fmt.Errorf("fastpath gRPC server exited: %w", grpcErr)
 	case httpErr := <-httpErrCh:
+		preDrain()
 		if s.shutdownGRPC(time.Now().Add(s.effectiveGracefulStopTimeout())) {
 			<-grpcErrCh
 		}
@@ -102,6 +147,73 @@ func (s *fastPathServer) Start(ctx context.Context) error {
 			return errors.New("fastpath HTTP server exited unexpectedly")
 		}
 		return fmt.Errorf("fastpath HTTP server exited: %w", httpErr)
+	}
+}
+
+func (s *fastPathServer) ensureListeners(ctx context.Context) error {
+	if s.grpcListener == nil {
+		lis, err := s.listenGRPC(ctx)
+		if err != nil {
+			return fmt.Errorf("listen for fastpath gRPC on %s: %w", s.address, err)
+		}
+		s.grpcListener = lis
+	}
+	if s.httpServer != nil && s.httpServer.Server != nil && s.httpServer.Listener == nil && s.listenHTTP != nil {
+		lis, err := s.listenHTTP(ctx)
+		if err != nil {
+			return fmt.Errorf("listen for fastpath HTTP on %s: %w", s.httpServer.Server.Addr, err)
+		}
+		s.httpServer.Listener = lis
+	}
+	return nil
+}
+
+func (s *fastPathServer) startMaintainLoop(ctx context.Context) func() {
+	if s.maintainWhileServing == nil {
+		return func() {}
+	}
+	maintainCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.maintainWhileServing(maintainCtx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (s *fastPathServer) runBeforeShutdown() {
+	if s.beforeShutdown == nil {
+		return
+	}
+	budget := s.beforeShutdownBudget
+	if budget <= 0 {
+		budget = defaultFastPathBeforeShutdownBudget
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	if err := s.beforeShutdown(shutdownCtx); err != nil {
+		klog.ErrorS(err, "FastPath pre-shutdown hook failed; continuing graceful drain")
+	}
+}
+
+func buildFastPathHTTPListenFunc(httpServer *manager.Server, tlsConfig *tls.Config) func(context.Context) (net.Listener, error) {
+	if httpServer == nil || httpServer.Server == nil {
+		return nil
+	}
+	return func(ctx context.Context) (net.Listener, error) {
+		rawListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", httpServer.Server.Addr)
+		if err != nil {
+			return nil, err
+		}
+		if tlsConfig == nil {
+			return rawListener, nil
+		}
+		httpTLS := tlsConfig.Clone()
+		httpTLS.NextProtos = []string{"http/1.1"}
+		return tls.NewListener(rawListener, httpTLS), nil
 	}
 }
 

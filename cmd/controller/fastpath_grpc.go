@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 
@@ -18,12 +21,36 @@ import (
 
 const fastPathInternalErrorMessage = "internal server error"
 
-func newFastPathGRPCServer(tlsConfig *tls.Config, callerAuth *fastpath.CallerAuthenticator) *grpc.Server {
+type fastPathKeepaliveConfig struct {
+	maxConnectionAge      time.Duration
+	maxConnectionAgeGrace time.Duration
+}
+
+func validateFastPathKeepalive(cfg fastPathKeepaliveConfig) error {
+	if cfg.maxConnectionAge < 0 {
+		return errors.New("--fastpath-max-connection-age must not be negative")
+	}
+	if cfg.maxConnectionAgeGrace < 0 {
+		return errors.New("--fastpath-max-connection-age-grace must not be negative")
+	}
+	return nil
+}
+
+func newFastPathGRPCServer(tlsConfig *tls.Config, callerAuth *fastpath.CallerAuthenticator, keepaliveCfg fastPathKeepaliveConfig) *grpc.Server {
 	var options []grpc.ServerOption
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 3)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
 	if tlsConfig != nil {
 		options = append(options, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+	if keepaliveCfg.maxConnectionAge > 0 {
+		params := keepalive.ServerParameters{
+			MaxConnectionAge: keepaliveCfg.maxConnectionAge,
+		}
+		if keepaliveCfg.maxConnectionAgeGrace > 0 {
+			params.MaxConnectionAgeGrace = keepaliveCfg.maxConnectionAgeGrace
+		}
+		options = append(options, grpc.KeepaliveParams(params))
 	}
 	if callerAuth != nil {
 		unaryInterceptors = append(unaryInterceptors, callerAuth.UnaryInterceptor)

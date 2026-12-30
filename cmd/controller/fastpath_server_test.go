@@ -82,6 +82,7 @@ func (f *fakeHealthRegistrar) checkReady() error {
 
 func TestFastPathServerDoesNotNeedLeaderElection(t *testing.T) {
 	require.False(t, (&fastPathServer{}).NeedLeaderElection())
+	require.True(t, (&fastPathServer{leaderElection: true}).NeedLeaderElection())
 }
 
 func TestFastPathServerGracefulShutdownDrainsInFlightRPC(t *testing.T) {
@@ -582,4 +583,35 @@ func TestFastPathServerBeforeServeFailsClosed(t *testing.T) {
 	err = srv.Start(t.Context())
 	require.True(t, called)
 	require.ErrorContains(t, err, "hydration failed")
+}
+
+func TestFastPathServerOnServingErrorStopsCleanly(t *testing.T) {
+	var boundAddr string
+	srv := &fastPathServer{
+		address:        "127.0.0.1:0",
+		leaderElection: true,
+		grpcServer:     grpc.NewServer(),
+		listenGRPC: func(ctx context.Context) (net.Listener, error) {
+			lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err == nil {
+				boundAddr = lis.Addr().String()
+			}
+			return lis, err
+		},
+		onServing: func(context.Context) error {
+			return errors.New("patch leader label forbidden")
+		},
+		gracefulStopTimeout: time.Second,
+	}
+
+	err := srv.Start(t.Context())
+	require.ErrorContains(t, err, "advertise fastpath server")
+	require.ErrorContains(t, err, "patch leader label forbidden")
+	require.NotEmpty(t, boundAddr)
+
+	dialConn, dialErr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(t.Context(), "tcp", boundAddr)
+	if dialErr == nil {
+		_ = dialConn.Close()
+		t.Fatalf("expected FastPath listener %s to be closed after onServing failure", boundAddr)
+	}
 }
