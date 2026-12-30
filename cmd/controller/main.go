@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -513,20 +514,31 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			}
 			return true
 		}
-		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth, fastPathKeepalive, admitRPC)
-		fastpathv2.RegisterFastPathServiceServer(grpcServer, &fastpath.Server{
+		fastPathHandler := &fastpath.Server{
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
 			Retention:          retentionConfig,
 			ManifestDeleter:    snapshotManifestDeleter,
 			VolumeClaimTracker: volumeClaimTracker,
-		})
-		httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer)
+		}
+		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth, fastPathKeepalive, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(grpcServer, fastPathHandler)
+
+		var webGRPCServer *grpc.Server
+		if fastPathHTTPPort > 0 {
+			// Give gRPC-Web its own grpc.Server wrapper over the shared handler so
+			// native GracefulStop can emit HTTP/2 GOAWAY immediately on handoff
+			// without colliding with active gRPC-Web ServeHTTP transports.
+			webGRPCServer = newFastPathGRPCServer(nil, callerAuth, fastPathKeepaliveConfig{}, admitRPC)
+			fastpathv2.RegisterFastPathServiceServer(webGRPCServer, fastPathHandler)
+		}
+		httpServer := newFastPathHTTPServer(fastPathHTTPPort, webGRPCServer)
 		fastPathRunnable = &fastPathServer{
 			address:        fastPathAddress,
 			leaderElection: role == controlplane.RoleAll && leaderElect,
 			grpcServer:     grpcServer,
+			webGRPCServer:  webGRPCServer,
 			listenGRPC: func(ctx context.Context) (net.Listener, error) {
 				return (&net.ListenConfig{}).Listen(ctx, "tcp", fastPathAddress)
 			},

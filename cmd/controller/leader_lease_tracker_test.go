@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -710,7 +711,9 @@ func TestTwoManagersPlannedHandoffRejectsReusedAndFreshCallsWhileDrainingSlowWeb
 		fastpathv2.RegisterFastPathServiceServer(grpcSrv, svc)
 		grpcSrv.RegisterService(&testPanicStreamServiceDesc, struct{}{})
 
-		httpServer := newFastPathHTTPServer(8090, grpcSrv)
+		webGRPCSrv := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(webGRPCSrv, svc)
+		httpServer := newFastPathHTTPServer(8090, webGRPCSrv)
 		httpServer.Server.Addr = "127.0.0.1:0"
 
 		rep := &handoffReplica{mgr: mgr, tracker: tracker}
@@ -726,6 +729,7 @@ func TestTwoManagersPlannedHandoffRejectsReusedAndFreshCallsWhileDrainingSlowWeb
 			leaderElection: true,
 			leadershipLost: tracker.Lost(),
 			grpcServer:     grpcSrv,
+			webGRPCServer:  webGRPCSrv,
 			listenGRPC: func(ctx context.Context) (net.Listener, error) {
 				lis, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 				if listenErr == nil {
@@ -785,8 +789,18 @@ func TestTwoManagersPlannedHandoffRejectsReusedAndFreshCallsWhileDrainingSlowWeb
 	addrA := repA.grpcAddr.Load().(string)
 	httpAddrA := repA.httpAddr.Load().(string)
 
-	// Open a warm native gRPC connection BEFORE handoff to verify reused
-	// connections cannot admit new unary or streaming RPCs after takeover.
+	// Open two warm native gRPC connections BEFORE handoff: idleWarmConnA has no
+	// in-flight stream so HTTP/2 GOAWAY must retire its transport immediately
+	// even while slow-web is still draining; warmConnA carries slow-grpc and must
+	// reject any new stream after handoff.
+	idleWarmConnA, err := grpc.NewClient(addrA, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer idleWarmConnA.Close()
+	idleWarmResp, err := fastpathv2.NewFastPathServiceClient(idleWarmConnA).GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "warm-idle"})
+	require.NoError(t, err)
+	require.Equal(t, "warm-idle", idleWarmResp.GetName())
+	require.Equal(t, connectivity.Ready, idleWarmConnA.GetState())
+
 	warmConnA, err := grpc.NewClient(addrA, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer warmConnA.Close()
@@ -880,6 +894,12 @@ func TestTwoManagersPlannedHandoffRejectsReusedAndFreshCallsWhileDrainingSlowWeb
 	}, 3*time.Second, 20*time.Millisecond)
 
 	// After B holds the Lease (and while A is STILL draining slow-web and slow-grpc):
+	// 0. Idle persistent native connections must already have received GOAWAY and
+	//    transitioned out of Ready without waiting up to 10s for slow-web to finish.
+	require.Eventually(t, func() bool {
+		return idleWarmConnA.GetState() != connectivity.Ready
+	}, time.Second, 10*time.Millisecond, "native HTTP/2 GOAWAY must retire idle persistent channels immediately despite slow gRPC-Web drain")
+
 	// 1. Reused native connection to A must synchronously reject new unary and stream RPCs.
 	_, err = fastpathv2.NewFastPathServiceClient(warmConnA).GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "post-handoff-reused"})
 	require.Error(t, err)

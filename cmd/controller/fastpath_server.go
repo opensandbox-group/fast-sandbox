@@ -100,6 +100,7 @@ type fastPathServer struct {
 	leaderElection       bool
 	leadershipLost       <-chan struct{}
 	grpcServer           *grpc.Server
+	webGRPCServer        *grpc.Server
 	grpcListener         net.Listener
 	listenGRPC           func(context.Context) (net.Listener, error)
 	httpServer           *manager.Server
@@ -423,11 +424,23 @@ func (s *fastPathServer) closeListeners() {
 
 func (s *fastPathServer) shutdown(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	// Drain gRPC-Web HTTP first within a capped sub-budget because grpc-go's
-	// serverHandlerTransport panics if GracefulStop calls Drain() while an HTTP
-	// ServeHTTP request is still registered; quiesceListeners() has already
-	// closed both kernel TCP sockets synchronously before drain started.
 	httpDeadline := time.Now().Add(min(timeout/2, defaultFastPathHTTPShutdownTimeout))
+	if s.webGRPCServer != nil && s.httpServer != nil && s.httpServer.Server != nil {
+		// When gRPC-Web runs on its own grpc.Server instance, native GracefulStop
+		// can emit HTTP/2 GOAWAY immediately at t=0 without panicking active
+		// gRPC-Web serverHandlerTransports, allowing persistent native SDK channels
+		// to reconnect to the promoted leader while slow Web requests still drain.
+		var httpWG sync.WaitGroup
+		httpWG.Add(1)
+		go func() {
+			defer httpWG.Done()
+			s.shutdownHTTP(httpDeadline)
+			s.webGRPCServer.Stop()
+		}()
+		grpcStopped := s.shutdownGRPC(deadline)
+		httpWG.Wait()
+		return grpcStopped
+	}
 	s.shutdownHTTP(httpDeadline)
 	return s.shutdownGRPC(deadline)
 }
