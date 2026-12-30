@@ -1150,4 +1150,51 @@ func TestReconcilerDeclarativePausedRetentionUpdate(t *testing.T) {
 		after := getControllerSandbox(t, reconciler, sandbox.Name)
 		require.True(t, lifecycle.PausedExpired(after))
 	})
+
+	t.Run("defers_sync_during_pre_release_pausing_until_checkpoint_persists", func(t *testing.T) {
+		now := baseNow.Add(time.Minute)
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+		}
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 24 * time.Hour},
+		}
+		_, err := lifecycle.AcceptPause(current, "", baseNow, reconciler.Retention)
+		require.NoError(t, err)
+		origPauseAnn := current.Annotations[lifecycle.AnnotationPause]
+		// Direct CRD patch mutates spec.pausedRetention while Checkpoint is still nil (pre-release Pausing).
+		current.Spec.PausedRetention.Duration = &metav1.Duration{Duration: 72 * time.Hour}
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePausing
+		current.Status.Runtime.PausedExpireTime = lifecycle.PausedExpiration(current, reconciler.Retention)
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		// reconcilePauseLifecycle must defer syncing AnnotationPause while Checkpoint == nil.
+		require.NoError(t, reconciler.reconcilePauseLifecycle(t.Context(), reconciler.Orchestrator, current))
+		stillPausing := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, origPauseAnn, stillPausing.Annotations[lifecycle.AnnotationPause])
+		require.Equal(t, baseNow.Add(24*time.Hour).UTC(), lifecycle.PausedExpiration(stillPausing, reconciler.Retention).UTC())
+
+		// Once Checkpoint is persisted (Publishing), sync runs immediately and projects 72h.
+		stillPausing.Status.Runtime.State = apiv1alpha2.RuntimePublishing
+		stillPausing.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-decl-defer", ManifestRef: "s3://bucket/decldefer/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublishing,
+			PausedAt:     &metav1.Time{Time: baseNow},
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), stillPausing))
+
+		require.NoError(t, reconciler.reconcilePauseLifecycle(t.Context(), reconciler.Orchestrator, stillPausing))
+		synced := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, baseNow.Add(72*time.Hour).UTC(), lifecycle.PausedExpiration(synced, reconciler.Retention).UTC())
+		require.NotNil(t, synced.Status.Runtime.PausedExpireTime)
+		require.Equal(t, baseNow.Add(72*time.Hour).UTC(), synced.Status.Runtime.PausedExpireTime.UTC())
+	})
 }

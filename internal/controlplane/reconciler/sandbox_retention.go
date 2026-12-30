@@ -83,6 +83,7 @@ func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchest
 		action = pauseLifecycleResume
 	case sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
 		pause != nil &&
+		sandbox.Status.Runtime.Checkpoint != nil &&
 		lifecycle.PausedRetentionNeedsSync(sandbox, r.now(), cfg):
 		action = pauseLifecycleSyncRetention
 	}
@@ -194,7 +195,9 @@ func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, 
 		}
 		return err == nil, err
 	case pauseLifecycleSyncRetention:
-		if current.Spec.State != apiv1alpha2.SandboxStatePaused || pause == nil || pause.ID != expectedPauseID {
+		if current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			pause == nil || pause.ID != expectedPauseID ||
+			current.Status.Runtime.Checkpoint == nil {
 			return false, nil
 		}
 		return lifecycle.SyncPausedRetentionDeadline(current, r.now(), cfg)
