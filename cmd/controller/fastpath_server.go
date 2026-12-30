@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -28,6 +29,63 @@ var (
 	_ manager.LeaderElectionRunnable = (*fastPathServer)(nil)
 )
 
+type quiesceableListener struct {
+	net.Listener
+	quiesceOnce sync.Once
+	quiesced    atomic.Bool
+	unblockOnce sync.Once
+	unblockCh   chan struct{}
+}
+
+func wrapQuiesceableListener(lis net.Listener) *quiesceableListener {
+	if lis == nil {
+		return nil
+	}
+	if existing, ok := lis.(*quiesceableListener); ok {
+		return existing
+	}
+	return &quiesceableListener{
+		Listener:  lis,
+		unblockCh: make(chan struct{}),
+	}
+}
+
+// Quiesce closes the underlying kernel listening socket immediately so fresh
+// TCP dials fail with ECONNREFUSED, while keeping Accept parked until Close is
+// invoked by http.Server.Shutdown or grpc.Server.GracefulStop.
+func (l *quiesceableListener) Quiesce() {
+	if l == nil {
+		return
+	}
+	l.quiesceOnce.Do(func() {
+		l.quiesced.Store(true)
+		_ = l.Listener.Close()
+	})
+}
+
+func (l *quiesceableListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil && l.quiesced.Load() {
+		<-l.unblockCh
+		return nil, net.ErrClosed
+	}
+	return conn, err
+}
+
+func (l *quiesceableListener) Close() error {
+	l.quiesceOnce.Do(func() {
+		l.quiesced.Store(true)
+	})
+	err := l.Listener.Close()
+	l.unblockOnce.Do(func() {
+		close(l.unblockCh)
+	})
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
 type fastPathDrainState struct {
 	done chan struct{}
 	err  error
@@ -40,6 +98,7 @@ type fastPathDrainState struct {
 type fastPathServer struct {
 	address              string
 	leaderElection       bool
+	leadershipLost       <-chan struct{}
 	grpcServer           *grpc.Server
 	grpcListener         net.Listener
 	listenGRPC           func(context.Context) (net.Listener, error)
@@ -54,8 +113,10 @@ type fastPathServer struct {
 	gracefulStopTimeout  time.Duration
 	forceStopWait        time.Duration
 
-	drainMu    sync.Mutex
-	drainState *fastPathDrainState
+	drainMu     sync.Mutex
+	drainState  *fastPathDrainState
+	grpcQuiesce *quiesceableListener
+	httpQuiesce *quiesceableListener
 }
 
 func (s *fastPathServer) NeedLeaderElection() bool {
@@ -138,6 +199,10 @@ func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-c
 	case <-ctx.Done():
 		preDrain()
 		return s.drainOnCancel(grpcErrCh, httpErrCh)
+	case <-s.leadershipLost:
+		preDrain()
+		s.shutdownOnLeadershipLoss(grpcErrCh, httpErrCh)
+		return errors.New("fastpath stepped down: leader election renewal lost")
 	case grpcErr := <-grpcErrCh:
 		preDrain()
 		s.shutdownHTTP(time.Now().Add(s.effectiveGracefulStopTimeout()))
@@ -160,13 +225,27 @@ func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-c
 	}
 }
 
-// drainOnCancel initiates HTTP Shutdown and gRPC GracefulStop immediately (closing
-// listening sockets and broadcasting HTTP/2 GOAWAY). When leaderElection is
-// enabled, Start(ctx) only blocks up to fastDrainBudget so controller-runtime's
-// engageStopProcedure can release the Lease without a 20s zero-endpoint gap;
-// any slower in-flight RPCs continue draining and are awaited by WaitForDrain
-// before process exit.
+func (s *fastPathServer) shutdownOnLeadershipLoss(grpcErrCh, httpErrCh <-chan error) {
+	s.quiesceListeners()
+	budget := min(s.effectiveFastDrainBudget(), s.effectiveGracefulStopTimeout())
+	grpcStopped := s.shutdown(budget)
+	if grpcStopped {
+		<-grpcErrCh
+	}
+	if httpErrCh != nil {
+		<-httpErrCh
+	}
+}
+
+// drainOnCancel synchronously closes both listening sockets in the kernel (via
+// quiesceListeners) before launching background HTTP -> gRPC drain and applying
+// fastDrainBudget. Together with the synchronous preDrain admission gate, this
+// guarantees retired leaders reject all new reused-connection and fresh-dial
+// requests (native gRPC and gRPC-Web) before Lease release, without calling
+// grpcServer.GracefulStop while an active gRPC-Web ServeHTTP stream is still open.
 func (s *fastPathServer) drainOnCancel(grpcErrCh, httpErrCh <-chan error) error {
+	s.quiesceListeners()
+
 	state := &fastPathDrainState{done: make(chan struct{})}
 	s.drainMu.Lock()
 	s.drainState = state
@@ -194,6 +273,32 @@ func (s *fastPathServer) drainOnCancel(grpcErrCh, httpErrCh <-chan error) error 
 			"fastDrainBudget", fastBudget.String(),
 			"gracefulStopTimeout", s.effectiveGracefulStopTimeout().String())
 		return nil
+	}
+}
+
+func (s *fastPathServer) quiesceListeners() {
+	if s.grpcQuiesce != nil {
+		s.grpcQuiesce.Quiesce()
+	}
+	if s.httpQuiesce != nil {
+		s.httpQuiesce.Quiesce()
+	}
+}
+
+// HasPendingDrain reports whether detached in-flight RPCs are still draining
+// after Start(ctx) returned.
+func (s *fastPathServer) HasPendingDrain() bool {
+	s.drainMu.Lock()
+	state := s.drainState
+	s.drainMu.Unlock()
+	if state == nil {
+		return false
+	}
+	select {
+	case <-state.done:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -225,12 +330,21 @@ func (s *fastPathServer) ensureListeners(ctx context.Context) error {
 		}
 		s.grpcListener = lis
 	}
-	if s.httpServer != nil && s.httpServer.Server != nil && s.httpServer.Listener == nil && s.listenHTTP != nil {
-		lis, err := s.listenHTTP(ctx)
-		if err != nil {
-			return fmt.Errorf("listen for fastpath HTTP on %s: %w", s.httpServer.Server.Addr, err)
+	s.grpcQuiesce = wrapQuiesceableListener(s.grpcListener)
+	s.grpcListener = s.grpcQuiesce
+
+	if s.httpServer != nil && s.httpServer.Server != nil {
+		if s.httpServer.Listener == nil && s.listenHTTP != nil {
+			lis, err := s.listenHTTP(ctx)
+			if err != nil {
+				return fmt.Errorf("listen for fastpath HTTP on %s: %w", s.httpServer.Server.Addr, err)
+			}
+			s.httpServer.Listener = lis
 		}
-		s.httpServer.Listener = lis
+		if s.httpServer.Listener != nil {
+			s.httpQuiesce = wrapQuiesceableListener(s.httpServer.Listener)
+			s.httpServer.Listener = s.httpQuiesce
+		}
 	}
 	return nil
 }
@@ -309,9 +423,10 @@ func (s *fastPathServer) closeListeners() {
 
 func (s *fastPathServer) shutdown(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	// Drain gRPC-Web HTTP first within a capped sub-budget so no ServeHTTP call
-	// races with grpcServer.GracefulStop while primary native gRPC keeps a
-	// guaranteed drain window.
+	// Drain gRPC-Web HTTP first within a capped sub-budget because grpc-go's
+	// serverHandlerTransport panics if GracefulStop calls Drain() while an HTTP
+	// ServeHTTP request is still registered; quiesceListeners() has already
+	// closed both kernel TCP sockets synchronously before drain started.
 	httpDeadline := time.Now().Add(min(timeout/2, defaultFastPathHTTPShutdownTimeout))
 	s.shutdownHTTP(httpDeadline)
 	return s.shutdownGRPC(deadline)

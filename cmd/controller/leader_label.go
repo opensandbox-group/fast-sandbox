@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -18,6 +19,8 @@ import (
 
 	"fast-sandbox/internal/controlplane"
 )
+
+var errStaleLeadership = errors.New("control-plane replica no longer holds active leader lease")
 
 const (
 	leaderPodLabelKey   = "fast-sandbox.io/leader"
@@ -120,13 +123,30 @@ type leaderPodLabeler struct {
 	client       client.Client
 	self         types.NamespacedName
 	syncInterval time.Duration
+	leaseKey     types.NamespacedName
+	tracker      *leadershipTracker
 }
 
 func (l *leaderPodLabeler) Claim(ctx context.Context) error {
-	if err := l.clearStalePeerLabels(ctx); err != nil {
+	if err := l.verifyLeaseOwnership(ctx); err != nil {
+		if errors.Is(err, errStaleLeadership) {
+			_ = l.Release(ctx)
+		}
 		return err
 	}
-	return l.setSelfLabel(ctx)
+	if err := l.clearStalePeerLabels(ctx); err != nil {
+		if errors.Is(err, errStaleLeadership) {
+			_ = l.Release(ctx)
+		}
+		return err
+	}
+	if err := l.setSelfLabel(ctx); err != nil {
+		if errors.Is(err, errStaleLeadership) {
+			_ = l.Release(ctx)
+		}
+		return err
+	}
+	return nil
 }
 
 func (l *leaderPodLabeler) Maintain(ctx context.Context) {
@@ -140,12 +160,65 @@ func (l *leaderPodLabeler) Maintain(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-l.trackerLostCh():
+			return
 		case <-ticker.C:
 			if err := l.Claim(ctx); err != nil && ctx.Err() == nil {
+				if errors.Is(err, errStaleLeadership) {
+					return
+				}
 				klog.ErrorS(err, "Reconcile leader Pod label", "pod", l.self.String())
 			}
 		}
 	}
+}
+
+func (l *leaderPodLabeler) trackerLostCh() <-chan struct{} {
+	if l.tracker == nil {
+		return nil
+	}
+	return l.tracker.Lost()
+}
+
+// verifyLeaseOwnership fences label mutations against stale leadership by
+// checking both the local monotonic renewal deadline and the live Kubernetes
+// Lease holderIdentity / leaseTransitions via the uncached API client.
+func (l *leaderPodLabeler) verifyLeaseOwnership(ctx context.Context) error {
+	if l.tracker == nil {
+		return nil
+	}
+	holderIdentity, expectedTransitions, active := l.tracker.Snapshot()
+	if !active {
+		return fmt.Errorf("%w: local renewal lease is inactive", errStaleLeadership)
+	}
+	if l.leaseKey.Name == "" {
+		return nil
+	}
+	var lease coordinationv1.Lease
+	if err := l.client.Get(ctx, l.leaseKey, &lease); err != nil {
+		if apierrors.IsNotFound(err) {
+			l.tracker.Lose("leader lease deleted")
+			return fmt.Errorf("%w: lease %s not found", errStaleLeadership, l.leaseKey)
+		}
+		return fmt.Errorf("get leader lease %s: %w", l.leaseKey, err)
+	}
+	liveHolder := ""
+	if lease.Spec.HolderIdentity != nil {
+		liveHolder = *lease.Spec.HolderIdentity
+	}
+	liveTransitions := 0
+	if lease.Spec.LeaseTransitions != nil {
+		liveTransitions = int(*lease.Spec.LeaseTransitions)
+	}
+	if liveHolder != holderIdentity || liveTransitions != expectedTransitions {
+		l.tracker.Lose("leader lease ownership moved to " + liveHolder)
+		return fmt.Errorf("%w: lease %s held by %q (transitions=%d), want %q (transitions=%d)",
+			errStaleLeadership, l.leaseKey, liveHolder, liveTransitions, holderIdentity, expectedTransitions)
+	}
+	if !l.tracker.IsActive() {
+		return fmt.Errorf("%w: local renewal deadline elapsed during lease verification", errStaleLeadership)
+	}
+	return nil
 }
 
 func (l *leaderPodLabeler) Release(ctx context.Context) error {
@@ -187,6 +260,9 @@ func (l *leaderPodLabeler) clearStalePeerLabels(ctx context.Context) error {
 		}
 		peerKey := types.NamespacedName{Namespace: l.self.Namespace, Name: peerName}
 		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			if l.tracker != nil && !l.tracker.IsActive() {
+				return errStaleLeadership
+			}
 			var peer corev1.Pod
 			if getErr := l.client.Get(ctx, peerKey, &peer); getErr != nil {
 				if apierrors.IsNotFound(getErr) {
@@ -214,6 +290,9 @@ func (l *leaderPodLabeler) clearStalePeerLabels(ctx context.Context) error {
 
 func (l *leaderPodLabeler) setSelfLabel(ctx context.Context) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if err := l.verifyLeaseOwnership(ctx); err != nil {
+			return err
+		}
 		var pod corev1.Pod
 		if err := l.client.Get(ctx, l.self, &pod); err != nil {
 			return fmt.Errorf("get leader Pod %s: %w", l.self, err)

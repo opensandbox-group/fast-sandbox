@@ -149,7 +149,7 @@ func TestNewFastPathGRPCServerRecoversPanics(t *testing.T) {
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{})
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, nil)
 	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
 	server.RegisterService(&testPanicStreamServiceDesc, struct{}{})
 	go func() { _ = server.Serve(listener) }()
@@ -213,7 +213,7 @@ func TestValidateFastPathKeepalive(t *testing.T) {
 	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{
 		maxConnectionAge:      150 * time.Millisecond,
 		maxConnectionAgeGrace: 100 * time.Millisecond,
-	})
+	}, nil)
 	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() {

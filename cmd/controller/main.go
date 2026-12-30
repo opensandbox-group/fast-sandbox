@@ -280,6 +280,23 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 
 	restConfig := ctrl.GetConfigOrDie()
 	applyKubeClientTuning(restConfig, kubeClientQPS, kubeClientBurst)
+	var leaseTracker *leadershipTracker
+	if role == controlplane.RoleAll && leaderElect {
+		leaseTracker, err = newTrackedLeaseResourceLock(
+			restConfig,
+			leaderPod.Namespace,
+			leaderElectionLeaseName,
+			leaderPod.Name,
+			leaderElectLeaseDuration,
+			leaderElectRenewDeadline,
+			leaderElectRetryPeriod,
+		)
+		if err != nil {
+			klog.ErrorS(err, "Create tracked leader election resource lock")
+			os.Exit(1)
+		}
+		defer leaseTracker.Close()
+	}
 	gracefulShutdownTimeout := defaultManagerGracefulShutdown
 	managerOptions := ctrl.Options{
 		Scheme:                        scheme,
@@ -287,12 +304,15 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		HealthProbeBindAddress:        probeAddress,
 		GracefulShutdownTimeout:       &gracefulShutdownTimeout,
 		LeaderElection:                leaderElect,
-		LeaderElectionID:              "fast-sandbox-reconciler.sandbox.fast.io",
+		LeaderElectionID:              leaderElectionLeaseName,
 		LeaderElectionNamespace:       leaderPod.Namespace,
 		LeaderElectionReleaseOnCancel: true,
 		LeaseDuration:                 &leaderElectLeaseDuration,
 		RenewDeadline:                 &leaderElectRenewDeadline,
 		RetryPeriod:                   &leaderElectRetryPeriod,
+	}
+	if leaseTracker != nil {
+		managerOptions.LeaderElectionResourceLockInterface = leaseTracker
 	}
 	if namespaces, scoped := cacheNamespaceConfigs(cacheNamespaceSet); scoped {
 		managerOptions.Cache = cache.Options{DefaultNamespaces: namespaces}
@@ -483,7 +503,17 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		} else {
 			klog.InfoS("FastPath caller authentication disabled; serving legacy plaintext gRPC")
 		}
-		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth, fastPathKeepalive)
+		var serverAdmitting atomic.Bool
+		admitRPC := func() bool {
+			if !serverAdmitting.Load() {
+				return false
+			}
+			if leaseTracker != nil {
+				return leaseTracker.AdmitRPC()
+			}
+			return true
+		}
+		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth, fastPathKeepalive, admitRPC)
 		fastpathv2.RegisterFastPathServiceServer(grpcServer, &fastpath.Server{
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
@@ -509,7 +539,18 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 					}
 					return errors.New("informer cache stopped before synchronization completed")
 				}
-				return volumeClaimTracker.Hydrate(ctx, manager.GetCache())
+				if hydrateErr := volumeClaimTracker.Hydrate(ctx, manager.GetCache()); hydrateErr != nil {
+					return hydrateErr
+				}
+				serverAdmitting.Store(true)
+				if leaseTracker != nil {
+					leaseTracker.SetServing(true)
+				}
+				return nil
+			},
+			beforeShutdown: func(context.Context) error {
+				serverAdmitting.Store(false)
+				return nil
 			},
 			gracefulStopTimeout: defaultFastPathGracefulStopTimeout,
 		}
@@ -518,10 +559,27 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 				client:       durableClient,
 				self:         leaderPod,
 				syncInterval: defaultLeaderLabelSyncInterval,
+				leaseKey: types.NamespacedName{
+					Namespace: leaderPod.Namespace,
+					Name:      leaderElectionLeaseName,
+				},
+				tracker: leaseTracker,
 			}
-			fastPathRunnable.onServing = labeler.Claim
+			fastPathRunnable.leadershipLost = leaseTracker.Lost()
+			fastPathRunnable.onServing = func(ctx context.Context) error {
+				if claimErr := labeler.Claim(ctx); claimErr != nil {
+					serverAdmitting.Store(false)
+					leaseTracker.SetServing(false)
+					return claimErr
+				}
+				return nil
+			}
 			fastPathRunnable.maintainWhileServing = labeler.Maintain
-			fastPathRunnable.beforeShutdown = labeler.Release
+			fastPathRunnable.beforeShutdown = func(shutdownCtx context.Context) error {
+				serverAdmitting.Store(false)
+				leaseTracker.SetServing(false)
+				return labeler.Release(shutdownCtx)
+			}
 		}
 		if err := manager.Add(fastPathRunnable); err != nil {
 			klog.ErrorS(err, "Register FastPath server")
@@ -535,7 +593,23 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	klog.InfoS("starting control plane", "role", role, "leaderElection", leaderElect)
 	managerErr := manager.Start(runContext)
 	if fastPathRunnable != nil {
-		if drainErr := fastPathRunnable.WaitForDrain(); drainErr != nil {
+		var stopVolumePoll context.CancelFunc
+		var volumePollDone chan struct{}
+		if volumeClaimTracker != nil && fastPathRunnable.HasPendingDrain() {
+			pollCtx, cancelPoll := context.WithCancel(context.Background())
+			stopVolumePoll = cancelPoll
+			volumePollDone = make(chan struct{})
+			go func() {
+				defer close(volumePollDone)
+				volumeClaimTracker.PollReleasing(pollCtx, durableClient, 0)
+			}()
+		}
+		drainErr := fastPathRunnable.WaitForDrain()
+		if stopVolumePoll != nil {
+			stopVolumePoll()
+			<-volumePollDone
+		}
+		if drainErr != nil {
 			klog.ErrorS(drainErr, "FastPath server drain failed")
 			if managerErr == nil {
 				managerErr = drainErr
