@@ -149,13 +149,9 @@ func (p *Proxy) verify(token string, targetPort uint32, componentName string, ro
 	if componentName != "" {
 		targetKind = routeauth.TargetKindComponent
 	}
-	claims, err := p.Verifier.Verify(token)
-	if err != nil {
-		return routeauth.Claims{}, err
-	}
-	return p.Verifier.VerifyExpected(token, routeauth.Claims{
+	return p.Verifier.VerifyProxyRoute(token, routeauth.Claims{
 		Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetPort: targetPort,
-		TargetKind: targetKind, ComponentName: componentName, Protocol: claims.Protocol,
+		TargetKind: targetKind, ComponentName: componentName,
 		FastletPodUID: route.FastletPodUID, AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
 	})
 }
