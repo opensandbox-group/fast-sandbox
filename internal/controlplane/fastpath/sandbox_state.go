@@ -127,6 +127,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 
 	finalized, err := s.releaseFastPathPausedRuntime(pauseCtx, orchestrator, updated)
 	if err != nil {
+		klog.FromContext(pauseCtx).Error(err, "Failed to release paused sandbox runtime")
 		return nil, err
 	}
 	klog.FromContext(pauseCtx).Info("fastpath sandbox paused", "runtimeState", finalized.Status.Runtime.State)
@@ -395,12 +396,80 @@ func (s *Server) releaseFastPathPausedRuntime(ctx context.Context, orchestrator 
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
-		return nil, grpcKubernetesError(err)
+		return s.recoverConcurrentPauseRelease(ctx, sandbox, err)
 	}
 	if cleared.UID != sandbox.UID {
 		return nil, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", sandbox.UID, cleared.UID)
 	}
 	return s.finalizeFastPathPausedStatus(ctx, orchestrator, cleared, sandbox.UID, checkpoint, publishState)
+}
+
+// A failed JSON Patch test can produce a generic 422. Field validation
+// failures must still surface even if another writer completed the pause.
+func mayBePauseReleaseConflict(err error) bool {
+	if apierrors.IsConflict(err) {
+		return true
+	}
+	var apiStatus apierrors.APIStatus
+	if !apierrors.IsInvalid(err) || !errors.As(err, &apiStatus) {
+		return false
+	}
+	details := apiStatus.Status().Details
+	return details == nil || len(details.Causes) == 0
+}
+
+func (s *Server) recoverConcurrentPauseRelease(ctx context.Context, paused *apiv1alpha2.Sandbox, clearErr error) (*apiv1alpha2.Sandbox, error) {
+	if !mayBePauseReleaseConflict(clearErr) || paused.Annotations[assignment.AnnotationAssignment] == "" {
+		return nil, grpcKubernetesError(clearErr)
+	}
+	key := client.ObjectKeyFromObject(paused)
+	for attempt := 0; ; attempt++ {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, grpcKubernetesError(clearErr)
+		}
+		if current.Annotations[assignment.AnnotationAssignment] == paused.Annotations[assignment.AnnotationAssignment] {
+			return nil, grpcKubernetesError(clearErr)
+		}
+		if !samePauseRelease(paused, &current) || sandboxExpirationPending(&current, s.clockNow(), s.retentionConfig()) {
+			return nil, status.Error(codes.Aborted, errPauseSuperseded.Error())
+		}
+		runtime := current.Status.Runtime
+		placement := current.Status.Placement
+		if placement.FastletName == "" && placement.FastletPodUID == "" {
+			state := apiv1alpha2.NormalizeCheckpointPublishState(runtime.Checkpoint.PublishState)
+			if runtime.State == apiv1alpha2.RuntimePaused && state == apiv1alpha2.CheckpointPublishStatePublished {
+				return &current, nil
+			}
+			if runtime.State == apiv1alpha2.RuntimePublishing && state == apiv1alpha2.CheckpointPublishStatePublishing &&
+				paused.Status.Runtime.Checkpoint.PublishState == state {
+				return &current, nil
+			}
+		}
+		// The controller removes the annotation before clearing placement and
+		// publishing the final state. Only wait across that gap, without writing.
+		if runtime.State != apiv1alpha2.RuntimePausing || attempt >= len(pausePollBackoff) {
+			break
+		}
+		if err := waitPausePollTick(ctx, attempt); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+	}
+	return nil, status.Error(codes.Aborted, clearErr.Error())
+}
+
+func samePauseRelease(paused, current *apiv1alpha2.Sandbox) bool {
+	pauseID := lifecycle.PauseID(paused)
+	checkpoint := current.Status.Runtime.Checkpoint
+	return paused.UID != "" && current.UID == paused.UID && current.DeletionTimestamp == nil &&
+		current.Spec.State == apiv1alpha2.SandboxStatePaused && !resetRevisionAdvanced(paused, current) &&
+		pauseID != "" && lifecycle.PauseID(current) == pauseID &&
+		current.Status.Runtime.PauseAttempt == paused.Status.Runtime.PauseAttempt &&
+		checkpoint != nil && checkpoint.CheckpointID != "" && checkpoint.CheckpointID == paused.Status.Runtime.Checkpoint.CheckpointID &&
+		current.Annotations[assignment.AnnotationAssignment] == ""
 }
 
 func (s *Server) deleteFastPathPausedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, publishState apiv1alpha2.CheckpointPublishState) (*apiv1alpha2.Sandbox, error) {
