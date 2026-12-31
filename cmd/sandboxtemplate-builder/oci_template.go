@@ -185,7 +185,11 @@ func prepareFSBVMBuildArgs(
 	if err != nil {
 		return nil, err
 	}
-	sizeQuantity, err := resource.ParseQuantity(spec.Output.RootfsSize)
+	rootfsSize := strings.TrimSpace(spec.Output.RootfsSize)
+	if rootfsSize == "" {
+		rootfsSize = "30Gi"
+	}
+	sizeQuantity, err := resource.ParseQuantity(rootfsSize)
 	if err != nil || sizeQuantity.Sign() <= 0 {
 		return nil, fmt.Errorf("rootfsSize must be a positive resource quantity")
 	}

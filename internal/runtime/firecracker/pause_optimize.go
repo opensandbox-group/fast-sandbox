@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -124,12 +125,18 @@ func (e *VMMEngine) maybeOptimizeCapture(
 	pid int,
 	endpoint string,
 	isDiff bool,
-) error {
+) (int64, error) {
 	if !shouldOptimizeBeforePause(spec, kind) {
-		return nil
+		return 0, nil
 	}
-	_, err := e.maybeOptimizeBeforePause(ctx, sandboxID, state, pid, endpoint, isDiff)
-	return err
+	_, rssBefore, err := e.maybeOptimizeBeforePause(ctx, sandboxID, state, pid, endpoint, isDiff)
+	if err != nil || rssBefore == 0 {
+		return 0, err
+	}
+	if rssBefore > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(rssBefore), nil
 }
 
 func buildPauseOptimizeOptions(isDiff bool) guestcontrol.PauseOptimizeOptions {
@@ -171,7 +178,7 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 	pid int,
 	endpoint string,
 	isDiff bool,
-) (string, error) {
+) (string, uint64, error) {
 	h := e.pauseOptimizeOps()
 	started := h.now()
 
@@ -227,7 +234,7 @@ func (e *VMMEngine) maybeOptimizeBeforePause(
 			"reclaimedMiB", reclaimed>>20, "guestFreedMiB", tel.guestFreed>>20,
 			"durationMs", totalDur.Milliseconds())
 	}
-	return tel.outcome, tel.thawErr
+	return tel.outcome, tel.rssBefore, tel.thawErr
 }
 
 func (e *VMMEngine) runPauseOptimize(

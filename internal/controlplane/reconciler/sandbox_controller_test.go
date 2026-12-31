@@ -2806,3 +2806,53 @@ func TestReconcileDeletionSkipsUncachedDurableGetWhenStatusMatchesAssignment(t *
 	err = reconciler.Get(t.Context(), client.ObjectKeyFromObject(current), &deleted)
 	require.True(t, apierrors.IsNotFound(err))
 }
+
+func TestPlacementAffinityReleasesWhenCallerOCIManifestRefIsNonCanonical(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	const digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	nonCanonicalRef := "oci://Registry.Example.COM/ns/snap:v1@" + digest
+	canonicalRef := "oci://registry.example.com/ns/snap@" + digest
+
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-noncanonical",
+			Namespace: "default",
+			UID:       "uid-noncanonical",
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: nonCanonicalRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(sandbox, assignment.PlacementAffinity{
+		Mode:              assignment.PlacementAffinityModeRequired,
+		FastletName:       "fastlet-a",
+		FastletPodUID:     "pod-a",
+		SourceManifestRef: nonCanonicalRef,
+	}))
+	require.Equal(t, []string{canonicalRef}, SandboxPlacementAffinityManifestRefIndexValues(sandbox))
+
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: "oci://REGISTRY.EXAMPLE.COM/ns/snap@" + digest,
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxPlacementAffinityManifestRefIndex, SandboxPlacementAffinityManifestRefIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(sandbox, snapshot).
+		Build()
+
+	reconciler := &SandboxReconciler{Client: k8sClient, Scheme: scheme}
+	reqs := reconciler.mapSnapshotToSandboxes(t.Context(), snapshot)
+	require.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-noncanonical"}}}, reqs)
+
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &current))
+	released, err := reconciler.releaseSatisfiedPlacementAffinity(t.Context(), &current)
+	require.NoError(t, err)
+	require.Empty(t, released.Annotations[assignment.AnnotationPlacementAffinity])
+}

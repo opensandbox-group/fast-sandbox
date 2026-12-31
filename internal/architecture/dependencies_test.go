@@ -26,7 +26,13 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 		{
 			name:      "runtime contract is implementation neutral",
 			directory: "internal/runtime/contract",
-			forbidden: []string{"fast-sandbox/internal/fastlet", "fast-sandbox/internal/runtime/containerd"},
+			forbidden: []string{
+				"fast-sandbox/internal/fastlet",
+				"fast-sandbox/internal/runtime/containerd",
+				"fast-sandbox/internal/runtime/firecracker",
+				"fast-sandbox/internal/runtime/directvm",
+				"fast-sandbox/internal/runtime/factory",
+			},
 		},
 		{
 			name:      "Sandbox-side components do not import Fastlet implementation",

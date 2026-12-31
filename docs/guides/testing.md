@@ -7,6 +7,7 @@ Pure Go and generated-file checks can run on any supported development host. The
 ```bash
 make verify
 make test
+make test SCOPE=python
 make test SCOPE=race
 make test SCOPE=network
 ```
@@ -27,6 +28,7 @@ Run one suite:
 make e2e SUITE=controlplane
 make e2e SUITE=proxy
 make e2e SUITE=infra
+make e2e SUITE=sandboxactions
 make e2e SUITE=drain
 make e2e SUITE=quickstart
 ```
@@ -65,6 +67,7 @@ runtime-agent, and driver restore chain. These require root, `/dev/kvm`,
 | `scheduling` | Pool selection, capacity, image affinity, autoscaling |
 | `cliintegration` | fastctl lifecycle, diagnostics, and SDK adapters |
 | `secureruntime` | container, gVisor, Kata (including Kata Firecracker), and direct Firecracker heartbeat gating |
+| `sandboxactions` | Sandbox Actions HTTP and exec handlers, ordered bindings, lifecycle hooks, restart replay, and reverse teardown |
 | `drain` | scale-down, ready surge, and persisted drain |
 | `faultrecovery` | Pod loss and generation fencing |
 | `cleanupjanitor` | orphan cleanup backends |

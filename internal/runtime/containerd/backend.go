@@ -3,6 +3,8 @@ package containerd
 import (
 	"context"
 	"fmt"
+	"os"
+	"sync"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"k8s.io/klog/v2"
@@ -156,6 +158,10 @@ type BackendRuntime struct {
 	nodeCleanup        nodecleanup.RuntimeProcessCleaner
 	// ownerAnchorRoot overrides defaultOwnerAnchorRoot when set.
 	ownerAnchorRoot string
+	// logDir overrides defaultSandboxLogDir when set.
+	logDir     string
+	logFilesMu sync.Mutex
+	logFiles   map[string]*os.File
 	// lifecycleLocks serializes Ensure/Delete/recovery per Sandbox UID; the
 	// zero value is ready to use.
 	lifecycleLocks sandboxUIDLocks

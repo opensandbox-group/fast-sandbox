@@ -24,7 +24,37 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 	}
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
+	metadata, owners, suspended, pendingInfra := m.snapshotReconcileRouteInputs()
+	if pendingInfra {
+		m.MarkProxyRouteUnavailable()
+		return fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
+	}
+	publications, publishedOwners, err := m.collectReconcilePublications(ctx, metadata, owners, suspended)
+	if err != nil {
+		m.MarkProxyRouteUnavailable()
+		return err
+	}
+	for _, publication := range publications {
+		if publication.Suspended {
+			m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
+		}
+	}
+	if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
+		m.MarkProxyRouteUnavailable()
+		return err
+	}
+	for _, publication := range publications {
+		if !publication.Suspended {
+			delete(m.suspendedRoutes, publication.SandboxUID)
+		}
+	}
+	m.promoteReconciledRouteOwners(ctx, publishedOwners)
+	return nil
+}
+
+func (m *SandboxManager) snapshotReconcileRouteInputs() ([]SandboxMetadata, []*SandboxMetadata, []RoutePublication, bool) {
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	metadata := make([]SandboxMetadata, 0, len(m.sandboxes))
 	owners := make([]*SandboxMetadata, 0, len(m.sandboxes))
 	pendingInfra := false
@@ -54,11 +84,15 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		metadata = append(metadata, snapshot)
 		owners = append(owners, sandbox)
 	}
-	m.mu.RUnlock()
-	if pendingInfra {
-		m.MarkProxyRouteUnavailable()
-		return fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
-	}
+	return metadata, owners, suspended, pendingInfra
+}
+
+func (m *SandboxManager) collectReconcilePublications(
+	ctx context.Context,
+	metadata []SandboxMetadata,
+	owners []*SandboxMetadata,
+	suspended []RoutePublication,
+) ([]RoutePublication, []*SandboxMetadata, error) {
 	publications := suspended
 	publishedOwners := make([]*SandboxMetadata, 0, len(metadata))
 	for index := range metadata {
@@ -70,8 +104,7 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		}
 		publication, include, err := m.resolveReconcileRoute(ctx, &metadata[index])
 		if err != nil {
-			m.MarkProxyRouteUnavailable()
-			return err
+			return nil, nil, err
 		}
 		if !include {
 			continue
@@ -81,19 +114,37 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 			publishedOwners = append(publishedOwners, owners[index])
 		}
 	}
-	if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
-		m.MarkProxyRouteUnavailable()
-		return err
-	}
+	return publications, publishedOwners, nil
+}
+
+func (m *SandboxManager) promoteReconciledRouteOwners(ctx context.Context, publishedOwners []*SandboxMetadata) {
+	var promotedNoActions []*SandboxMetadata
+	var promotedWithActions []*SandboxMetadata
 	m.mu.Lock()
 	for _, sandbox := range publishedOwners {
-		if m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
-			sandbox.Phase = sandboxStateRunning
+		if !m.runtimeWorkAllowedLocked(sandbox) || (sandbox.Phase != sandboxStateRoutePending && sandbox.Phase != sandboxStateRouteUnavailable) {
+			continue
 		}
+		uid := sandbox.Config.Identity.SandboxUID
+		if len(sandbox.ActionBindingStatuses) > 0 {
+			sandbox.Phase = sandboxStatePublishingRoute
+			promotedWithActions = append(promotedWithActions, sandbox)
+			continue
+		}
+		sandbox.Phase = sandboxStateRunning
+		m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
+		promotedNoActions = append(promotedNoActions, sandbox)
 	}
 	m.routeReady = true
+	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
-	return nil
+	for _, sandbox := range promotedNoActions {
+		m.recordActionHook(ctx, sandbox, actionapi.LifecycleHookDataPlaneReady, 2)
+	}
+	for _, sandbox := range promotedWithActions {
+		m.recordActionHook(ctx, sandbox, actionapi.LifecycleHookDataPlaneReady, 2)
+		m.promoteDataPlaneReadyActions(sandbox)
+	}
 }
 
 func (m *SandboxManager) MarkProxyRouteUnavailable() {
@@ -101,8 +152,26 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 		return
 	}
 	m.mu.Lock()
-	m.routeReady = false
+	if m.routeReady {
+		m.routeReady = false
+		m.signalReadinessChangedLocked()
+	}
 	m.mu.Unlock()
+}
+
+func (m *SandboxManager) noteSuspendedRouteLocked(sandboxUID string, routeGeneration int64) {
+	if sandboxUID == "" {
+		return
+	}
+	if m.suspendedRoutes == nil {
+		m.suspendedRoutes = make(map[string]int64)
+	}
+	if routeGeneration <= 0 {
+		routeGeneration = 1
+	}
+	if routeGeneration > m.suspendedRoutes[sandboxUID] {
+		m.suspendedRoutes[sandboxUID] = routeGeneration
+	}
 }
 
 // resolveReconcileRoute builds the route publication for one Sandbox during
@@ -209,22 +278,27 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	}
 	snapshot := *metadata
 	snapshot.InfraServices = slices.Clone(metadata.InfraServices)
+	routeWasReady := m.routeReady
 	m.mu.RUnlock()
 	publication, err := m.routePublication(ctx, &snapshot)
 	if err != nil {
 		m.MarkProxyRouteUnavailable()
 		return err
 	}
-	if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
-		if err := publisher.ResumeRoute(ctx, publication); err != nil {
-			m.MarkProxyRouteUnavailable()
-			return err
+	needResume := !routeWasReady || snapshot.Recovered || m.suspendedRoutes[publication.SandboxUID] > 0
+	if needResume {
+		if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
+			if err := publisher.ResumeRoute(ctx, publication); err != nil {
+				m.MarkProxyRouteUnavailable()
+				return err
+			}
 		}
 	}
 	if err := m.routePublisher.ApplyRoute(ctx, publication); err != nil {
 		m.MarkProxyRouteUnavailable()
 		return err
 	}
+	delete(m.suspendedRoutes, publication.SandboxUID)
 	return nil
 }
 
@@ -248,7 +322,11 @@ func (m *SandboxManager) removeRoute(ctx context.Context, metadata *SandboxMetad
 	if publication.RouteGeneration <= 0 {
 		publication.RouteGeneration = 1
 	}
-	return m.routePublisher.RemoveRoute(ctx, publication)
+	if err := m.routePublisher.RemoveRoute(ctx, publication); err != nil {
+		return err
+	}
+	delete(m.suspendedRoutes, publication.SandboxUID)
+	return nil
 }
 
 // refreshRuntimeRecovery withdraws access to a fenced live runtime without
@@ -438,7 +516,9 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	if !current {
 		return nil
 	}
-	return m.suspendRoute(ctx, suspendedRoutePublication(identity))
+	publication := suspendedRoutePublication(identity)
+	m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
+	return m.suspendRoute(ctx, publication)
 }
 
 func (m *SandboxManager) suspendRoute(ctx context.Context, publication RoutePublication) error {

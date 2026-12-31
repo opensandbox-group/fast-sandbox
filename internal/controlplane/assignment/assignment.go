@@ -56,13 +56,10 @@ func ProjectAssignmentToStatus(
 		if err := k8sClient.Status().Patch(ctx, patchTarget, client.RawPatch(types.MergePatchType, patchBody)); err != nil {
 			return err
 		}
-		if err := k8sClient.Get(ctx, key, &current); err != nil {
+		if _, err := EffectiveAssignment(patchTarget); err != nil {
 			return err
 		}
-		if _, err := EffectiveAssignment(&current); err != nil {
-			return err
-		}
-		result = current.DeepCopy()
+		result = patchTarget
 		return nil
 	})
 	return result, err

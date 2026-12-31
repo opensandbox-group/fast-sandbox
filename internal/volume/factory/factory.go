@@ -176,12 +176,13 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, joinCloseError(baseErr, assembled.Close)
 	}
 
-	if cfg.ProbeTimeout > 0 {
+	if cfg.ProbeTimeout > 0 && !assembled.ProbeBounded {
 		// Wrap Probe in a detached bounded single-flight runner only when the
 		// caller explicitly opts in (long-lived Fastlet assembly). Callers that
 		// reopen a fresh backend on each readiness pass (e.g. hostready) leave
 		// ProbeTimeout unset so their outer single-flight guard stays intact.
 		assembled.Probe = WrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, cfg.ProbeTimeout)
+		assembled.ProbeBounded = true
 	}
 
 	report := assembled.Probe(ctx)
@@ -327,6 +328,7 @@ func (f *Factory) statFSBounded(ctx context.Context, mountPath string, timeout t
 
 type probeFlight struct {
 	done     chan struct{}
+	probeCtx context.Context
 	timedOut atomic.Bool
 	report   volumecontract.CapabilityReport
 }
@@ -344,23 +346,35 @@ func WrapBoundedSingleFlightProbe(
 		inFlight *probeFlight
 	)
 	waitFlight := func(ctx context.Context, flight *probeFlight) volumecontract.CapabilityReport {
-		waitCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
 		select {
 		case <-flight.done:
 			return flight.report
-		case <-waitCtx.Done():
+		case <-flight.probeCtx.Done():
 			select {
 			case <-flight.done:
 				return flight.report
 			default:
 			}
-			flight.timedOut.Store(true)
+			if errors.Is(flight.probeCtx.Err(), context.DeadlineExceeded) {
+				flight.timedOut.Store(true)
+			}
 			return volumecontract.CapabilityReport{
 				Driver:  driver,
 				State:   volumecontract.CapabilityDegraded,
 				Reason:  reasonVolumeProbeTimedOut,
-				Message: fmt.Sprintf("volume readiness probe timed out after %s: %v", timeout, waitCtx.Err()),
+				Message: fmt.Sprintf("volume readiness probe timed out after %s: %v", timeout, flight.probeCtx.Err()),
+			}
+		case <-ctx.Done():
+			select {
+			case <-flight.done:
+				return flight.report
+			default:
+			}
+			return volumecontract.CapabilityReport{
+				Driver:  driver,
+				State:   volumecontract.CapabilityDegraded,
+				Reason:  "VolumeProbeCanceled",
+				Message: fmt.Sprintf("volume readiness probe wait canceled: %v", ctx.Err()),
 			}
 		}
 	}
@@ -382,11 +396,11 @@ func WrapBoundedSingleFlightProbe(
 			}
 			return waitFlight(ctx, flight)
 		}
-		flight := &probeFlight{done: make(chan struct{})}
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
+		flight := &probeFlight{done: make(chan struct{}), probeCtx: probeCtx}
 		inFlight = flight
 		mu.Unlock()
 
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
 		go func() {
 			defer probeCancel()
 			rep := inner(probeCtx)

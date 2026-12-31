@@ -27,6 +27,7 @@ func TestNodeDaemonDownloadConfig(t *testing.T) {
 		delay, maxMBps int
 	}
 	cases := []testCase{
+		{name: "overflow cache size", env: []string{"OVERLAYBD_CACHE_SIZE_GB=4294967296"}, wantErr: "OVERLAYBD_CACHE_SIZE_GB must be a positive integer"},
 		{name: "defaults", delay: 300, maxMBps: 100},
 		{name: "escaped paths", delay: 300, maxMBps: 100},
 		{name: "enabled", env: []string{"OVERLAYBD_DOWNLOAD_ENABLE=true", "OVERLAYBD_DOWNLOAD_DELAY=7", "OVERLAYBD_DOWNLOAD_MAX_MBPS=23"}, enabled: true, delay: 7, maxMBps: 23},
@@ -38,7 +39,11 @@ func TestNodeDaemonDownloadConfig(t *testing.T) {
 	}
 	for _, key := range []string{"OVERLAYBD_DOWNLOAD_DELAY", "OVERLAYBD_DOWNLOAD_MAX_MBPS", "OVERLAYBD_CACHE_SIZE_GB"} {
 		for _, value := range []string{"-1", "1.5", "01", "+1", " 1", "1e3", "999999999999999999999999", "1,\"other\":true"} {
-			cases = append(cases, testCase{name: key + "=" + value, env: []string{key + "=" + value}, wantErr: key + " must be an integer between 0 and"})
+			wantErr := key + " must be an integer between 0 and"
+			if key == "OVERLAYBD_CACHE_SIZE_GB" {
+				wantErr = key + " must be a positive integer"
+			}
+			cases = append(cases, testCase{name: key + "=" + value, env: []string{key + "=" + value}, wantErr: wantErr})
 		}
 	}
 	for _, key := range []string{"OVERLAYBD_DOWNLOAD_DELAY", "OVERLAYBD_DOWNLOAD_MAX_MBPS"} {

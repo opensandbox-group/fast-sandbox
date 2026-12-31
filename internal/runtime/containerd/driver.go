@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ const (
 	// defaultContainerdSocket is the daemon socket used when the caller does
 	// not pin one explicitly.
 	defaultContainerdSocket = "/run/containerd/containerd.sock"
+	defaultSandboxLogDir    = "/var/log/fast-sandbox"
 )
 
 func newRuntime(profile runtimecatalog.RuntimeProfile) (*BackendRuntime, error) {
@@ -173,7 +175,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 
 	logStarted := time.Now()
 	_, finishLog := startContainerdCreateStage(ctx, string(r.runtimeName), "log")
-	logDir := "/var/log/fast-sandbox"
+	logDir := r.sandboxLogDir()
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		finishLog(err)
 		return nil, fmt.Errorf("failed to create log dir: %w", err)
@@ -218,8 +220,9 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	finishTaskCreate(err)
 	if err != nil {
 		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
-		logFile.Close()
 		rollbackFailedContainerTask(ctx, container, nil)
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("failed to create task: %w", err)
 	}
 	taskCreateDuration := time.Since(taskCreateStarted)
@@ -233,8 +236,9 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	finishTaskStart(err)
 	if err != nil {
 		logger.Error(err, "Failed to start containerd task")
-		logFile.Close()
 		rollbackFailedContainerTask(ctx, container, task)
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("failed to start task: %w", err)
 	}
 	userProcessStartedAt, userProcessStartSource := userProcessStartAfterTaskStart(infraInstance, time.Now())
@@ -268,8 +272,53 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 		metadata.InfraServices = append([]infra.ServiceEndpoint(nil), infraInstance.Services...)
 	}
 	created = true
+	r.trackSandboxLogFile(containerID, logFile)
 	logger.Info("sandbox created successfully", "pid", task.Pid())
 	return metadata, nil
+}
+
+func (r *BackendRuntime) sandboxLogDir() string {
+	if r.logDir != "" {
+		return r.logDir
+	}
+	return defaultSandboxLogDir
+}
+
+func (r *BackendRuntime) trackSandboxLogFile(containerID string, file *os.File) {
+	if file == nil {
+		return
+	}
+	r.logFilesMu.Lock()
+	if r.logFiles == nil {
+		r.logFiles = make(map[string]*os.File)
+	}
+	prev := r.logFiles[containerID]
+	r.logFiles[containerID] = file
+	r.logFilesMu.Unlock()
+	if prev != nil && prev != file {
+		_ = prev.Close()
+	}
+}
+
+func (r *BackendRuntime) closeAndRemoveSandboxLog(containerID string) error {
+	r.logFilesMu.Lock()
+	file := r.logFiles[containerID]
+	delete(r.logFiles, containerID)
+	r.logFilesMu.Unlock()
+	var closeErr error
+	if file != nil {
+		if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			closeErr = err
+		}
+	}
+	if containerID == "" || filepath.Base(containerID) != containerID || containerID == "." || containerID == ".." {
+		return closeErr
+	}
+	logPath := filepath.Join(r.sandboxLogDir(), containerID+".log")
+	if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(closeErr, fmt.Errorf("remove sandbox log %q: %w", logPath, err))
+	}
+	return closeErr
 }
 
 func rollbackFailedContainerTask(ctx context.Context, container containerd.Container, task containerd.Task) {
@@ -537,7 +586,7 @@ func (r *BackendRuntime) pullImage(ctx context.Context, imageName string) (conta
 func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi.RuntimeSandboxConfig, allocation fastletapi.RuntimeAllocation, image containerd.Image) ([]oci.SpecOpts, *infra.PreparedInstance, error) {
 	spec := &config.Desired
 	network := allocation.Network
-	originalArgs := append(spec.Command, spec.Args...)
+	originalArgs := slices.Concat(spec.Command, spec.Args)
 
 	var mounts []specs.Mount
 	var infraInstance *infra.PreparedInstance

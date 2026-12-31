@@ -11,7 +11,6 @@ legacy_daemon_dir="$cache/daemon"
 download_enable=${OVERLAYBD_DOWNLOAD_ENABLE-false}
 download_delay=${OVERLAYBD_DOWNLOAD_DELAY-300}
 download_max_mbps=${OVERLAYBD_DOWNLOAD_MAX_MBPS-100}
-cache_size=${OVERLAYBD_CACHE_SIZE_GB:-16}
 case "$download_enable" in
   true|false) ;;
   *) echo 'OVERLAYBD_DOWNLOAD_ENABLE must be true or false' >&2; exit 1 ;;
@@ -27,7 +26,17 @@ validate_uint() {
 }
 validate_uint OVERLAYBD_DOWNLOAD_DELAY "$download_delay" 2147483647
 validate_uint OVERLAYBD_DOWNLOAD_MAX_MBPS "$download_max_mbps" 2147483647
-validate_uint OVERLAYBD_CACHE_SIZE_GB "$cache_size" 4294967295
+cache_size_gb=${OVERLAYBD_CACHE_SIZE_GB:-16}
+case "$cache_size_gb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+    exit 1
+    ;;
+esac
+if ! [ "$cache_size_gb" -le 4294967295 ] 2>/dev/null; then
+  echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+  exit 1
+fi
 mkdir -p "$socket_dir" "$cache" "$daemon_dir"
 chmod 0700 "$socket_dir" "$daemon_dir"
 exec 9>"$socket_dir/daemon.lock"
@@ -103,7 +112,7 @@ jq -n --arg cache "$cache" --arg credentials "$socket_dir/cred.json" \
   --arg logPath "$log_path" --argjson logLevel "$log_level" \
   --argjson logSizeMB "$log_size_mb" --argjson logRotateNum "$log_rotate_num" \
   --argjson refillSize "$cache_refill_size" \
-  --argjson cacheSize "$cache_size" --argjson downloadEnable "$download_enable" \
+  --argjson cacheSize "$cache_size_gb" --argjson downloadEnable "$download_enable" \
   --argjson downloadDelay "$download_delay" --argjson downloadMaxMBps "$download_max_mbps" '
 {
   "logConfig": {"logLevel": $logLevel, "logPath": $logPath, "logSizeMB": $logSizeMB, "logRotateNum": $logRotateNum},
@@ -116,15 +125,26 @@ jq -n --arg cache "$cache" --arg credentials "$socket_dir/cred.json" \
   "exporterConfig": {"enable": true, "uriPrefix": "/metrics", "port": 9863, "updateInterval": 1000000},
   "registryFsVersion": "v2", "serviceConfig": {"enable": false}
 }' > "$socket_dir/service.json"
-# LOW=0 disables the warm pool; otherwise SIZE_GB is required. All three values must be nonnegative integers.
+# LOW=0 and HIGH=0 disable the warm pool; otherwise SIZE_GB is required and HIGH >= LOW. All three values must be non-negative integers.
 pool_low=${OVERLAYBD_POOL_LOW:-0}
 pool_high=${OVERLAYBD_POOL_HIGH:-$pool_low}
 pool_size=${OVERLAYBD_POOL_SIZE_GB:-0}
+for pool_val in "$pool_low" "$pool_high" "$pool_size"; do
+  case "$pool_val" in
+    ''|*[!0-9]*)
+      echo 'pool values must be non-negative integers' >&2
+      exit 1
+      ;;
+  esac
+done
 if ! { [ "$pool_low" -ge 0 ] && [ "$pool_high" -ge 0 ] && [ "$pool_size" -ge 0 ]; } 2>/dev/null; then
   echo 'pool values must be non-negative integers' >&2
   exit 1
-elif [ "$pool_low" != 0 ] && [ "$pool_size" = 0 ]; then
-  echo 'OVERLAYBD_POOL_SIZE_GB must be set when pool-low > 0' >&2
+elif [ "$pool_high" -lt "$pool_low" ]; then
+  echo 'OVERLAYBD_POOL_HIGH must be greater than or equal to OVERLAYBD_POOL_LOW' >&2
+  exit 1
+elif [ "$pool_high" -gt 0 ] && [ "$pool_size" -eq 0 ]; then
+  echo 'OVERLAYBD_POOL_SIZE_GB must be greater than 0 when pool-high > 0' >&2
   exit 1
 fi
 recovery_mode=${OVERLAYBD_RECOVERY_MODE:-auto}

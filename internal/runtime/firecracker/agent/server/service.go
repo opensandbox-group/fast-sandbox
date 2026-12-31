@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -59,6 +60,10 @@ type Service struct {
 	// hostReady reports the node-readiness check outcome (ready flag +
 	// summary); nil when the hostready manager is not running.
 	hostReady func() (bool, string)
+
+	cacheBytesMu  sync.Mutex
+	cachedBytes   int64
+	cachedBytesAt time.Time
 }
 
 // NewService assembles the stage-1 backend. When the pull client also
@@ -214,7 +219,7 @@ func (s *Service) Health(_ context.Context) (agentprotocol.HealthResponse, error
 	snapshot := s.state.Snapshot()
 	response := agentprotocol.HealthResponse{
 		OK:         true,
-		CacheBytes: cacheBytes(s.stateRoot),
+		CacheBytes: s.currentCacheBytes(),
 		LeaseCount: snapshot.LeaseCount,
 		PinCount:   snapshot.PinCount,
 		ImageCount: snapshot.ImageCount,
@@ -228,6 +233,30 @@ func (s *Service) Health(_ context.Context) (agentprotocol.HealthResponse, error
 		response.HostState = summary
 	}
 	return response, nil
+}
+
+func (s *Service) invalidateCacheBytes() {
+	s.cacheBytesMu.Lock()
+	s.cachedBytesAt = time.Time{}
+	s.cacheBytesMu.Unlock()
+}
+
+func (s *Service) currentCacheBytes() int64 {
+	now := s.now()
+	s.cacheBytesMu.Lock()
+	if !s.cachedBytesAt.IsZero() && now.Sub(s.cachedBytesAt) >= 0 && now.Sub(s.cachedBytesAt) < cacheBytesTTL {
+		cached := s.cachedBytes
+		s.cacheBytesMu.Unlock()
+		return cached
+	}
+	s.cacheBytesMu.Unlock()
+
+	computed := cacheBytes(s.stateRoot)
+	s.cacheBytesMu.Lock()
+	s.cachedBytes = computed
+	s.cachedBytesAt = s.now()
+	s.cacheBytesMu.Unlock()
+	return computed
 }
 
 // PublishImage publishes a node-local snapshot artifact set. A template set
@@ -303,6 +332,7 @@ func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
 	if err != nil {
 		return err
 	}
+	s.invalidateCacheBytes()
 	ready, err = agentpull.ImageReadyAtDigest(s.stateRoot, image, digest)
 	if err != nil {
 		return err
@@ -328,6 +358,7 @@ func (s *Service) ensureCheckpoint(ctx context.Context, reference, manifestRef, 
 	if err := s.pull.PullCheckpoint(ctx, s.stateRoot, reference, manifestRef, artifactDigest); err != nil {
 		return err
 	}
+	s.invalidateCacheBytes()
 	ready, err = agentpull.CheckpointReady(s.stateRoot, reference, artifactDigest)
 	if err != nil {
 		return err

@@ -194,20 +194,16 @@ containerd 运行 `container`、`gvisor`、`kata-qemu`、`kata-clh`、`kata-fc` 
 `kata-dragonball`。其中 `kata-fc` 使用 Kata 的 Firecracker 集成，启动路径与
 `firecracker` 不同。具体配置见 [运行时支持](docs/reference/runtime-support.md)。
 
-OverlayBD 按需加载当前通过主机侧的 [`fsb-vm` 路径](docs/guides/fsb-vm-user-guide.en.md)
-提供；OpenSandbox/Kubernetes 集成使用完整缓存的 native 快照产物。
+Kubernetes 下的 `firecracker` Pool 同时支持原生对象存储（`output.format: native`，S3 + XFS reflink）与基于 OverlayBD + ublk 的 OCI 按需加载（`output.format: overlaybd`，`output.publish: oci://...`）模板、暂停恢复检查点与运行中快照（`Full` 与 `RootfsOnly`）；详见 [OverlayBD OCI 快速上手](docs/guides/overlaybd-oci-sandboxes.md) 与主机侧 [`fsb-vm` 使用指南](docs/guides/fsb-vm-user-guide.md)。
 
 - 当前 CRD 和 Fast-Path API 版本为 `v1alpha2`，仍处于 alpha 阶段。
 - 最低兼容 Kubernetes v1.22+：CRD 刻意不使用 CEL（`x-kubernetes-validations`），
   以保持对 1.22+（`< 1.25`）集群 API Server 的兼容性；跨字段校验与不可变约束由
   Fast-Path 与 Controller 在 Go 侧实现。
-- Firecracker 需要兼容的 KVM 主机和快照产物；直接运行时需要支持 reflink 的 XFS
-  状态目录。
-- Firecracker Sandbox 使用已发布的快照产物；OCI 镜像需要先通过 `SandboxTemplate`
-  构建，再用于该运行时。
-- 暂停恢复和运行中快照由 Firecracker 运行时实现；跨主机恢复要求主机满足快照兼容条件。
-- Fastlet Pod 丢失会销毁其中的运行实例，自动重建会创建新一代实例。当前范围不包含
-  持久化存储和热迁移。
+- Firecracker 需要兼容的 KVM 主机和快照产物；native S3 模式需要支持 reflink 的 XFS 状态目录，而启用 `FAST_SANDBOX_OCI_ENABLED=true` 的 OCI/OverlayBD 节点通过 `ublk` 按需加载数据块，无需强制依赖 XFS reflink。
+- Firecracker Sandbox 使用已发布的模板或快照产物（`SandboxTemplate` 或 `SandboxSnapshot`）。
+- 暂停恢复、运行中快照（`Full` 与 `RootfsOnly`）以及单 Sandbox 卷挂载（`spec.volumes`）由直接运行的 Firecracker 运行时实现；跨主机 `Full` 恢复要求主机满足快照兼容条件。
+- Fastlet Pod 丢失会销毁其中的运行实例，自动重建会创建新一代实例。当前范围不包含热迁移。
 
 ## 文档
 

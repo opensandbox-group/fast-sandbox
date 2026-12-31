@@ -132,6 +132,41 @@ func TestManagerApplyGuestRecordsAndPersists(t *testing.T) {
 	require.Equal(t, "10.17.0.9", slot.GuestIP)
 }
 
+type countingSaveStore struct {
+	StateStore
+	saves atomic.Int32
+}
+
+func (s *countingSaveStore) Save(ctx context.Context, slot *Slot) error {
+	s.saves.Add(1)
+	return s.StateStore.Save(ctx, slot)
+}
+
+func TestManagerApplyGuestSkipsPersistWhenPrewarmedStateUnchanged(t *testing.T) {
+	root := t.TempDir()
+	driver := &guestDataPlaneDriver{}
+	store := &countingSaveStore{StateStore: NewFileStateStore(filepath.Join(root, "pod-uid-1"))}
+	config := DefaultConfig(1, "pod-uid-1")
+	config.StateRoot = root
+	config.NetNSRoot = filepath.Join(root, "netns")
+	config.HostNetNSRoot = filepath.Join(root, "host-netns")
+	manager, err := NewManager(config, driver, store)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+	require.NoError(t, manager.Initialize(context.Background()))
+
+	bound := owner("sandbox-1", 1)
+	_, err = manager.Acquire(context.Background(), bound)
+	require.NoError(t, err)
+
+	savesBefore := store.saves.Load()
+	require.NoError(t, manager.ApplyGuest(context.Background(), bound, "10.17.0.9"))
+	require.Equal(t, savesBefore+1, store.saves.Load(), "first ApplyGuest changing GuestIP must persist")
+
+	require.NoError(t, manager.ApplyGuest(context.Background(), bound, "10.17.0.9"))
+	require.Equal(t, savesBefore+1, store.saves.Load(), "unchanged GuestIP and GuestNATBatch must skip redundant store.Save")
+}
+
 func TestManagerApplyGuestDoesNotHoldLockDuringExec(t *testing.T) {
 	// The guest data plane fake takes the manager read lock inside its
 	// ApplyGuest; with the write lock held this deadlocks (and the timeout

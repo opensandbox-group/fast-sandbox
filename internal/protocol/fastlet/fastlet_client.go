@@ -65,8 +65,17 @@ type FastletClient struct {
 
 // NewFastletClient creates a new fastlet client.
 func NewFastletClient(fastletPort int) *FastletClient {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.MaxIdleConns = 512
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 90 * time.Second
 	return &FastletClient{
-		httpClient:    &http.Client{},
+		httpClient:    &http.Client{Transport: transport},
 		timeout:       defaultFastletTimeout,
 		createTimeout: defaultFastletCreateTimeout,
 		fastletPort:   fastletPort,

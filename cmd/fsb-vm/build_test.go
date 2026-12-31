@@ -80,8 +80,10 @@ func TestBuildProgressStopsAtFailedPhase(t *testing.T) {
 				options.diskSizeGiB = 0
 				failedPhase = "validating build inputs"
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
 			output := captureCommandStdout(t, func() {
-				require.Error(t, runBuild(context.Background(), options))
+				require.Error(t, runBuild(ctx, options))
 			})
 			require.Contains(t, output, fmt.Sprintf("phase=%q status=started", failedPhase))
 			require.Contains(t, output, fmt.Sprintf("phase=%q status=failed", failedPhase))
@@ -325,6 +327,9 @@ func TestKernelVersionFromPath(t *testing.T) {
 }
 
 func TestBuildSnapfilesManifestStandaloneAndExtras(t *testing.T) {
+	if host := artifacts.HostCPUIdentity(); host.Vendor == "" || host.Vendor == "unknown" {
+		t.Skip("buildSnapfilesManifest requires Linux /proc/cpuinfo")
+	}
 	options := validBuildOptions(t)
 	options.kernelSHA256 = strings.Repeat("a", 64)
 	previous := global
@@ -375,6 +380,12 @@ func TestBuildSnapfilesManifestStandaloneAndExtras(t *testing.T) {
 func testVMManifest() artifacts.VMManifest {
 	document := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 1, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: rootfsDriveLink}, "5.10.0", "/missing/firecracker", artifacts.CPUTemplateNone)
 	document.Compatibility.FirecrackerVersion = "1.16.1"
+	if document.Compatibility.CPUFamily < 1 {
+		document.Compatibility.Vendor = "GenuineIntel"
+		document.Compatibility.CPUFamily = 6
+		document.Compatibility.CPUModel = 85
+		document.Compatibility.CPUStepping = 4
+	}
 	return document
 }
 
@@ -889,22 +900,53 @@ func TestWaitSerialFor(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("booting...\nReady to accept connections\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitSerialFor(logPath, defaultReadyPattern, time.Second); err != nil {
+	if err := waitSerialFor(t.Context(), logPath, defaultReadyPattern, time.Second); err != nil {
 		t.Errorf("present pattern must succeed: %v", err)
 	}
 
-	if err := waitSerialFor(logPath, "   ", time.Second); err == nil {
+	if err := waitSerialFor(t.Context(), logPath, "   ", time.Second); err == nil {
 		t.Error("blank pattern must fail")
 	}
 
+	// Incremental reads match a pattern split across separate appends.
+	splitLog := filepath.Join(dir, "split.log")
+	if err := os.WriteFile(splitLog, []byte("booting...\nReady to "), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		f, err := os.OpenFile(splitLog, os.O_WRONLY|os.O_APPEND, 0o640)
+		if err != nil {
+			return
+		}
+		_, _ = f.WriteString("accept connections\n")
+		_ = f.Close()
+	}()
+	if err := waitSerialFor(t.Context(), splitLog, defaultReadyPattern, 2*time.Second); err != nil {
+		t.Errorf("split pattern across incremental reads must succeed: %v", err)
+	}
+
+	// Context cancellation aborts immediately without waiting for timeout.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	started := time.Now()
+	if err := waitSerialFor(cancelCtx, logPath, "never appears", 5*time.Second); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled waitSerialFor error = %v, want context.Canceled", err)
+	} else if time.Since(started) > time.Second {
+		t.Errorf("canceled waitSerialFor took %s, expected immediate abort", time.Since(started))
+	}
+
 	// Timeout surfaces the log tail for diagnosis.
-	err := waitSerialFor(logPath, "never appears", 250*time.Millisecond)
+	err := waitSerialFor(t.Context(), logPath, "never appears", 250*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "did not report") || !strings.Contains(err.Error(), "booting...") {
 		t.Errorf("timeout error must include the log tail: %v", err)
 	}
 
 	// A missing log file still times out gracefully.
-	if err := waitSerialFor(filepath.Join(dir, "absent.log"), "x", 250*time.Millisecond); err == nil {
+	if err := waitSerialFor(t.Context(), filepath.Join(dir, "absent.log"), "x", 250*time.Millisecond); err == nil {
 		t.Error("missing log must time out")
 	}
 }

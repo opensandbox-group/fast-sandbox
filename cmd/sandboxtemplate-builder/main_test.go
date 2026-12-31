@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -52,4 +53,11 @@ func TestParseMachineResources(t *testing.T) {
 
 	_, _, err = parseMachineResources(apiv1alpha2.MachineSpec{VCPU: "0", Memory: "1Gi"})
 	require.ErrorContains(t, err, "out of range")
+}
+
+func TestParseServiceAccountNamespace(t *testing.T) {
+	require.Equal(t, "tenant-a", parseServiceAccountNamespace([]byte("tenant-a\n"), nil))
+	require.Equal(t, "tenant-b", parseServiceAccountNamespace([]byte("  tenant-b \r\n"), nil))
+	require.Equal(t, "default", parseServiceAccountNamespace([]byte("   \n"), nil))
+	require.Equal(t, "default", parseServiceAccountNamespace(nil, os.ErrNotExist))
 }

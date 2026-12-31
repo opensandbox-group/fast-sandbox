@@ -10,10 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unsafe"
 
 	"github.com/opencontainers/go-digest"
-	"golang.org/x/sys/unix"
 
 	"fast-sandbox/internal/ocitemplate"
 )
@@ -200,22 +198,6 @@ func probeSourceVirtualSize(ctx context.Context, ublkd *ublkdClient, workDir str
 		return 0, fmt.Errorf("detach probe device %d: %w", probe.devID, err)
 	}
 	return size, nil
-}
-
-// blockDeviceSize returns a block device's byte capacity. stat(2) reports an
-// meaningless size for block devices, so BLKGETSIZE64 is used.
-func blockDeviceSize(devPath string) (int64, error) {
-	device, err := os.OpenFile(devPath, os.O_RDONLY, 0)
-	if err != nil {
-		return 0, fmt.Errorf("open probe device %s: %w", devPath, err)
-	}
-	defer device.Close()
-	var size uint64
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, device.Fd(), unix.BLKGETSIZE64, uintptr(unsafe.Pointer(&size)))
-	if errno != 0 {
-		return 0, fmt.Errorf("ioctl BLKGETSIZE64 on %s: %w", devPath, errno)
-	}
-	return int64(size), nil
 }
 
 // ---- build-flow device configs and commit ----

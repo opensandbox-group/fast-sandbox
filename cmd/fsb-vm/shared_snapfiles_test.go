@@ -33,8 +33,12 @@ func sharedSnapfilesFixture(t *testing.T, addHooks ...func(http.ResponseWriter, 
 	setupManifestCache(t)
 	global.runtimeDir = t.TempDir()
 	bin := t.TempDir()
-	// A procfs symlink gives isMounted a distinct filesystem without CAP_SYS_ADMIN.
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s /proc \"$6\"\n"), 0755))
+	mountTarget := "/proc"
+	if _, err := os.Stat(mountTarget); err != nil {
+		mountTarget = "/dev"
+	}
+	// A distinct-filesystem symlink gives isMounted a real mount boundary without CAP_SYS_ADMIN.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s "+mountTarget+" \"$6\"\n"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm \"$1\"\n"), 0755))
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	var devices []ublkdDevice

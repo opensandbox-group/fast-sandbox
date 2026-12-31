@@ -4,7 +4,7 @@ authors:
   - "@Yeaury"
 creation-date: 2026-11-17
 last-updated: 2026-11-18
-status: draft
+status: implemented
 ---
 
 # FSEP-0005: CPU and Memory Overrides for Rootfs-Only Sandbox Creation
@@ -54,7 +54,7 @@ flowchart TD
 
 ### ResourceAware memory accounting
 
-Follow the [direct Firecracker cgroup model](../docs/concepts/runtimes.md). The configured guest RAM is a machine parameter. The per-Sandbox leaf uses `memory.max=max`; resident guest pages and VMM overhead consume the shared subtree capped at `sandboxRuntimeBudget`. The per-Pod Fastlet overhead reserve is separate. Keep this accounting model for overrides. Apply the effective CPU limit as the leaf quota and the derived CPU request as its scheduling weight. Do not deduct a second per-VM overhead allowance from requested guest RAM. A smaller guest can still fail application startup.
+Follow the [direct Firecracker cgroup model](../docs/design/resource-aware-overcommit-placement.md#direct-firecracker-runtime-cgroup-enforcement). The configured guest RAM is a machine parameter. The per-Sandbox leaf uses `memory.max=max`; resident guest pages and VMM overhead consume the shared subtree capped at `sandboxRuntimeBudget`. The per-Pod Fastlet overhead reserve is separate. Keep this accounting model for overrides. Apply the effective CPU limit as the leaf quota and the derived CPU request as its scheduling weight. Do not deduct a second per-VM overhead allowance from requested guest RAM. A smaller guest can still fail application startup.
 
 ### Snapshot writers and recovery
 

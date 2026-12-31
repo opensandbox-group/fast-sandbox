@@ -265,7 +265,7 @@ func TestMaybeOptimizeBeforePauseGatesAndDegradation(t *testing.T) {
 				},
 				sleep: func(context.Context, time.Duration) error { slept = true; return nil },
 			})
-			gotOutcome, gotErr := eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, tc.isDiff)
+			gotOutcome, _, gotErr := eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, tc.isDiff)
 			require.NoError(t, gotErr)
 			require.Equal(t, tc.wantOutcome, gotOutcome)
 			require.Equal(t, tc.wantCalls, guest.optCalls)
@@ -299,7 +299,7 @@ func TestMandatoryThawBarrierRetryCancelAndLeaseWait(t *testing.T) {
 				return guest, nil
 			},
 		})
-		outcome, err := eng.maybeOptimizeBeforePause(ctx, "sb-opt", st, st.PID, srv.socket, false)
+		outcome, _, err := eng.maybeOptimizeBeforePause(ctx, "sb-opt", st, st.PID, srv.socket, false)
 		return outcome, err, sleptDur
 	}
 
@@ -474,7 +474,7 @@ func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 					return guest, nil
 				},
 			})
-			gotOutcome, gotErr := eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, false)
+			gotOutcome, _, gotErr := eng.maybeOptimizeBeforePause(t.Context(), "sb-opt", st, st.PID, srv.socket, false)
 			require.NoError(t, gotErr)
 			require.Equal(t, tc.wantOutcome, gotOutcome)
 			require.Equal(t, tc.wantWait, now.Sub(guestDoneAt))
@@ -621,7 +621,7 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 }
 
 func TestPauseOptimizeDefaultResolveGuestUsesGuestRPCTimeout(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "fc-api.sock")
+	sock := filepath.Join(shortSocketTempDir(t, "fc-*"), "fc-api.sock")
 	ln, err := net.Listen("unix", sock)
 	require.NoError(t, err)
 	srv := &http.Server{
@@ -727,7 +727,7 @@ func TestPauseOptimizeCorrelatesOperationIDAcrossOptimizeAndUnfreeze(t *testing.
 			return guest, nil
 		},
 	})
-	got, err := e.maybeOptimizeBeforePause(t.Context(), "sb-opid", state, state.PID, server.socket, false)
+	got, _, err := e.maybeOptimizeBeforePause(t.Context(), "sb-opid", state, state.PID, server.socket, false)
 	require.NoError(t, err)
 	require.Equal(t, pauseOptimizeOutcomeGuestError, got)
 	require.Equal(t, 1, guest.optCalls)

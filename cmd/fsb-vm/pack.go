@@ -19,7 +19,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
-	"golang.org/x/sys/unix"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
@@ -528,25 +527,15 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 }
 
 func patchSnapfilesMemfile(diffPath, targetPath string) error {
-	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, unix.Seek)
+	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, seekSparse)
 }
 
 func copySparseMemfile(srcPath, dstPath string, mode os.FileMode) error {
-	return copySparseMemfileWithSeek(srcPath, dstPath, mode, unix.Seek)
+	return copySparseMemfileWithSeek(srcPath, dstPath, mode, seekSparse)
 }
 
 func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
 	return artifacts.CopyFileSparseZeroSkippingNoSync(srcPath, dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode, seek)
-}
-
-func punchHoleFD(fd int, offset, length int64) error {
-	for {
-		err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, offset, length)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		return err
-	}
 }
 
 func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
@@ -595,14 +584,14 @@ func patchSnapfilesMemfileWithHooks(diffPath, targetPath string, seek func(int, 
 		punchHole: punchHole,
 	}
 	for offset := int64(0); offset < length; {
-		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
-		if errors.Is(seekErr, unix.ENXIO) {
+		data, seekErr := seek(int(src.Fd()), offset, seekDataWhence)
+		if errors.Is(seekErr, syscall.ENXIO) {
 			break
 		}
 		if seekErr != nil {
 			return fmt.Errorf("seek diff memory data extent: %w", seekErr)
 		}
-		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
+		hole, seekErr := seek(int(src.Fd()), data, seekHoleWhence)
 		if seekErr != nil {
 			return fmt.Errorf("seek diff memory hole extent: %w", seekErr)
 		}
@@ -684,7 +673,7 @@ func (p *memfileExtentPatcher) flushZeroRun() error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+	if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) {
 		p.punchUnsupported = true
 		return p.writeZeros(off, length)
 	}

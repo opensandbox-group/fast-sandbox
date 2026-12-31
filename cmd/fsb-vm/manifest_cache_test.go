@@ -96,6 +96,7 @@ func setupManifestCache(t *testing.T) {
 	t.Helper()
 	previous := global
 	global.stateDir, global.plainHTTP = t.TempDir(), true
+	global.credFile = filepath.Join(global.stateDir, "cred.json")
 	t.Cleanup(func() { global = previous })
 }
 
@@ -438,10 +439,10 @@ func TestTrimManifestCacheSkipsPinnedEntriesUntilUnpinned(t *testing.T) {
 	pinnedTemplate := filepath.Join(root, "scope-a", "pinned.json.template")
 	unpinnedManifest := filepath.Join(root, "scope-b", "unpinned.json")
 
-	if err := cacheManifestFilePinned(pinnedManifest, []byte(`{"pinned":1}`), filepath.Join(pinDir, "pinned.json")); err != nil {
+	if err := writePinnedManifestFile(pinnedManifest, []byte(`{"pinned":1}`), filepath.Join(pinDir, "pinned.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := cacheManifestFilePinned(pinnedTemplate, []byte(`{"oci":{}}`), filepath.Join(pinDir, "pinned.json.template")); err != nil {
+	if err := writePinnedManifestFile(pinnedTemplate, []byte(`{"oci":{}}`), filepath.Join(pinDir, "pinned.json.template")); err != nil {
 		t.Fatal(err)
 	}
 	if err := cacheManifestFile(unpinnedManifest, []byte(`{"unpinned":1}`)); err != nil {
@@ -494,7 +495,7 @@ func TestManifestPinSerializesWithConcurrentEvictionAndUnpinnedWrites(t *testing
 	if err := cacheManifestFile(manifestPath, payload); err != nil {
 		t.Fatal(err)
 	}
-	if err := cacheManifestFilePinned(manifestPath, payload, pinPath); err != nil {
+	if err := writePinnedManifestFile(manifestPath, payload, pinPath); err != nil {
 		t.Fatal(err)
 	}
 

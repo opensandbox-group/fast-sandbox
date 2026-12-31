@@ -65,14 +65,24 @@ func TestVerifyRootfsBootMachine(t *testing.T) {
 	}
 }
 
+func shortSocketTempDir(t *testing.T, pattern string) string {
+	t.Helper()
+	base := ""
+	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, pattern)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // startFakeFirecracker serves a scripted API on a Unix socket and returns the
 // socket path plus the handler that recorded calls. The socket lives under a
 // short directory because macOS rejects Unix socket paths over 104 bytes.
 func startFakeFirecracker(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
-	socketDir, err := os.MkdirTemp("", "fcapi")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socketDir := shortSocketTempDir(t, "fc-*")
 	socketPath := filepath.Join(socketDir, "api.sock")
 	listener, err := net.Listen("unix", socketPath)
 	require.NoError(t, err)

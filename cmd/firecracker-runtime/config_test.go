@@ -187,3 +187,33 @@ volumeStore:
 	_, err = readinessSettings(path, t.TempDir())()
 	require.ErrorContains(t, err, "volumeStore.seedSizes")
 }
+
+func TestLoadAgentConfigRejectsUnknownFieldsAndAcceptsEmptyYAML(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"empty":    "",
+		"comments": "# comment only\n   \n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name+".yaml")
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			cfg, err := loadAgentConfig(path)
+			require.NoError(t, err)
+			require.Equal(t, defaultSocketPath, cfg.Socket)
+			require.Equal(t, defaultStateRoot, cfg.StateRoot)
+		})
+	}
+
+	for name, content := range map[string]string{
+		"unknown-top-level": "state_root: /tmp/state\n",
+		"unknown-nested":    "nodeReadiness:\n  enabled: true\n  min_free: 5GiB\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name+".yaml")
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			_, err := loadAgentConfig(path)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "not found in type")
+		})
+	}
+}

@@ -1052,3 +1052,36 @@ func TestCreateSandboxSnapshotPollObservesDurableFailureOnWedgedCreatingObservat
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	require.ErrorContains(t, err, "wedged snapshot exceeded deadline")
 }
+
+type recordingSnapshotCacheClient struct {
+	client.Client
+	lastListOpts client.ListOptions
+}
+
+func (c *recordingSnapshotCacheClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	var parsed client.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&parsed)
+	}
+	c.lastListOpts = parsed
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestCheckSnapshotReentrancyScopesOCISnapshotsToNamespaceAndDisablesDeepCopy(t *testing.T) {
+	server, k8sClient, _ := newSnapshotServer(t)
+	recorder := &recordingSnapshotCacheClient{Client: k8sClient}
+	server.RouteCache = recorder
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-a", Namespace: "tenant-a", UID: "uid-a"},
+	}
+
+	require.NoError(t, server.checkSnapshotReentrancy(t.Context(), sandbox, "", "tenant-a/req-1"))
+	require.Equal(t, "tenant-a", recorder.lastListOpts.Namespace)
+	require.NotNil(t, recorder.lastListOpts.UnsafeDisableDeepCopy)
+	require.True(t, *recorder.lastListOpts.UnsafeDisableDeepCopy)
+
+	require.NoError(t, server.checkSnapshotReentrancy(t.Context(), sandbox, "shared-template", "tenant-a/req-1"))
+	require.Empty(t, recorder.lastListOpts.Namespace)
+	require.NotNil(t, recorder.lastListOpts.UnsafeDisableDeepCopy)
+	require.True(t, *recorder.lastListOpts.UnsafeDisableDeepCopy)
+}

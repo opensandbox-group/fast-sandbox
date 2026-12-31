@@ -206,6 +206,9 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 		result.disposition = disposition
 		return result, failure
 	}
+	if m.closing {
+		return reject(fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet is shutting down", true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
 	if m.recovering || !m.runtimeReady {
 		return reject(fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet runtime recovery/capability probe is incomplete", true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
@@ -328,7 +331,11 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 		m.removeSandboxLocked(sandboxUID)
 		delete(m.runtimeMessages, sandboxUID)
 	} else if m.sandboxes[sandboxUID] == placeholder {
-		placeholder.Phase = sandboxStateCreateCleanupFailed
+		if placeholder.Phase == sandboxStateTerminating {
+			m.setCommitmentPhaseLocked(placeholder, sandboxStateDeleteFailed)
+		} else {
+			m.setCommitmentPhaseLocked(placeholder, sandboxStateCreateCleanupFailed)
+		}
 		disposition = fastletapi.CreateDispositionFailedNeedsCleanup
 	}
 	admission := m.admissionStatusLocked()
@@ -1491,11 +1498,19 @@ func (m *SandboxManager) reconcileRecoveredRoutes(ctx context.Context, pendingIn
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
 	if !pendingInfra {
+		for _, publication := range publications {
+			if publication.Suspended {
+				m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
+			} else {
+				delete(m.suspendedRoutes, publication.SandboxUID)
+			}
+		}
 		return m.routePublisher.ReconcileRoutes(ctx, publications)
 	}
 	// Healthy recovered routes are reconciled after their Infra is ready.
 	for _, publication := range publications {
 		if publication.Suspended {
+			m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
 			if err := m.suspendRoute(ctx, publication); err != nil {
 				return err
 			}
