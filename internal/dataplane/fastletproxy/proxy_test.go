@@ -1,6 +1,7 @@
 package fastletproxy
 
 import (
+	"context"
 	"crypto/ed25519"
 	"io"
 	"net"
@@ -198,12 +199,41 @@ func setTestRouteHeaders(headers http.Header, route Route) {
 	headers.Set(dataplane.HeaderForwardedNamespace, route.Namespace)
 }
 
-func TestProxyNilTransportReusesDefaultTransport(t *testing.T) {
-	t.Cleanup(defaultTransport.CloseIdleConnections)
-	var connections atomic.Int32
-	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+func TestProxyNilTransportPoolsWithinRouteAndIsolatesRecycledSlotIPs(t *testing.T) {
+	type connOwnerKey struct{}
+	var (
+		connections  atomic.Int32
+		currentVMGen atomic.Int32
+	)
+	currentVMGen.Store(1)
+
+	// Simulate Firecracker VMs sharing a recycled TAP slot IP: when an old VM
+	// is killed with SIGKILL, no TCP FIN/RST is sent while the connection sits
+	// idle; if a new VM on the same IP later receives data on the predecessor's
+	// 4-tuple, its guest kernel immediately resets the connection.
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		connVMGen, _ := req.Context().Value(connOwnerKey{}).(int32)
+		if connVMGen != currentVMGen.Load() {
+			hijacker, ok := writer.(http.Hijacker)
+			if ok {
+				conn, _, hijackErr := hijacker.Hijack()
+				if hijackErr == nil {
+					if tcpConn, isTCP := conn.(*net.TCPConn); isTCP {
+						_ = tcpConn.SetLinger(0)
+					}
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(writer, "stale connection", http.StatusBadGateway)
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
 		_, _ = io.WriteString(writer, "ok")
 	}))
+	upstream.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+		return context.WithValue(ctx, connOwnerKey{}, currentVMGen.Load())
+	}
 	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
 			connections.Add(1)
@@ -222,33 +252,94 @@ func TestProxyNilTransportReusesDefaultTransport(t *testing.T) {
 	require.NoError(t, err)
 	verifier, err := routeauth.NewVerifier(publicKey, time.Now)
 	require.NoError(t, err)
-	route := Route{
-		RouteKey: RouteKey{SandboxUID: "uid-reuse", RouteGeneration: 1},
+
+	store := NewStore()
+	t.Cleanup(store.CloseIdleConnections)
+	proxy := &Proxy{Store: store, Verifier: verifier}
+	require.Nil(t, proxy.Transport)
+
+	issueAndPost := func(route Route) *httptest.ResponseRecorder {
+		token, _, tokenErr := issuer.Issue(routeauth.Claims{
+			Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetKind: routeauth.TargetKindPort,
+			Protocol: "HTTP", TargetPort: portNumber, FastletPodUID: route.FastletPodUID,
+			AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
+		})
+		require.NoError(t, tokenErr)
+		request := httptest.NewRequest(http.MethodPost, dataplane.RoutePath(route.SandboxUID, portNumber)+"/command", strings.NewReader(`{"command":["mkdir","-p","/tmp/cbv"]}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set(dataplane.HeaderRouteCredential, token)
+		recorder := httptest.NewRecorder()
+		proxy.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	routeA := Route{
+		RouteKey: RouteKey{SandboxUID: "uid-slot-a", RouteGeneration: 1},
 		RouteSpec: RouteSpec{
 			Namespace: "default", FastletPodUID: "pod-a", AssignmentAttempt: 1,
 			Access: dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: upstreamURL.Hostname()}, State: RouteReady,
 		},
 	}
-	store := NewStore()
-	_, err = store.Apply(route)
-	require.NoError(t, err)
-	token, _, err := issuer.Issue(routeauth.Claims{
-		Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetKind: routeauth.TargetKindPort,
-		Protocol: "HTTP", TargetPort: portNumber, FastletPodUID: route.FastletPodUID,
-		AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
-	})
+	_, err = store.Apply(routeA)
 	require.NoError(t, err)
 
-	proxy := &Proxy{Store: store, Verifier: verifier}
-	require.Nil(t, proxy.Transport)
+	// Consecutive requests to the same fenced Route instance reuse one pooled connection.
 	for range 3 {
-		request := httptest.NewRequest(http.MethodGet, dataplane.RoutePath(route.SandboxUID, portNumber)+"/ping", nil)
-		request.Header.Set(dataplane.HeaderRouteCredential, token)
-		recorder := httptest.NewRecorder()
-		proxy.ServeHTTP(recorder, request)
+		recorder := issueAndPost(routeA)
 		require.Equal(t, http.StatusOK, recorder.Code)
 	}
-	require.Equal(t, int32(1), connections.Load(), "nil Proxy.Transport must reuse shared defaultTransport instead of opening a new transport per request")
+	require.Equal(t, int32(1), connections.Load(), "requests to the same Route instance must reuse keep-alive connections")
+
+	// Delete Sandbox A and boot Sandbox B on the exact same recycled slot IP,
+	// then immediately send a non-idempotent POST (--skip-health-check).
+	_, err = store.Delete(routeA.SandboxUID, routeA.RouteGeneration)
+	require.NoError(t, err)
+	currentVMGen.Store(2)
+
+	routeB := Route{
+		RouteKey: RouteKey{SandboxUID: "uid-slot-b", RouteGeneration: 1},
+		RouteSpec: RouteSpec{
+			Namespace: "default", FastletPodUID: "pod-a", AssignmentAttempt: 1,
+			Access: dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: upstreamURL.Hostname()}, State: RouteReady,
+		},
+	}
+	_, err = store.Apply(routeB)
+	require.NoError(t, err)
+	recorder := issueAndPost(routeB)
+	require.Equal(t, http.StatusOK, recorder.Code, "new Sandbox on recycled slot IP must not reuse a zombie idle socket from the previous Sandbox")
+	require.Equal(t, int32(2), connections.Load())
+
+	// Same SandboxUID advancing to RouteGeneration 2 (pause/resume on the same slot IP)
+	// must also dial fresh rather than writing POST onto pre-pause TCP state.
+	currentVMGen.Store(3)
+	routeBGen2 := routeB
+	routeBGen2.RouteGeneration = 2
+	routeBGen2.AssignmentAttempt = 2
+	rev, err := store.Apply(routeBGen2)
+	require.NoError(t, err)
+	recorder = issueAndPost(routeBGen2)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, int32(3), connections.Load())
+
+	// Suspending and resuming the same generation must discard pre-suspension sockets.
+	rev, err = store.SetSuspended(routeBGen2.SandboxUID, routeBGen2.RouteGeneration, rev, true)
+	require.NoError(t, err)
+	currentVMGen.Store(4)
+	rev, err = store.SetSuspended(routeBGen2.SandboxUID, routeBGen2.RouteGeneration, rev, false)
+	require.NoError(t, err)
+	recorder = issueAndPost(routeBGen2)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, int32(4), connections.Load())
+
+	// Routine ReconcileRoutes (ResumeRoute + idempotent ApplyRoute on an already-ready
+	// route) must keep warm keep-alive connections intact.
+	_, err = store.SetSuspended(routeBGen2.SandboxUID, routeBGen2.RouteGeneration, rev, false)
+	require.NoError(t, err)
+	_, err = store.Apply(routeBGen2)
+	require.NoError(t, err)
+	recorder = issueAndPost(routeBGen2)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, int32(4), connections.Load(), "idempotent reconciliation of an already-ready route must preserve warm keep-alive connections")
 }
 
 func parseTestPort(value string) (uint32, error) {

@@ -94,6 +94,7 @@ func run() error {
 	shutdownContext, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = dataServer.Shutdown(shutdownContext)
+	store.CloseIdleConnections()
 	_ = metricsServer.Shutdown(shutdownContext)
 	return runErr
 }

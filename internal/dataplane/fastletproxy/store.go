@@ -3,9 +3,11 @@ package fastletproxy
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sort"
 	"sync"
+	"time"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
 )
@@ -90,14 +92,35 @@ type routeAvailability struct {
 	suspended  bool
 }
 
+type routeEntry struct {
+	route     Route
+	transport *http.Transport
+}
+
+// newRouteTransport builds an upstream HTTP transport scoped to one fenced
+// Route instance. Fastlet recycles guest network slot IPs across Sandbox
+// deletions and pause/resume cycles without a graceful guest TCP FIN, so idle
+// keep-alive sockets must never be shared across SandboxUID or RouteGeneration
+// boundaries.
+func newRouteTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:   false,
+		DisableCompression:  true,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}
+}
+
 // Store keeps generation tombstones after deletion. This prevents a delayed
 // ApplyRoute from resurrecting an old runtime even though no active route is
-// currently present. Active entries are immutable *Route values in sync.Map,
-// so stable data-plane lookups do not take writeMu. The mutex only serializes
-// control-plane transitions and their revision/watcher ordering.
+// currently present. Active entries are immutable *routeEntry values in
+// sync.Map, so stable data-plane lookups do not take writeMu. The mutex only
+// serializes control-plane transitions and their revision/watcher ordering.
 type Store struct {
 	writeMu      sync.Mutex
-	active       sync.Map // Sandbox UID string -> immutable *Route
+	active       sync.Map // Sandbox UID string -> immutable *routeEntry
 	availability map[string]routeAvailability
 	highWater    map[string]int64
 	revision     uint64
@@ -121,6 +144,12 @@ func (s *Store) Apply(route Route) (uint64, error) {
 	if err := route.validate(); err != nil {
 		return 0, err
 	}
+	var retired *http.Transport
+	defer func() {
+		if retired != nil {
+			retired.CloseIdleConnections()
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	// An Apply already in flight when suspension began may populate the
@@ -137,8 +166,9 @@ func (s *Store) Apply(route Route) (uint64, error) {
 	if route.RouteGeneration < high {
 		return s.revision, ErrRouteStale
 	}
-	if existing, ok := s.loadRoute(route.SandboxUID); ok && route.RouteGeneration == existing.RouteGeneration {
-		if reflect.DeepEqual(existing, route) {
+	existing, hasExisting := s.loadEntry(route.SandboxUID)
+	if hasExisting && route.RouteGeneration == existing.route.RouteGeneration {
+		if reflect.DeepEqual(existing.route, route) {
 			return s.revision, nil
 		}
 		return s.revision, ErrRouteConflict
@@ -147,23 +177,37 @@ func (s *Store) Apply(route Route) (uint64, error) {
 		// Equal to a deletion tombstone, but no active route exists.
 		return s.revision, ErrRouteStale
 	}
+	if hasExisting {
+		retired = existing.transport
+	}
 	s.highWater[route.SandboxUID] = route.RouteGeneration
-	s.storeRouteLocked(route)
+	var transport *http.Transport
+	if route.State == RouteReady {
+		transport = newRouteTransport()
+	}
+	s.storeEntryLocked(route, transport)
 	s.revision++
 	s.publishLocked(Event{Revision: s.revision, Type: EventApplied, Key: route.RouteKey, Spec: routeSpecPtr(route.RouteSpec)})
 	return s.revision, nil
 }
 
 func (s *Store) MarkDraining(sandboxUID string, generation int64) (uint64, error) {
+	var retired *http.Transport
+	defer func() {
+		if retired != nil {
+			retired.CloseIdleConnections()
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	route, ok := s.loadRoute(sandboxUID)
+	entry, ok := s.loadEntry(sandboxUID)
 	if !ok {
 		if generation < s.highWater[sandboxUID] {
 			return s.revision, ErrRouteStale
 		}
 		return s.revision, ErrRouteNotFound
 	}
+	route := entry.route
 	if generation < route.RouteGeneration {
 		return s.revision, ErrRouteStale
 	}
@@ -173,8 +217,9 @@ func (s *Store) MarkDraining(sandboxUID string, generation int64) (uint64, error
 	if route.State == RouteDraining {
 		return s.revision, nil
 	}
+	retired = entry.transport
 	route.State = RouteDraining
-	s.storeRouteLocked(route)
+	s.storeEntryLocked(route, nil)
 	s.revision++
 	s.publishLocked(Event{Revision: s.revision, Type: EventDraining, Key: route.RouteKey, Spec: routeSpecPtr(route.RouteSpec)})
 	return s.revision, nil
@@ -184,16 +229,24 @@ func (s *Store) Delete(sandboxUID string, generation int64) (uint64, error) {
 	if sandboxUID == "" || generation <= 0 {
 		return 0, ErrRouteConflict
 	}
+	var retired *http.Transport
+	defer func() {
+		if retired != nil {
+			retired.CloseIdleConnections()
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	high := s.highWater[sandboxUID]
 	if generation < high {
 		return s.revision, ErrRouteStale
 	}
-	if generation == high {
-		if _, exists := s.active.Load(sandboxUID); !exists {
-			return s.revision, nil
-		}
+	entry, exists := s.loadEntry(sandboxUID)
+	if generation == high && !exists {
+		return s.revision, nil
+	}
+	if exists {
+		retired = entry.transport
 	}
 	s.highWater[sandboxUID] = generation
 	s.active.Delete(sandboxUID)
@@ -204,14 +257,30 @@ func (s *Store) Delete(sandboxUID string, generation int64) (uint64, error) {
 }
 
 func (s *Store) Lookup(sandboxUID string) (Route, error) {
-	route, ok := s.loadRoute(sandboxUID)
+	route, _, err := s.lookupTransport(sandboxUID)
+	return route, err
+}
+
+func (s *Store) lookupTransport(sandboxUID string) (Route, *http.Transport, error) {
+	entry, ok := s.loadEntry(sandboxUID)
 	if !ok {
-		return Route{}, ErrRouteNotFound
+		return Route{}, nil, ErrRouteNotFound
 	}
-	if route.State == RouteDraining || route.State == RouteSuspended {
-		return Route{}, ErrRouteDraining
+	if entry.route.State == RouteDraining || entry.route.State == RouteSuspended {
+		return Route{}, nil, ErrRouteDraining
 	}
-	return cloneRoute(route), nil
+	return cloneRoute(entry.route), entry.transport, nil
+}
+
+// CloseIdleConnections closes pooled upstream keep-alive connections across all
+// currently active routes.
+func (s *Store) CloseIdleConnections() {
+	s.active.Range(func(_, value any) bool {
+		if entry, ok := value.(*routeEntry); ok && entry != nil && entry.transport != nil {
+			entry.transport.CloseIdleConnections()
+		}
+		return true
+	})
 }
 
 func (s *Store) Revision() uint64 {
@@ -225,9 +294,9 @@ func (s *Store) Snapshot() Snapshot {
 	defer s.writeMu.Unlock()
 	routes := make([]Route, 0)
 	s.active.Range(func(_, value any) bool {
-		route, ok := value.(*Route)
-		if ok && route != nil {
-			routes = append(routes, cloneRoute(*route))
+		entry, ok := value.(*routeEntry)
+		if ok && entry != nil {
+			routes = append(routes, cloneRoute(entry.route))
 		}
 		return true
 	})
@@ -263,21 +332,24 @@ func (s *Store) publishLocked(event Event) {
 	}
 }
 
-func (s *Store) loadRoute(sandboxUID string) (Route, bool) {
+func (s *Store) loadEntry(sandboxUID string) (routeEntry, bool) {
 	value, exists := s.active.Load(sandboxUID)
 	if !exists {
-		return Route{}, false
+		return routeEntry{}, false
 	}
-	route, valid := value.(*Route)
-	if !valid || route == nil {
-		return Route{}, false
+	entry, valid := value.(*routeEntry)
+	if !valid || entry == nil {
+		return routeEntry{}, false
 	}
-	return *route, true
+	return *entry, true
 }
 
-func (s *Store) storeRouteLocked(route Route) {
-	stored := cloneRoute(route)
-	s.active.Store(route.SandboxUID, &stored)
+func (s *Store) storeEntryLocked(route Route, transport *http.Transport) {
+	stored := &routeEntry{
+		route:     cloneRoute(route),
+		transport: transport,
+	}
+	s.active.Store(route.SandboxUID, stored)
 }
 
 func cloneRoute(route Route) Route {
@@ -305,12 +377,19 @@ func routeSpecPtr(spec RouteSpec) *RouteSpec {
 // SetSuspended uses optimistic control revisions so a delayed suspend/resume
 // cannot override a newer transition. Delete tombstones remain irreversible.
 func (s *Store) SetSuspended(uid string, generation int64, revision uint64, suspended bool) (uint64, error) {
+	var retired *http.Transport
+	defer func() {
+		if retired != nil {
+			retired.CloseIdleConnections()
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if uid == "" || generation <= 0 || revision != s.revision {
 		return s.revision, ErrRouteConflict
 	}
-	route, exists := s.loadRoute(uid)
+	entry, exists := s.loadEntry(uid)
+	route := entry.route
 	high := s.highWater[uid]
 	if generation < high || generation < s.availability[uid].generation || (generation == high && high != 0 && !exists) {
 		return s.revision, ErrRouteStale
@@ -322,13 +401,19 @@ func (s *Store) SetSuspended(uid string, generation int64, revision uint64, susp
 	s.availability[uid] = routeAvailability{generation: generation, suspended: suspended}
 	s.revision++ // Fence late requests even when the route is not installed yet.
 	if exists {
+		transport := entry.transport
 		// A newer owner must install its own full route before becoming ready.
 		if suspended || route.RouteGeneration < generation {
 			route.State = RouteSuspended
+			retired = transport
+			transport = nil
 		} else {
 			route.State = RouteReady
+			if transport == nil {
+				transport = newRouteTransport()
+			}
 		}
-		s.storeRouteLocked(route)
+		s.storeEntryLocked(route, transport)
 		s.publishLocked(Event{Revision: s.revision, Type: EventApplied, Key: route.RouteKey, Spec: routeSpecPtr(route.RouteSpec)})
 	}
 	return s.revision, nil
