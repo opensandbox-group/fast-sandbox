@@ -207,6 +207,22 @@ func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
 	if _, err := pollSandboxReady(context.Background(), failedClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "terminal state") {
 		t.Fatalf("expected terminal failure error, got %v", err)
 	}
+
+	unavailablePolls := 0
+	persistentUnavailableClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			unavailablePolls++
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE},
+			}}, nil
+		},
+	}
+	if _, err := pollSandboxReady(context.Background(), persistentUnavailableClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "RUNTIME_STATE_UNAVAILABLE") {
+		t.Fatalf("expected bounded failure on persistent UNAVAILABLE, got %v", err)
+	}
+	if unavailablePolls != maxConsecutiveUnavailablePolls {
+		t.Fatalf("expected %d consecutive UNAVAILABLE polls before failing, got %d", maxConsecutiveUnavailablePolls, unavailablePolls)
+	}
 }
 
 func TestParsePausedRetentionFlag(t *testing.T) {

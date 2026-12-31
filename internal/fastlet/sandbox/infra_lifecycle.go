@@ -20,6 +20,7 @@ import (
 type dataPlaneWorker struct {
 	metadata *SandboxMetadata
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 const (
@@ -98,11 +99,13 @@ func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *
 	steadyCtx, cancel := context.WithCancel(observability.DetachRequest(observability.WithIdentity(ctx, runtimeIdentity(metadata.Config.Identity))))
 	requestDone := ctx.Done()
 	ctx = observability.InheritTrace(steadyCtx, ctx)
-	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel}
+	done := make(chan struct{})
+	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel, done: done}
 	m.mu.Unlock()
 
 	go func() {
 		defer func() {
+			defer close(done)
 			cancel()
 			m.mu.Lock()
 			if worker, found := m.dataPlaneWorkers[sandboxUID]; found && worker.metadata == metadata {
@@ -194,6 +197,9 @@ func (m *SandboxManager) monitorDataPlaneHealth(ctx context.Context, metadata *S
 
 		diagnostics, err := m.runSteadyDataPlaneHealthProbe(ctx, identity, services, &privateIP, needsSandboxIP)
 		if err != nil {
+			if ctx.Err() != nil {
+				return true
+			}
 			m.markDataPlaneUnhealthyWithDiagnostics(metadata, diagnostics, fmt.Errorf("%w: %w", ErrInfraUnavailable, err))
 			return false
 		}

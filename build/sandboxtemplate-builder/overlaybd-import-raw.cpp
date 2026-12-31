@@ -15,6 +15,10 @@
  * Usage: overlaybd-import-raw SOURCE_RAW DATA_FILE INDEX_FILE COMMIT_FILE
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>

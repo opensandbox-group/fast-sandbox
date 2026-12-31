@@ -1262,7 +1262,7 @@ func buildPodName(template *apiv1alpha2.SandboxTemplate) string {
 	seed := template.Name
 	if len(seed) > 40 {
 		sum := sha256.Sum256([]byte(seed))
-		prefix := strings.TrimRight(seed[:40], "-.")
+		prefix := strings.TrimRight(seed[:40], ".")
 		if prefix == "" {
 			seed = hex.EncodeToString(sum[:8])
 		} else {
@@ -1280,11 +1280,7 @@ func templateLabelValue(name string) string {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
-	prefix := strings.TrimRight(name[:40], "-._")
-	if prefix == "" {
-		return hex.EncodeToString(sum[:8])
-	}
-	return fmt.Sprintf("%s-%x", prefix, sum[:8])
+	return fmt.Sprintf("%s-%x", name[:40], sum[:8])
 }
 
 func buildPodFailureMessage(status *corev1.PodStatus) string {

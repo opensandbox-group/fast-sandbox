@@ -278,11 +278,13 @@ def _action_bindings(
             handler, value = item
             sensitive = ""
         elif len(item) == 3:
-            if not allow_sensitive_input:
-                raise ValueError(
-                    "replace_action_bindings does not accept 3-tuples or sensitive_input"
-                )
             handler, value, sensitive = item
+            if not isinstance(sensitive, str):
+                raise TypeError("Action Binding input and sensitive_input must be opaque strings")
+            if sensitive and not allow_sensitive_input:
+                raise ValueError(
+                    "replace_action_bindings does not accept non-empty sensitive_input"
+                )
         else:
             raise TypeError("Action Binding must be a (handler, input) or (handler, input, sensitive_input) tuple")
         if not isinstance(value, str) or not isinstance(sensitive, str):

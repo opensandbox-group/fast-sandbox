@@ -379,3 +379,21 @@ func TestHashAndTrackFileSparse(t *testing.T) {
 	defer reopened.Close()
 	require.True(t, tracked.MatchesFile(reopened))
 }
+
+func TestVerifiedDigestCacheInvalidateCleansFIFOOrder(t *testing.T) {
+	cache := &verifiedDigestCache{maxSize: 2}
+	idA := fileIdentity{dev: 1, ino: 1, size: 10}
+	idB := fileIdentity{dev: 1, ino: 2, size: 20}
+	idC := fileIdentity{dev: 1, ino: 3, size: 30}
+
+	cache.record("/images/a", idA, "sum-a")
+	cache.invalidate("/images/a")
+	cache.record("/images/b", idB, "sum-b")
+	cache.record("/images/a", idA, "sum-a2")
+	// Adding "c" when full (size 2: ["b", "a"]) must evict oldest "b", NOT "a" via a stale FIFO entry.
+	cache.record("/images/c", idC, "sum-c")
+
+	require.False(t, cache.matches("/images/b", idB, "sum-b"))
+	require.True(t, cache.matches("/images/a", idA, "sum-a2"))
+	require.True(t, cache.matches("/images/c", idC, "sum-c"))
+}

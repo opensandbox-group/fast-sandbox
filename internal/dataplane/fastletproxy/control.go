@@ -314,7 +314,8 @@ func (c *ControlClient) Revision(ctx context.Context) (uint64, error) {
 		return resp.Revision, nil
 	}
 	var controlErr *ControlError
-	if errors.As(err, &controlErr) && controlErr.StatusCode == http.StatusNotFound {
+	if errors.As(err, &controlErr) &&
+		(controlErr.StatusCode == http.StatusNotFound || controlErr.StatusCode == http.StatusMethodNotAllowed) {
 		snapshot, snapErr := c.Snapshot(ctx)
 		return snapshot.Revision, snapErr
 	}

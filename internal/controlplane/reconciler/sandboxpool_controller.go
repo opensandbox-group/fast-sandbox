@@ -3126,17 +3126,19 @@ func (r *SandboxPoolReconciler) mapNamespaceToPools(ctx context.Context, namespa
 	return result
 }
 
-func shouldEnqueuePoolsForSecret(obj client.Object) bool {
+func isServiceAccountTokenSecret(obj client.Object) bool {
 	if obj == nil {
+		return true
+	}
+	secret, ok := obj.(*corev1.Secret)
+	return ok && secret.Type == corev1.SecretTypeServiceAccountToken
+}
+
+func shouldEnqueuePoolsForSecret(obj client.Object) bool {
+	if isServiceAccountTokenSecret(obj) {
 		return false
 	}
-	if obj.GetLabels()["fast-sandbox.io/registry-config"] == "compiled" {
-		return false
-	}
-	if secret, ok := obj.(*corev1.Secret); ok && secret.Type == corev1.SecretTypeServiceAccountToken {
-		return false
-	}
-	return true
+	return obj.GetLabels()["fast-sandbox.io/registry-config"] != "compiled"
 }
 
 func poolWatchSecretPredicate() predicate.Funcs {
@@ -3145,7 +3147,7 @@ func poolWatchSecretPredicate() predicate.Funcs {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			return shouldEnqueuePoolsForSecret(e.ObjectOld) || shouldEnqueuePoolsForSecret(e.ObjectNew)
 		},
-		DeleteFunc:  func(e event.DeleteEvent) bool { return shouldEnqueuePoolsForSecret(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return !isServiceAccountTokenSecret(e.Object) },
 		GenericFunc: func(e event.GenericEvent) bool { return shouldEnqueuePoolsForSecret(e.Object) },
 	}
 }

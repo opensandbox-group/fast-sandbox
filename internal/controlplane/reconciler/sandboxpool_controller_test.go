@@ -4493,10 +4493,11 @@ func TestPoolWatchSecretPredicateIgnoresCompiledRegistryAndServiceAccountTokens(
 
 	require.False(t, pred.Create(event.CreateEvent{Object: compiled}))
 	require.False(t, pred.Update(event.UpdateEvent{ObjectOld: compiled, ObjectNew: compiled}))
-	require.False(t, pred.Delete(event.DeleteEvent{Object: compiled}))
+	require.True(t, pred.Delete(event.DeleteEvent{Object: compiled}), "external deletion of compiled registry Secret must trigger Pool self-healing")
 
 	require.False(t, pred.Create(event.CreateEvent{Object: saToken}))
 	require.False(t, pred.Update(event.UpdateEvent{ObjectOld: saToken, ObjectNew: saToken}))
+	require.False(t, pred.Delete(event.DeleteEvent{Object: saToken}))
 
 	require.True(t, pred.Create(event.CreateEvent{Object: userAuth}))
 	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: userAuth, ObjectNew: userAuth}))

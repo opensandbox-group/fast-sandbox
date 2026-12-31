@@ -23,12 +23,34 @@ const (
 	maxReadinessRetry     = 10 * time.Millisecond
 )
 
+type pinnedProbeTargetKey struct{}
+
+func withPinnedProbeTarget(ctx context.Context, address string) context.Context {
+	return context.WithValue(ctx, pinnedProbeTargetKey{}, address)
+}
+
+func pinnedProbeTargetFromContext(ctx context.Context) (string, bool) {
+	target, ok := ctx.Value(pinnedProbeTargetKey{}).(string)
+	return target, ok && target != ""
+}
+
+func denyProbeRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 var (
 	steadyProbeDialer = &net.Dialer{}
 	steadyProbeClient = &http.Client{
+		CheckRedirect: denyProbeRedirect,
 		Transport: &http.Transport{
-			Proxy:               nil,
-			DialContext:         steadyProbeDialer.DialContext,
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				expected, ok := pinnedProbeTargetFromContext(ctx)
+				if !ok || addr != expected {
+					return nil, fmt.Errorf("refusing unpinned Infra health probe dial to %q", addr)
+				}
+				return steadyProbeDialer.DialContext(ctx, network, expected)
+			},
 			DisableCompression:  true,
 			ForceAttemptHTTP2:   false,
 			MaxIdleConns:        256,
@@ -150,7 +172,7 @@ func probeEndpointSteady(
 	}
 	retryCeiling := maxReadinessRetry
 	retryDelay := min(initialReadinessRetry, retryCeiling)
-	probeContext, cancel := context.WithTimeout(ctx, timeout)
+	probeContext, cancel := context.WithTimeout(withPinnedProbeTarget(ctx, address), timeout)
 	defer cancel()
 	var lastErr error
 	for {
@@ -247,5 +269,5 @@ func serviceHTTPClient(dial TargetDialer, port uint32) (*http.Client, *http.Tran
 			return dial(ctx, port)
 		},
 	}
-	return &http.Client{Transport: transport}, transport
+	return &http.Client{Transport: transport, CheckRedirect: denyProbeRedirect}, transport
 }

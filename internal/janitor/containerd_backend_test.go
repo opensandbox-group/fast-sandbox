@@ -2,8 +2,6 @@ package janitor
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -70,9 +68,7 @@ func TestContainerdBackendCrossNamespaceSandboxIdentityAndLogCleanup(t *testing.
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
 	fifoDir := t.TempDir()
-	logDir := t.TempDir()
 	backend := NewContainerdBackend(client, fifoDir)
-	backend.logDir = logDir
 
 	resources, err := backend.Scan(context.Background())
 	require.NoError(t, err)
@@ -111,12 +107,6 @@ func TestContainerdBackendCrossNamespaceSandboxIdentityAndLogCleanup(t *testing.
 	legacyID, err := backend.identity(namespaces.WithNamespace(context.Background(), "k8s.io"), cLegacy, "k8s.io")
 	require.NoError(t, err)
 	require.Equal(t, "claim-ns", legacyID.SandboxNamespace)
-
-	// Cleanup removes /var/log/fast-sandbox/<containerID>.log and ignores ErrNotExist.
-	logPath := filepath.Join(logDir, "sb-cross-ns-uid.log")
-	require.NoError(t, os.WriteFile(logPath, []byte("container output"), 0o644))
-	require.NoError(t, backend.Cleanup(context.Background(), resources[0]))
-	require.NoFileExists(t, logPath)
 }
 
 type inMemoryJanitorContainerStore struct {

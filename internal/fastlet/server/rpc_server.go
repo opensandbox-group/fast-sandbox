@@ -27,7 +27,7 @@ import (
 const (
 	defaultReadHeaderTimeout   = 10 * time.Second
 	defaultShutdownTimeout     = 5 * time.Second
-	maxControlRequestBodyBytes = 4 << 20
+	maxControlRequestBodyBytes = 8 << 20
 )
 
 // FastletServer handles HTTP requests from controller.

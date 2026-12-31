@@ -36,6 +36,7 @@ const (
 type imageBootWorker struct {
 	metadata *SandboxMetadata
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // deliveryForCreate selects the asynchronous artifact-delivery path of one
@@ -132,13 +133,15 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 		}
 		existing.cancel()
 	}
-	m.imageBootWorkers[uid] = imageBootWorker{metadata: metadata, cancel: cancel}
+	done := make(chan struct{})
+	m.imageBootWorkers[uid] = imageBootWorker{metadata: metadata, cancel: cancel, done: done}
 	m.mu.Unlock()
 
 	reqCopy := *req
 	reqCopy.ActionBindings = append([]fastletapi.ActionBindingInput(nil), req.ActionBindings...)
 	inputCopy := *input
 	go func() {
+		defer close(done)
 		defer cancel()
 		m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
 	}()
@@ -182,6 +185,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 
 		status, err := deliver(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			failures++
 			if failures >= imageDeliveryFailLimit {
 				m.markCreateFailed(metadata, sandboxStateCreateFailed, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err), metadata.Config.Desired.Restore != nil)
@@ -217,6 +223,12 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 				// delivery layer restarts the pull on the next poll.
 				pollDelay = initialImageBootPoll
 				continue
+			}
+			m.mu.RLock()
+			shuttingDown := m.closing
+			m.mu.RUnlock()
+			if shuttingDown && ctx.Err() != nil {
+				return
 			}
 			m.failImageBoot(ctx, metadata, ensureErr)
 			return

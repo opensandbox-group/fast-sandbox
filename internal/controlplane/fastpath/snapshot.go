@@ -851,7 +851,7 @@ func (s *Server) DeleteSnapshotManifest(ctx context.Context, request *fastpathv2
 			return nil, status.Error(codes.Internal, "internal error deleting snapshot manifest")
 		}
 	}
-	s.deleteRecentPublishingSnapshot(input.Namespace, input.ManifestRef)
+	s.deleteRecentPublishingSnapshot(input.Namespace, input.ManifestRef, "")
 	klog.FromContext(ctx).Info("fastpath snapshot manifest deleted",
 		"namespace", input.Namespace, "pool", input.PoolRef, "manifestRef", input.ManifestRef, "snapshotID", input.SnapshotID)
 	return &fastpathv2.DeleteSnapshotManifestResponse{}, nil

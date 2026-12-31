@@ -1995,13 +1995,23 @@ func TestBuildPodNameAndTemplateLabelValueTrimTrailingPunctuationOnTruncation(t 
 	require.Empty(t, validation.IsDNS1123Subdomain(podNameA))
 	require.Empty(t, validation.IsDNS1123Subdomain(podNameB))
 
-	underscoreAt40 := base39 + "_label-suffix"
+	// Trailing '-' at index 39 must keep the historical "<prefix>--<hash>" Pod
+	// name and label value so rolling controller upgrades still match in-flight
+	// builder Pods.
+	hyphenAt40 := base39 + "-alpha-suffix"
+	hyphenTmpl := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: hyphenAt40, Generation: 3},
+	}
+	hyphenPodName := buildPodName(hyphenTmpl)
+	require.Contains(t, hyphenPodName, base39+"--")
+	require.Empty(t, validation.IsDNS1123Subdomain(hyphenPodName))
+
 	labelDot := templateLabelValue(dotAt40A)
-	labelUnderscore := templateLabelValue(underscoreAt40)
-	require.NotContains(t, labelDot, ".-")
-	require.NotContains(t, labelUnderscore, "_-")
+	labelHyphen := templateLabelValue(hyphenAt40)
+	require.Contains(t, labelDot, base39+".-")
+	require.Contains(t, labelHyphen, base39+"--")
 	require.Empty(t, validation.IsValidLabelValue(labelDot))
-	require.Empty(t, validation.IsValidLabelValue(labelUnderscore))
+	require.Empty(t, validation.IsValidLabelValue(labelHyphen))
 }
 
 func TestEffectiveOutputRejectsBlankPublishSecretRefAcrossFormats(t *testing.T) {

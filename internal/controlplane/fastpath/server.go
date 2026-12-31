@@ -522,10 +522,17 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 	}
 }
 
-func (s *Server) deleteRecentPublishingSnapshot(namespace, reference string) {
+func (s *Server) deleteRecentPublishingSnapshot(namespace, reference, expectedSnapshotName string) {
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
-	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)})
+	key := snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)}
+	if expectedSnapshotName != "" {
+		entry, ok := s.recentSnapshots[key]
+		if !ok || entry.snapshotName != expectedSnapshotName {
+			return
+		}
+	}
+	delete(s.recentSnapshots, key)
 }
 
 func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) {
@@ -661,7 +668,7 @@ func (s *Server) confirmRecentPublishingSnapshotWithStatus(
 	var live apiv1alpha2.SandboxSnapshot
 	if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: sourceName}, &live); err != nil {
 		if apierrors.IsNotFound(err) {
-			s.deleteRecentPublishingSnapshot(namespace, image)
+			s.deleteRecentPublishingSnapshot(namespace, image, sourceName)
 			return placement.FastletAffinity{}, "", "", false, nil
 		}
 		return placement.FastletAffinity{}, "", "", false, grpcKubernetesError(err)
@@ -671,7 +678,7 @@ func (s *Server) confirmRecentPublishingSnapshotWithStatus(
 		return resolved, resolvedSource, activeName, ok, err
 	}
 	s.evictRecentPublishingSnapshot(&live)
-	s.deleteRecentPublishingSnapshot(namespace, image)
+	s.deleteRecentPublishingSnapshot(namespace, image, sourceName)
 	return placement.FastletAffinity{}, "", "", false, nil
 }
 
@@ -698,7 +705,7 @@ func (s *Server) applyCachedSnapshotAffinity(ctx context.Context, namespace, ima
 	sel := selectSnapshotAffinityResult(items, image, matchByTemplate)
 	if sel.hasSucceeded {
 		if !matchByTemplate {
-			s.deleteRecentPublishingSnapshot(namespace, image)
+			s.deleteRecentPublishingSnapshot(namespace, image, "")
 			activeName := ""
 			if sel.succeededSnapshot != nil {
 				activeName = sel.succeededSnapshot.Name
@@ -722,7 +729,7 @@ func (s *Server) applyCachedSnapshotAffinity(ctx context.Context, namespace, ima
 		return sel.affinity, sel.sourceSnapshotName, sel.sourceSnapshotName, sel.staleNames, true, nil
 	}
 	if !matchByTemplate && sel.hasTerminatingDeleting {
-		s.deleteRecentPublishingSnapshot(namespace, image)
+		s.deleteRecentPublishingSnapshot(namespace, image, "")
 		return placement.FastletAffinity{}, "", "", sel.staleNames, true, status.Errorf(codes.FailedPrecondition, "SandboxSnapshot for %q is being deleted", image)
 	}
 	return placement.FastletAffinity{}, "", "", sel.staleNames, false, nil

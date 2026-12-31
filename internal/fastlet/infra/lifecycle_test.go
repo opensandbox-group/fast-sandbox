@@ -187,3 +187,35 @@ func TestProbeServicesSteadyStateReusesKeepAliveWithoutStateFile(t *testing.T) {
 	require.Len(t, diagnostics, 1)
 	require.Equal(t, "Failed", diagnostics[0].State)
 }
+
+func TestProbeServicesSteadyStateDoesNotFollowRedirectToForeignHost(t *testing.T) {
+	var foreignHits atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		foreignHits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer foreign.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, foreign.URL+"/secret", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	parsed, err := url.Parse(redirector.URL)
+	require.NoError(t, err)
+	host, portText, err := net.SplitHostPort(parsed.Host)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	require.NoError(t, err)
+
+	manager, _ := testManager(t, apiv1alpha2.RuntimeContainer)
+	services := []ServiceEndpoint{{
+		Component: "execd",
+		Protocol:  "HTTP",
+		Port:      uint32(port),
+		Readiness: infracatalog.ReadinessProbe{Type: infracatalog.ProbeHTTP, Path: "/health", Timeout: 200 * time.Millisecond},
+	}}
+	_, probeErr := manager.ProbeServices(context.Background(), services, host)
+	require.NoError(t, probeErr)
+	require.Zero(t, foreignHits.Load(), "steady-state probe must never follow HTTP redirects to foreign hosts")
+}

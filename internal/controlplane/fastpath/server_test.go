@@ -3619,3 +3619,27 @@ func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, sta
 	aff, name, _, ok := s.lookupRecentPublishingSnapshotEntry(namespace, reference, staleNames, supersededBy)
 	return aff, name, ok
 }
+
+func TestDeleteRecentPublishingSnapshotDoesNotEvictNewerSnapshot(t *testing.T) {
+	server, _, _, _ := newV2Server(t)
+	newer := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-new", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "shared-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/shared-tpl/v2/manifest.json",
+			Triggered: &apiv1alpha2.SnapshotTrigger{
+				FastletName:   "fastlet-b",
+				FastletPodUID: "pod-b",
+			},
+		},
+	}
+	server.recordPublishingSnapshot(newer)
+	server.deleteRecentPublishingSnapshot("default", "shared-tpl", "snap-old")
+
+	aff, name, ok := server.lookupRecentPublishingSnapshot("default", "shared-tpl", nil, nil)
+	require.True(t, ok, "conditional delete for snap-old must not evict snap-new")
+	require.Equal(t, "snap-new", name)
+	require.Equal(t, "fastlet-b", aff.FastletName)
+}

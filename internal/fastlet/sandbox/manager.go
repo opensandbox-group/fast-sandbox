@@ -1241,14 +1241,19 @@ func (m *SandboxManager) FastletPodUID() string {
 	return m.fastletPodUID
 }
 
-func (m *SandboxManager) cancelLifecycleWorkersForShutdown() {
+func (m *SandboxManager) cancelLifecycleWorkersForShutdown() []chan struct{} {
 	m.mu.Lock()
 	m.closing = true
-	cancels := make([]context.CancelFunc, 0, len(m.dataPlaneWorkers)+len(m.imageBootWorkers))
+	total := len(m.dataPlaneWorkers) + len(m.imageBootWorkers)
+	cancels := make([]context.CancelFunc, 0, total)
+	doneChannels := make([]chan struct{}, 0, total)
 	for uid, worker := range m.dataPlaneWorkers {
 		delete(m.dataPlaneWorkers, uid)
 		if worker.cancel != nil {
 			cancels = append(cancels, worker.cancel)
+		}
+		if worker.done != nil {
+			doneChannels = append(doneChannels, worker.done)
 		}
 	}
 	for uid, worker := range m.imageBootWorkers {
@@ -1256,19 +1261,23 @@ func (m *SandboxManager) cancelLifecycleWorkersForShutdown() {
 		if worker.cancel != nil {
 			cancels = append(cancels, worker.cancel)
 		}
+		if worker.done != nil {
+			doneChannels = append(doneChannels, worker.done)
+		}
 	}
 	m.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
 	}
+	return doneChannels
 }
 
 // Close cancels manager-owned background tasks for shutdown and waits up to
-// their bounded grace periods for in-flight publishing workers and reapers to
-// unwind concurrently. The runtime driver lifecycle is owned by the process
-// assembly layer, not SandboxManager.
+// their bounded grace periods for in-flight lifecycle, publishing, and reaper
+// workers to unwind concurrently. The runtime driver lifecycle is owned by the
+// process assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
-	m.cancelLifecycleWorkersForShutdown()
+	lifecycleWorkers := m.cancelLifecycleWorkersForShutdown()
 	publishingWorkers := m.cancelPublishingTasksForShutdown()
 	reaperWorkers := m.activeReaperDoneChannels()
 	waitShutdown := func(kind string, channels []chan struct{}, timeout time.Duration) {
@@ -1276,20 +1285,24 @@ func (m *SandboxManager) Close() error {
 			klog.Warningf("Fastlet shutdown timed out waiting for %d active %s worker(s) after %s", len(channels), kind, timeout)
 		}
 	}
-	switch {
-	case len(publishingWorkers) == 0:
-		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
-	case len(reaperWorkers) == 0:
-		waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
-	default:
-		var wg sync.WaitGroup
+	var wg sync.WaitGroup
+	if len(lifecycleWorkers) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waitShutdown("lifecycle", lifecycleWorkers, reapShutdownGraceTimeout)
+		}()
+	}
+	if len(publishingWorkers) > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
 		}()
-		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
-		wg.Wait()
 	}
+	if len(reaperWorkers) > 0 {
+		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
+	}
+	wg.Wait()
 	return nil
 }

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestWaitUntilSandboxReadyUsesLocalStateNotification(t *testing.T) {
@@ -323,9 +325,14 @@ func TestCloseCancelsWorkersAndFencesCreate(t *testing.T) {
 	require.NoError(t, err)
 
 	dataCtx, dataCancel := context.WithCancel(context.Background())
+	dataDone := make(chan struct{})
+	go func() {
+		<-dataCtx.Done()
+		close(dataDone)
+	}()
 	manager.mu.Lock()
 	require.Len(t, manager.imageBootWorkers, 1)
-	manager.dataPlaneWorkers["sb-dp-close"] = dataPlaneWorker{cancel: dataCancel}
+	manager.dataPlaneWorkers["sb-dp-close"] = dataPlaneWorker{cancel: dataCancel, done: dataDone}
 	manager.mu.Unlock()
 
 	require.NoError(t, manager.Close())
@@ -333,6 +340,7 @@ func TestCloseCancelsWorkersAndFencesCreate(t *testing.T) {
 	manager.mu.RLock()
 	require.Empty(t, manager.dataPlaneWorkers)
 	require.Empty(t, manager.imageBootWorkers)
+	require.Equal(t, sandboxStateImagePending, manager.sandboxes[req.Identity.SandboxUID].Phase, "graceful Close must not fail parked Sandboxes")
 	manager.mu.RUnlock()
 
 	localReq := ensureRequest("sb-after-close", 1, 1)
@@ -340,6 +348,57 @@ func TestCloseCancelsWorkersAndFencesCreate(t *testing.T) {
 	resp, createErr := manager.CreateSandbox(context.Background(), localReq)
 	requireFastletCode(t, createErr, fastletapi.ErrorRuntimeUnavailable)
 	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+}
+
+type blockingColdBootRuntime struct {
+	*asyncBootRuntime
+	ensureStarted  chan struct{}
+	ensureFinished chan struct{}
+	deleteCalls    atomic.Int32
+}
+
+func (r *blockingColdBootRuntime) EnsureSandbox(ctx context.Context, _ *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	close(r.ensureStarted)
+	<-ctx.Done()
+	time.Sleep(15 * time.Millisecond)
+	close(r.ensureFinished)
+	return nil, ctx.Err()
+}
+
+func (r *blockingColdBootRuntime) DeleteSandbox(ctx context.Context, id fastletapi.SandboxIdentity) error {
+	r.deleteCalls.Add(1)
+	return r.asyncBootRuntime.DeleteSandbox(ctx, id)
+}
+
+func TestCloseDuringColdBootAwaitsWorkerWithoutDestroyingRuntime(t *testing.T) {
+	rt := &blockingColdBootRuntime{
+		asyncBootRuntime: newAsyncBootRuntime(ImageDelivering),
+		ensureStarted:    make(chan struct{}),
+		ensureFinished:   make(chan struct{}),
+	}
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a",
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-midboot-close", 1, 1)
+	_, err = manager.CreateSandbox(context.Background(), req)
+	require.NoError(t, err)
+	rt.setDeliverStatus(ImageDelivered)
+
+	select {
+	case <-rt.ensureStarted:
+	case <-time.After(time.Second):
+		t.Fatal("cold-boot worker did not enter EnsureSandbox")
+	}
+
+	require.NoError(t, manager.Close())
+	select {
+	case <-rt.ensureFinished:
+	default:
+		t.Fatal("Close returned before in-flight imageBootWorker finished")
+	}
+	require.Zero(t, rt.deleteCalls.Load(), "graceful Close must not call cleanupFailedCreate/DeleteSandbox on cold-booting Sandboxes")
 }
 
 func TestHandleRuntimeCreateFailurePreservesTerminatingDeleteRetry(t *testing.T) {

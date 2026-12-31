@@ -202,6 +202,19 @@ func (c *verifiedDigestCache) invalidate(path string) {
 	cleaned := filepath.Clean(path)
 	c.mu.Lock()
 	delete(c.entries, cleaned)
+	if len(c.order) > 0 {
+		writeIdx := 0
+		for _, key := range c.order {
+			if key != cleaned {
+				c.order[writeIdx] = key
+				writeIdx++
+			}
+		}
+		for i := writeIdx; i < len(c.order); i++ {
+			c.order[i] = ""
+		}
+		c.order = c.order[:writeIdx]
+	}
 	c.mu.Unlock()
 }
 

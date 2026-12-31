@@ -209,10 +209,13 @@ class SDKTest(unittest.TestCase):
         sandbox = self.client.get("sandbox-secret")
         with self.assertRaisesRegex(ValueError, "sensitive_input"):
             sandbox.replace_action_bindings([("bootstrap", "pub", "secret-token")])
-        with self.assertRaisesRegex(ValueError, "3-tuples"):
-            self.client.replace_action_bindings(
-                "sandbox-secret", [("bootstrap", "pub", "")]
-            )
+        self.client.replace_action_bindings(
+            "sandbox-secret", [("bootstrap", "pub", "")]
+        )
+        replaced = self.stub.update_requests[-1].action_bindings.items[0]
+        self.assertEqual("bootstrap", replaced.handler)
+        self.assertEqual("pub", replaced.input)
+        self.assertEqual("", replaced.sensitive_input)
 
     def test_sandbox_methods_fence_replacement_uid(self):
         sandbox = self.client.get("sandbox-a")

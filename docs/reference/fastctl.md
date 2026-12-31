@@ -46,7 +46,8 @@ fastctl run my-sandbox \
 ```
 
 The Sandbox name is the request ID and idempotency key. `-f <file>` accepts the
-equivalent YAML fields.
+equivalent YAML fields. Cold creates wait up to `--wait-timeout` (default
+`10m`, `0` disables the deadline) for asynchronous image delivery and startup.
 
 Inspect:
 

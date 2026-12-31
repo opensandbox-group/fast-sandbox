@@ -11,6 +11,7 @@ func TestValidateHandlerRelay(t *testing.T) {
 	valid := []struct{ method, path string }{
 		{"", "/vault/s-a"},
 		{"", "/vault/s-a?x=1"},
+		{"POST", "/hook?cb=http://127.0.0.1:9000/callback&next=../ok"},
 		{"POST", "/vault/s-a"},
 		{"PUT", "/vault/s-a"},
 		{"GET", "/vault/s-a"},

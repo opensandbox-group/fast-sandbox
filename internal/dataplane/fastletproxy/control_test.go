@@ -168,3 +168,29 @@ func TestControlClientWatchReturnsControlErrorOnNon200(t *testing.T) {
 	require.ErrorAs(t, err, &controlErr)
 	require.Equal(t, http.StatusNotFound, controlErr.StatusCode)
 }
+
+func TestControlClientRevisionFallsBackOn405FromLegacyMux(t *testing.T) {
+	socket := shortControlSocketPath(t, "legacy-405.sock")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	// Legacy fastlet-proxy registered PUT/DELETE /v1/routes/{sandboxUID} without
+	// GET /v1/routes/revision, so Go's ServeMux returns 405 Method Not Allowed.
+	legacyMux := http.NewServeMux()
+	legacyMux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"revision":42,"routes":[]}` + "\n"))
+	})
+	legacyMux.HandleFunc("PUT /v1/routes/{sandboxUID}", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	server := &http.Server{Handler: legacyMux, ReadHeaderTimeout: time.Second}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	client := NewControlClient(socket)
+	rev, err := client.Revision(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), rev)
+}
