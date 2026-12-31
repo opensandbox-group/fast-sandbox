@@ -776,27 +776,42 @@ func (l *Loop) probeOneResult(ctx context.Context, target placement.HeartbeatTar
 	logger := klog.Background().WithName("fastlet-heartbeat-loop")
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	heartbeat, err := l.FastletClient.Heartbeat(requestContext, target.PodIP, &fastletapi.HeartbeatRequest{
-		Cache: target.Cache,
-	})
-	if err != nil {
-		// Suppress error-level noise when the caller's own context expired
-		// (shutdown or bounded initial sweep cutoff); real per-Fastlet failures
-		// keep the first failure loud and downgrade repeats.
-		if ctx.Err() != nil || attempt > 1 {
-			logger.V(2).Info("fastlet heartbeat failed", "pod", target.PodName, "podUID", target.PodUID, "consecutiveFailures", attempt, "err", err)
-		} else {
-			logger.Error(err, "Fastlet Heartbeat failed", "pod", target.PodName, "podUID", target.PodUID)
-		}
-		return false, false
-	}
-	if err := l.Registry.ApplyHeartbeat(target.ID, target.PodUID, heartbeat, time.Now()); err != nil {
-		if errors.Is(err, placement.ErrStaleHeartbeat) {
-			logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", target.PodName, "podUID", target.PodUID)
+	version := target.SandboxStatusesVersion
+	for {
+		heartbeat, err := l.FastletClient.Heartbeat(requestContext, target.PodIP, &fastletapi.HeartbeatRequest{
+			Cache:                  target.Cache,
+			SandboxStatusesVersion: version,
+		})
+		if err != nil {
+			// Suppress error-level noise when the caller's own context expired
+			// (shutdown or bounded initial sweep cutoff); real per-Fastlet failures
+			// keep the first failure loud and downgrade repeats.
+			if ctx.Err() != nil || attempt > 1 {
+				logger.V(2).Info("fastlet heartbeat failed", "pod", target.PodName, "podUID", target.PodUID, "consecutiveFailures", attempt, "err", err)
+			} else {
+				logger.Error(err, "Fastlet Heartbeat failed", "pod", target.PodName, "podUID", target.PodUID)
+			}
 			return false, false
 		}
-		logger.Error(err, "Reject Fastlet Heartbeat", "pod", target.PodName, "podUID", target.PodUID)
-		return false, false
+		if heartbeat != nil && heartbeat.SandboxStatusesUnchanged && (version == "" || heartbeat.SandboxStatusesVersion != version) {
+			err = placement.ErrSandboxStatusesVersionMismatch
+		} else {
+			err = l.Registry.ApplyHeartbeat(target.ID, target.PodUID, heartbeat, time.Now())
+		}
+		if errors.Is(err, placement.ErrSandboxStatusesVersionMismatch) && version != "" && requestContext.Err() == nil {
+			// Feedback or another heartbeat can replace the list during the RPC.
+			// Clearing the version requests a full list and bounds the retry to one.
+			version = ""
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, placement.ErrStaleHeartbeat) {
+				logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", target.PodName, "podUID", target.PodUID)
+			} else {
+				logger.Error(err, "Reject Fastlet Heartbeat", "pod", target.PodName, "podUID", target.PodUID)
+			}
+			return false, false
+		}
+		return heartbeat.Draining || (heartbeat.RuntimeReady && heartbeat.InfraReady && heartbeat.Admission.Capacity > 0), true
 	}
-	return heartbeat.Draining || (heartbeat.RuntimeReady && heartbeat.InfraReady && heartbeat.Admission.Capacity > 0), true
 }

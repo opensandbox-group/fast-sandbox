@@ -148,10 +148,14 @@ func TestHeartbeatLoopUsesCacheCursorAndAppliesDelta(t *testing.T) {
 	})
 	client := &fakeHeartbeatClient{response: func(request fastletapi.HeartbeatRequest) *fastletapi.HeartbeatResponse {
 		if request.Cache.Epoch == "" {
-			return heartbeatFor("pod-uid-a", "boot-a", 1, 1, true)
+			full := heartbeatFor("pod-uid-a", "boot-a", 1, 1, true)
+			full.SandboxStatusesVersion = "status-a:1"
+			full.SandboxStatuses = []fastletapi.SandboxStatus{{SandboxID: "sandbox-a"}}
+			return full
 		}
 		delta := heartbeatFor("pod-uid-a", "boot-a", 2, 1, false)
 		delta.Cache.Images = nil
+		delta.SandboxStatuses = []fastletapi.SandboxStatus{{SandboxID: "sandbox-b"}}
 		return delta
 	}}
 	loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: time.Second, MaxConcurrent: 1}
@@ -160,11 +164,76 @@ func TestHeartbeatLoopUsesCacheCursorAndAppliesDelta(t *testing.T) {
 	require.Len(t, client.requests, 2)
 	require.Equal(t, fastletapi.CacheCursor{}, client.requests[0].Cache)
 	require.Equal(t, fastletapi.CacheCursor{Epoch: "boot-a", Revision: 1}, client.requests[1].Cache)
+	require.Empty(t, client.requests[0].SandboxStatusesVersion)
+	require.Equal(t, "status-a:1", client.requests[1].SandboxStatusesVersion)
 	stored, exists := registry.GetFastletByID("fastlet-a")
 	require.True(t, exists)
 	require.Equal(t, []string{"alpine:latest"}, stored.Images)
 	require.True(t, stored.CacheComplete)
 	require.Equal(t, uint64(2), stored.HeartbeatSequence)
+	require.Equal(t, map[string]fastletapi.SandboxStatus{"sandbox-b": {SandboxID: "sandbox-b"}}, stored.SandboxStatuses)
+	require.Empty(t, registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+}
+
+func TestPeriodicHeartbeatRefetchesSandboxStatusesOnceWithinProbeDeadline(t *testing.T) {
+	for _, name := range []string{"feedback invalidates version", "wrong echo followed by another unchanged response"} {
+		t.Run(name, func(t *testing.T) {
+			registry := placement.NewInMemoryRegistry()
+			pod := fastletInfoFromPod(readyFastletPod("fastlet-a", "pod-a", "10.0.0.1", true))
+			registry.UpsertPod(pod)
+			initial := heartbeatFor(pod.PodUID, "cache-a", 1, 1, true)
+			initial.SandboxStatusesVersion = "status-a:1"
+			initial.SandboxStatuses = []fastletapi.SandboxStatus{{SandboxID: "sandbox-a", AcceptedGeneration: 1}}
+			observedAt := time.Now()
+			require.NoError(t, registry.ApplyHeartbeat(pod.ID, pod.PodUID, initial, observedAt))
+			feedback := initial.SandboxStatuses[0]
+			feedback.AcceptedGeneration++
+			var requests []fastletapi.HeartbeatRequest
+			var deadlines []time.Time
+			client := funcHeartbeatClient{fn: func(ctx context.Context, _ string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+				deadline, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+				deadlines = append(deadlines, deadline)
+				requests = append(requests, *req)
+				response := heartbeatFor(pod.PodUID, "cache-a", uint64(len(requests)+1), 1, false)
+				response.SandboxStatusesUnchanged = true
+				response.SandboxStatusesVersion = initial.SandboxStatusesVersion
+				switch len(requests) {
+				case 1:
+					if name == "feedback invalidates version" {
+						registry.RecordFeedback(pod.ID, placement.LocalFeedback{PodUID: pod.PodUID, Sandbox: &feedback})
+					} else {
+						response.SandboxStatusesVersion = "wrong-version"
+					}
+				case 2:
+					stored, _ := registry.GetFastletByID(pod.ID)
+					require.Equal(t, observedAt, stored.LastHeartbeat)
+					if name == "feedback invalidates version" {
+						require.Equal(t, feedback, stored.SandboxStatuses[feedback.SandboxID])
+						response.SandboxStatusesUnchanged = false
+						response.SandboxStatusesVersion = "status-a:3"
+						response.SandboxStatuses = []fastletapi.SandboxStatus{feedback}
+					}
+				}
+				return response, nil
+			}}
+			loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: time.Second, MaxConcurrent: 1}
+			loop.syncOnce(t.Context())
+			require.Len(t, requests, 2)
+			require.Equal(t, initial.SandboxStatusesVersion, requests[0].SandboxStatusesVersion)
+			require.Empty(t, requests[1].SandboxStatusesVersion)
+			require.Equal(t, requests[0].Cache, requests[1].Cache)
+			require.Equal(t, deadlines[0], deadlines[1])
+			stored, _ := registry.GetFastletByID(pod.ID)
+			if name == "feedback invalidates version" {
+				require.Equal(t, uint64(3), stored.HeartbeatSequence)
+				require.Equal(t, "status-a:3", registry.HeartbeatTargets()[0].SandboxStatusesVersion)
+			} else {
+				require.Equal(t, initial.Sequence, stored.HeartbeatSequence)
+				require.Equal(t, observedAt, stored.LastHeartbeat)
+			}
+		})
+	}
 }
 
 func TestHeartbeatLoopRejectsResponseFromReplacedPod(t *testing.T) {

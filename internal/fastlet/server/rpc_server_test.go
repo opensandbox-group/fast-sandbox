@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,11 +21,14 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"k8s.io/apimachinery/pkg/api/resource"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/fastletauth"
 	"fast-sandbox/internal/fastletauth/fastletauthtest"
+	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
@@ -34,6 +40,7 @@ type serverRuntime struct {
 	mu        sync.Mutex
 	sandboxes map[string]*runtimecontract.Sandbox
 	images    []string
+	inspects  atomic.Int64
 }
 
 func newServerRuntime() *serverRuntime {
@@ -52,6 +59,7 @@ func (r *serverRuntime) EnsureSandbox(_ context.Context, input *fastletapi.Ensur
 	return &copy, nil
 }
 func (r *serverRuntime) InspectSandbox(_ context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	r.inspects.Add(1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	sb := r.sandboxes[identity.SandboxUID]
@@ -92,7 +100,14 @@ func (r *serverRuntime) PullImage(_ context.Context, image string) error {
 	return nil
 }
 
-func newServerManager(t *testing.T, rt runtimecontract.SandboxRuntime, recoverOnStart bool) *fastletsandbox.SandboxManager {
+func newServerManager(t testing.TB, rt runtimecontract.SandboxRuntime, recoverOnStart bool) *fastletsandbox.SandboxManager {
+	t.Helper()
+	return newServerManagerWithConfig(t, rt, fastletsandbox.SandboxManagerConfig{
+		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: recoverOnStart,
+	})
+}
+
+func newServerManagerWithConfig(t testing.TB, rt runtimecontract.SandboxRuntime, config fastletsandbox.SandboxManagerConfig) *fastletsandbox.SandboxManager {
 	t.Helper()
 	var caps runtimecontract.Capabilities
 	if cache, ok := rt.(runtimecontract.ArtifactCache); ok {
@@ -105,9 +120,7 @@ func newServerManager(t *testing.T, rt runtimecontract.SandboxRuntime, recoverOn
 	probe := func(context.Context) runtimecontract.CapabilityReport {
 		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
 	}
-	manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, probe, fastletsandbox.SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: recoverOnStart,
-	})
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, probe, config)
 	require.NoError(t, err)
 	return manager
 }
@@ -274,6 +287,268 @@ func TestHeartbeatUsesCacheCursor(t *testing.T) {
 	recorder = httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v2/fastlet/heartbeat?cacheRevision=invalid", nil))
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
+}
+
+func getHeartbeatJSON(t *testing.T, handler http.Handler, version string) (fastletapi.HeartbeatResponse, map[string]json.RawMessage) {
+	t.Helper()
+	path := fastletapi.HeartbeatPath
+	if version != "" {
+		path += "?sandboxStatusesVersion=" + url.QueryEscape(version)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response fastletapi.HeartbeatResponse
+	var wire map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &wire))
+	return response, wire
+}
+
+func TestHeartbeatVersionIsScopedToFastletStart(t *testing.T) {
+	config := fastletsandbox.SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", CacheEpoch: "cache-a"}
+	manager := newServerManagerWithConfig(t, newServerRuntime(), config)
+	initial, wire := getHeartbeatJSON(t, NewFastletServer(":0", manager).Handler(), "")
+	require.NotEmpty(t, initial.SandboxStatusesVersion)
+	require.JSONEq(t, `[]`, string(wire["sandboxStatuses"]))
+
+	restartedManager := newServerManagerWithConfig(t, newServerRuntime(), config)
+	restarted, wire := getHeartbeatJSON(t, NewFastletServer(":0", restartedManager).Handler(), initial.SandboxStatusesVersion)
+	require.Equal(t, initial.FastletPodUID, restarted.FastletPodUID)
+	require.Equal(t, initial.Cache, restarted.Cache)
+	require.Equal(t, initial.Sequence, restarted.Sequence)
+	require.NotEqual(t, initial.SandboxStatusesVersion, restarted.SandboxStatusesVersion)
+	require.False(t, restarted.SandboxStatusesUnchanged)
+	require.JSONEq(t, `[]`, string(wire["sandboxStatuses"]))
+}
+
+func TestHeartbeatVersionsSandboxStatuses(t *testing.T) {
+	runtime := newServerRuntime()
+	cpu, memory := resource.MustParse("2"), resource.MustParse("4Gi")
+	profile := apiv1alpha2.NewResourceAwareSandboxResourceProfile(cpu, memory, resource.MustParse("1"), resource.MustParse("1"), 256)
+	budget := apiv1alpha2.SandboxComputeResources{CPU: cpu, Memory: memory}
+	config := fastletsandbox.SandboxManagerConfig{
+		Capacity: 1, FastletPodUID: "pod-uid-a", CacheEpoch: "cache-a", ResourceProfile: &profile,
+		ResourceAdmission: &fastletsettings.ResourceAdmissionSettings{
+			Version: "v2", Mode: profile.ResourceMode(), ResourceProfileHash: profile.Hash(),
+			Capacity: budget, SandboxRuntimeBudget: budget, RuntimeEnvelope: budget, PodMemoryBudget: memory,
+			MemoryAdmission: true,
+		},
+	}
+	manager := newServerManagerWithConfig(t, runtime, config)
+	handler := NewFastletServer(":0", manager).Handler()
+	empty, _ := getHeartbeatJSON(t, handler, "")
+
+	identity := fastletapi.SandboxIdentity{SandboxUID: "sandbox-a", Namespace: "default", Name: "sandbox-a", InstanceGeneration: 1, RuntimeInstanceID: "runtime-a", AssignmentAttempt: 1, FastletPodUID: config.FastletPodUID}
+	recorder := postJSON(t, handler, "/api/v2/fastlet/create", fastletapi.CreateSandboxRequest{
+		RequestID: "request-a", Identity: identity, SpecGeneration: 1,
+		Sandbox: fastletapi.SandboxDesiredSpec{Image: "alpine:latest", ResourceProfileHash: profile.Hash()},
+		Resources: &fastletapi.ResolvedSandboxResources{
+			Requests: fastletapi.SandboxResourceVector{CPU: "2", Memory: "4Gi"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "4Gi", PIDs: 256},
+		},
+	}, nil)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	first, _ := getHeartbeatJSON(t, handler, "")
+	require.Len(t, first.SandboxStatuses, 1)
+	require.False(t, first.SandboxStatusesUnchanged)
+	require.NotEqual(t, empty.SandboxStatusesVersion, first.SandboxStatusesVersion)
+	require.Equal(t, first.Cache.Revision, empty.Cache.Revision)
+	inspects := runtime.inspects.Load()
+	require.NoError(t, runtime.PullImage(t.Context(), "ubuntu:24.04"))
+	require.NoError(t, manager.SetResourceAdmissionState(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure))
+	hit, wire := getHeartbeatJSON(t, handler, first.SandboxStatusesVersion)
+	require.Greater(t, runtime.inspects.Load(), inspects)
+	require.Equal(t, first.SandboxStatusesVersion, hit.SandboxStatusesVersion)
+	require.True(t, hit.SandboxStatusesUnchanged)
+	require.NotContains(t, wire, "sandboxStatuses")
+	require.JSONEq(t, `true`, string(wire["sandboxStatusesUnchanged"]))
+	require.Greater(t, hit.Sequence, first.Sequence)
+	require.Greater(t, hit.Cache.Revision, first.Cache.Revision)
+	require.Equal(t, 1, hit.Admission.Capacity)
+	require.Equal(t, 1, hit.Admission.Used)
+	require.NotNil(t, hit.Admission.Resources)
+	require.Equal(t, fastletapi.AdmissionStateBlocked, hit.Admission.Resources.State)
+	require.Equal(t, fastletapi.AdmissionReasonHostMemoryPressure, hit.Admission.Resources.Reason)
+	require.Greater(t, hit.Admission.Resources.Revision, first.Admission.Resources.Revision)
+
+	recorder = postJSON(t, handler, "/api/v2/fastlet/bindings/reconcile", fastletapi.ReconcileBindingsRequest{Identity: identity, SpecGeneration: 2}, nil)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	changed, _ := getHeartbeatJSON(t, handler, first.SandboxStatusesVersion)
+	require.False(t, changed.SandboxStatusesUnchanged)
+	require.NotEqual(t, first.SandboxStatusesVersion, changed.SandboxStatusesVersion)
+	require.Len(t, changed.SandboxStatuses, 1)
+	require.Equal(t, int64(2), changed.SandboxStatuses[0].AcceptedGeneration)
+	require.Equal(t, int64(2), changed.SandboxStatuses[0].AppliedGeneration)
+	unaware, _ := getHeartbeatJSON(t, handler, "")
+	require.False(t, unaware.SandboxStatusesUnchanged)
+	require.Equal(t, changed.SandboxStatuses, unaware.SandboxStatuses)
+	upToDate, _ := getHeartbeatJSON(t, handler, changed.SandboxStatusesVersion)
+	require.True(t, upToDate.SandboxStatusesUnchanged)
+	lagging, _ := getHeartbeatJSON(t, handler, first.SandboxStatusesVersion)
+	require.False(t, lagging.SandboxStatusesUnchanged)
+	require.Equal(t, changed.SandboxStatusesVersion, lagging.SandboxStatusesVersion)
+	require.Equal(t, changed.SandboxStatuses, lagging.SandboxStatuses)
+
+	var deleted fastletapi.DeleteSandboxResponse
+	recorder = postJSON(t, handler, "/api/v2/fastlet/delete", fastletapi.DeleteSandboxRequest{Identity: identity, WaitMillis: 500}, &deleted)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.True(t, deleted.RuntimeReleased)
+	cleared, wire := getHeartbeatJSON(t, handler, changed.SandboxStatusesVersion)
+	require.NotEqual(t, changed.SandboxStatusesVersion, cleared.SandboxStatusesVersion)
+	require.NotEqual(t, empty.SandboxStatusesVersion, cleared.SandboxStatusesVersion)
+	require.False(t, cleared.SandboxStatusesUnchanged)
+	require.JSONEq(t, `[]`, string(wire["sandboxStatuses"]))
+}
+
+func TestHeartbeatStatusComparisonUsesSandboxIDAndObservations(t *testing.T) {
+	server := NewFastletServer(":0", newServerManager(t, newServerRuntime(), false))
+	first := fastletapi.HeartbeatResponse{FastletStatus: fastletapi.FastletStatus{SandboxStatuses: []fastletapi.SandboxStatus{
+		{SandboxID: "sandbox-a", Runtime: fastletapi.RuntimeObservation{State: fastletapi.RuntimeStateReady}},
+		{SandboxID: "sandbox-b", DataPlane: fastletapi.DataPlaneObservation{State: fastletapi.DataPlaneStateReady}},
+	}}}
+	server.versionHeartbeatStatuses(&first, "")
+	reordered := fastletapi.HeartbeatResponse{FastletStatus: fastletapi.FastletStatus{
+		SandboxStatuses: []fastletapi.SandboxStatus{first.SandboxStatuses[1], first.SandboxStatuses[0]},
+	}}
+	stable := reordered
+	server.versionHeartbeatStatuses(&stable, first.SandboxStatusesVersion)
+	require.True(t, stable.SandboxStatusesUnchanged)
+	for _, tc := range []struct {
+		name   string
+		change func([]fastletapi.SandboxStatus)
+	}{
+		{"runtime observation", func(statuses []fastletapi.SandboxStatus) { statuses[1].Runtime.Message = "runtime status changed" }},
+		{"data plane observation", func(statuses []fastletapi.SandboxStatus) {
+			statuses[0].DataPlane.State = fastletapi.DataPlaneStateDraining
+		}},
+		{"route generation", func(statuses []fastletapi.SandboxStatus) { statuses[0].RouteGeneration++ }},
+		{"infra component observation", func(statuses []fastletapi.SandboxStatus) {
+			statuses[0].InfraComponents = []fastletapi.InfraComponentDiagnostic{{Component: "execd"}}
+		}},
+		{"action binding observation", func(statuses []fastletapi.SandboxStatus) {
+			statuses[0].ActionBindings = []fastletapi.ActionBindingStatus{{Handler: "configure"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := reordered
+			server.versionHeartbeatStatuses(&baseline, "")
+			changed := reordered
+			changed.SandboxStatuses = slices.Clone(reordered.SandboxStatuses)
+			tc.change(changed.SandboxStatuses)
+			server.versionHeartbeatStatuses(&changed, baseline.SandboxStatusesVersion)
+			require.False(t, changed.SandboxStatusesUnchanged)
+			require.NotEqual(t, baseline.SandboxStatusesVersion, changed.SandboxStatusesVersion)
+			require.Len(t, changed.SandboxStatuses, 2)
+		})
+	}
+}
+
+func BenchmarkHeartbeatStatusResponse(b *testing.B) {
+	for _, count := range []int{300, 500} {
+		b.Run(fmt.Sprintf("Sandboxes=%d", count), func(b *testing.B) {
+			statuses := make([]fastletapi.SandboxStatus, count)
+			for i := range statuses {
+				statuses[i] = fastletapi.SandboxStatus{
+					SandboxID: fmt.Sprintf("sandbox-%03d", i), RuntimeInstanceID: fmt.Sprintf("runtime-%03d", i),
+					InstanceGeneration: 2, AssignmentAttempt: 1, RouteGeneration: 2,
+					AcceptedGeneration: 3, AppliedGeneration: 3, CreatedAt: 1767225600,
+					Runtime:         fastletapi.RuntimeObservation{State: fastletapi.RuntimeStateReady},
+					DataPlane:       fastletapi.DataPlaneObservation{State: fastletapi.DataPlaneStateReady},
+					InfraComponents: []fastletapi.InfraComponentDiagnostic{{Component: "execd", Protocol: "http", Port: 44772, State: "Ready", ObservedRouteGeneration: 2}},
+					ActionBindings:  []fastletapi.ActionBindingStatus{{Handler: "configure", State: "Ready", ObservedSpecGeneration: 3, LastTransitionTime: time.Unix(1767225600, 0).UTC()}},
+				}
+			}
+			reordered := slices.Clone(statuses)
+			slices.Reverse(reordered)
+			changed := slices.Clone(statuses)
+			changed[count-1].AppliedGeneration--
+			base := fastletapi.HeartbeatResponse{
+				FastletStatus: fastletapi.FastletStatus{
+					FastletPodUID: "pod-uid-a", RuntimeReady: true, InfraReady: true, SandboxStatuses: statuses,
+					Admission: fastletapi.AdmissionStatus{Capacity: 500, Used: count, Running: count},
+				},
+				Cache: fastletapi.CacheSnapshot{Epoch: "cache-a", Revision: 1, Complete: true},
+			}
+			for _, scenario := range []struct {
+				name      string
+				sample    []fastletapi.SandboxStatus
+				alternate []fastletapi.SandboxStatus
+				versioned bool
+				unchanged bool
+			}{
+				{name: "LegacyFull", sample: statuses},
+				{name: "Unchanged", sample: reordered, versioned: true, unchanged: true},
+				{name: "Changed", sample: changed, alternate: statuses, versioned: true},
+			} {
+				b.Run(scenario.name, func(b *testing.B) {
+					manager := newServerManager(b, newServerRuntime(), false)
+					server := NewFastletServer(":0", manager)
+					initial := base
+					server.versionHeartbeatStatuses(&initial, "")
+					cursor := initial.SandboxStatusesVersion
+					if scenario.versioned {
+						b.Run("Compare", func(b *testing.B) {
+							b.ReportAllocs()
+							for b.Loop() {
+								if server.heartbeatStatus.matches(scenario.sample) != scenario.unchanged {
+									b.Fatal("unexpected status comparison")
+								}
+							}
+						})
+					}
+
+					var body bytes.Buffer
+					sample := scenario.sample
+					nextSample := scenario.alternate
+					encode := func(b *testing.B) {
+						response := base
+						response.SandboxStatuses = sample
+						if scenario.versioned {
+							server.versionHeartbeatStatuses(&response, cursor)
+							cursor = response.SandboxStatusesVersion
+						} else {
+							response.Sequence = manager.NextHeartbeatSequence()
+						}
+						if nextSample != nil {
+							// Alternate observations so every iteration publishes a full list.
+							sample, nextSample = nextSample, sample
+						}
+						body.Reset()
+						if err := json.NewEncoder(&body).Encode(response); err != nil {
+							b.Fatal(err)
+						}
+					}
+					encode(b)
+					payload := bytes.Clone(body.Bytes())
+					var response fastletapi.HeartbeatResponse
+					require.NoError(b, json.Unmarshal(payload, &response))
+					require.Equal(b, scenario.unchanged, response.SandboxStatusesUnchanged)
+					if scenario.unchanged {
+						require.Nil(b, response.SandboxStatuses)
+					} else {
+						require.Equal(b, scenario.sample, response.SandboxStatuses)
+					}
+					b.Run("Server", func(b *testing.B) {
+						b.ReportAllocs()
+						for b.Loop() {
+							encode(b)
+						}
+						b.ReportMetric(float64(len(payload)), "body-B/op")
+					})
+					b.Run("ClientDecode", func(b *testing.B) {
+						b.ReportAllocs()
+						for b.Loop() {
+							var response fastletapi.HeartbeatResponse
+							if err := json.Unmarshal(payload, &response); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+				})
+			}
+		})
+	}
 }
 
 func TestInvokeHandlerRouteDispatchesToFallback(t *testing.T) {

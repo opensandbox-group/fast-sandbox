@@ -42,10 +42,11 @@ type resourceRevision struct {
 }
 
 var (
-	ErrFastletNotFound  = errors.New("Fastlet is not present in the Pod watch store")
-	ErrStalePodIdentity = errors.New("Fastlet Pod UID does not match the watched Pod")
-	ErrStaleHeartbeat   = errors.New("Fastlet heartbeat sequence is stale")
-	ErrProfileMismatch  = errors.New("Fastlet heartbeat profile does not match the watched Pod")
+	ErrFastletNotFound                = errors.New("Fastlet is not present in the Pod watch store")
+	ErrStalePodIdentity               = errors.New("Fastlet Pod UID does not match the watched Pod")
+	ErrStaleHeartbeat                 = errors.New("Fastlet heartbeat sequence is stale")
+	ErrProfileMismatch                = errors.New("Fastlet heartbeat profile does not match the watched Pod")
+	ErrSandboxStatusesVersionMismatch = errors.New("Fastlet heartbeat sandbox statuses version does not match")
 )
 
 // FastletInfo is a local, eventually-consistent scheduling view. Capacity and
@@ -104,13 +105,14 @@ type FastletInfo struct {
 	RejectedUntil     time.Time
 }
 
-// HeartbeatTarget identifies a Fastlet Pod and its last accepted cache cursor.
+// HeartbeatTarget identifies a Fastlet Pod and carries the cursors for its next probe.
 type HeartbeatTarget struct {
-	ID      FastletID
-	PodUID  string
-	PodName string
-	PodIP   string
-	Cache   fastletapi.CacheCursor
+	ID                     FastletID
+	PodUID                 string
+	PodName                string
+	PodIP                  string
+	Cache                  fastletapi.CacheCursor
+	SandboxStatusesVersion string
 }
 
 func (i *FastletInfo) HeartbeatTarget() HeartbeatTarget {
@@ -231,8 +233,9 @@ type LocalFeedback struct {
 }
 
 type fastletSlot struct {
-	mu   sync.RWMutex
-	info FastletInfo
+	mu                     sync.RWMutex
+	info                   FastletInfo
+	sandboxStatusesVersion string
 }
 
 type rankedFastlet struct {
@@ -387,6 +390,8 @@ func (r *InMemoryRegistry) UpsertPod(info FastletInfo) {
 
 	if slot.info.PodUID != "" && slot.info.PodUID == info.PodUID {
 		preserveHeartbeat(&info, slot.info)
+	} else {
+		slot.sandboxStatusesVersion = ""
 	}
 	if info.SandboxStatuses == nil {
 		info.SandboxStatuses = make(map[string]fastletapi.SandboxStatus)
@@ -437,6 +442,10 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 		slot.mu.Unlock()
 		return ErrStaleHeartbeat
 	}
+	if heartbeat.SandboxStatusesUnchanged && (heartbeat.SandboxStatusesVersion == "" || heartbeat.SandboxStatusesVersion != slot.sandboxStatusesVersion) {
+		slot.mu.Unlock()
+		return ErrSandboxStatusesVersionMismatch
+	}
 	if (slot.info.RuntimeProfileHash != "" && heartbeat.RuntimeProfileHash != slot.info.RuntimeProfileHash) ||
 		(slot.info.ResourceProfileHash != "" && heartbeat.ResourceProfileHash != slot.info.ResourceProfileHash) ||
 		(slot.info.InfraRevision != "" && heartbeat.InfraRevision != slot.info.InfraRevision) {
@@ -464,10 +473,7 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 	if slot.info.InfraRevision == "" {
 		slot.info.InfraRevision = heartbeat.InfraRevision
 	}
-	slot.info.SandboxStatuses = make(map[string]fastletapi.SandboxStatus, len(heartbeat.SandboxStatuses))
-	for _, status := range heartbeat.SandboxStatuses {
-		slot.info.SandboxStatuses[status.SandboxID] = status
-	}
+	slot.applyHeartbeatSandboxStatuses(heartbeat)
 	if heartbeat.Cache.Full {
 		slot.info.CacheComplete = heartbeat.Cache.Complete
 		if heartbeat.Cache.Complete {
@@ -500,6 +506,18 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 		}
 	}
 	return nil
+}
+
+func (slot *fastletSlot) applyHeartbeatSandboxStatuses(heartbeat *fastletapi.HeartbeatResponse) {
+	if heartbeat.SandboxStatusesUnchanged {
+		return
+	}
+	statuses := make(map[string]fastletapi.SandboxStatus, len(heartbeat.SandboxStatuses))
+	for _, status := range heartbeat.SandboxStatuses {
+		statuses[status.SandboxID] = status
+	}
+	slot.info.SandboxStatuses = statuses
+	slot.sandboxStatusesVersion = heartbeat.SandboxStatusesVersion
 }
 
 func applyHeartbeatAdmission(info *FastletInfo, incoming fastletapi.AdmissionStatus, observedAt time.Time) {
@@ -559,6 +577,7 @@ func (r *InMemoryRegistry) RecordFeedback(id FastletID, feedback LocalFeedback) 
 		current, exists := slot.info.SandboxStatuses[status.SandboxID]
 		if !exists || sandboxObservationAtOrAfter(status, current) {
 			slot.info.SandboxStatuses[status.SandboxID] = status
+			slot.sandboxStatusesVersion = ""
 		}
 	}
 	isNodeRuntimeRejection := feedback.Code == fastletapi.ErrorRuntimeUnavailable &&
@@ -1189,7 +1208,9 @@ func (r *InMemoryRegistry) HeartbeatTargets() []HeartbeatTarget {
 	result := make([]HeartbeatTarget, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
-		result = append(result, slot.info.HeartbeatTarget())
+		target := slot.info.HeartbeatTarget()
+		target.SandboxStatusesVersion = slot.sandboxStatusesVersion
+		result = append(result, target)
 		slot.mu.RUnlock()
 	}
 	return result

@@ -297,7 +297,7 @@ type InfraComponentDiagnostic struct {
 type FastletStatus struct {
 	FastletID           string           `json:"fastletId"`
 	NodeName            string           `json:"nodeName"`
-	SandboxStatuses     []SandboxStatus  `json:"sandboxStatuses"`
+	SandboxStatuses     []SandboxStatus  `json:"sandboxStatuses,omitzero"`
 	Admission           AdmissionStatus  `json:"admission"`
 	RuntimeReady        bool             `json:"runtimeReady"`
 	Recovering          bool             `json:"recovering"`
@@ -736,12 +736,17 @@ type CacheSnapshot struct {
 
 type HeartbeatRequest struct {
 	Cache CacheCursor `json:"cache"`
+	// An empty version requests a full list.
+	SandboxStatusesVersion string `json:"sandboxStatusesVersion,omitempty"`
 }
 
 type HeartbeatResponse struct {
 	FastletStatus
-	Sequence uint64        `json:"sequence"`
-	Cache    CacheSnapshot `json:"cache"`
+	Sequence               uint64        `json:"sequence"`
+	Cache                  CacheSnapshot `json:"cache"`
+	SandboxStatusesVersion string        `json:"sandboxStatusesVersion,omitempty"`
+	// A matching version omits SandboxStatuses. A full empty list is encoded as [].
+	SandboxStatusesUnchanged bool `json:"sandboxStatusesUnchanged,omitempty"`
 }
 
 // SnapshotPhase is the Fastlet-side lifecycle of one snapshot task. It

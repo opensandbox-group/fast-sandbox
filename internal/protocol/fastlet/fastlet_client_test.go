@@ -92,7 +92,8 @@ func TestFastletClientHeartbeatAndDiagnostics(t *testing.T) {
 			require.Equal(t, "boot-a", r.URL.Query().Get("cacheEpoch"))
 			require.Equal(t, "3", r.URL.Query().Get("cacheRevision"))
 			require.Equal(t, "true", r.URL.Query().Get("fullCache"))
-			require.NoError(t, json.NewEncoder(w).Encode(HeartbeatResponse{FastletStatus: FastletStatus{FastletPodUID: "pod-a", RuntimeReady: true}}))
+			require.Equal(t, "sandbox-boot:7", r.URL.Query().Get("sandboxStatusesVersion"))
+			_, _ = w.Write([]byte(`{"fastletPodUid":"pod-a","runtimeReady":true,"sandboxStatuses":[{"sandboxId":"sandbox-a","runtime":{"state":"Ready"}}]}`))
 		case "/api/v2/fastlet/runtime-diagnostics":
 			require.NoError(t, json.NewEncoder(w).Encode(RuntimeDiagnostics{State: "Ready"}))
 		default:
@@ -100,9 +101,16 @@ func TestFastletClientHeartbeatAndDiagnostics(t *testing.T) {
 		}
 	})
 	client, endpoint := testFastletClient(t, handler)
-	heartbeat, err := client.Heartbeat(context.Background(), endpoint, &HeartbeatRequest{Cache: CacheCursor{Epoch: "boot-a", Revision: 3, ForceFull: true}})
+	heartbeat, err := client.Heartbeat(context.Background(), endpoint, &HeartbeatRequest{
+		Cache:                  CacheCursor{Epoch: "boot-a", Revision: 3, ForceFull: true},
+		SandboxStatusesVersion: "sandbox-boot:7",
+	})
 	require.NoError(t, err)
 	require.True(t, heartbeat.RuntimeReady)
+	require.Len(t, heartbeat.SandboxStatuses, 1)
+	require.Equal(t, "sandbox-a", heartbeat.SandboxStatuses[0].SandboxID)
+	require.Empty(t, heartbeat.SandboxStatusesVersion)
+	require.False(t, heartbeat.SandboxStatusesUnchanged)
 	diagnostics, err := client.RuntimeDiagnostics(context.Background(), endpoint)
 	require.NoError(t, err)
 	require.Equal(t, "Ready", diagnostics.State)
