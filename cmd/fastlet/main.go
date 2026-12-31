@@ -51,10 +51,12 @@ import (
 )
 
 const (
-	networkStopTimeout        = 15 * time.Second
-	tracingStopTimeout        = 5 * time.Second
-	volumeStartupProbeTimeout = 2 * time.Second
-	defaultFastletMaxProcs    = 16
+	networkStopTimeout               = 15 * time.Second
+	tracingStopTimeout               = 5 * time.Second
+	volumeStartupProbeTimeout        = 2 * time.Second
+	proxyRouteReconcileRetryInterval = time.Second
+	proxyRouteReconcileTimeout       = 15 * time.Second
+	defaultFastletMaxProcs           = 16
 )
 
 type cleanupEntry struct {
@@ -958,20 +960,71 @@ func loadRuntimePlan(path string) (runtimeenv.ResolvedRuntimePlan, error) {
 	return runtimeenv.DecodePlan(file)
 }
 
+type proxyRouteReconciler interface {
+	RouteReady() bool
+	RouteUnavailableNotify() <-chan struct{}
+	ReconcileProxyRoutes(context.Context) error
+}
+
 func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {
+	var selfHealWG sync.WaitGroup
+	selfHealWG.Add(1)
+	go func() {
+		defer selfHealWG.Done()
+		reconcileUnavailableProxyRoutes(ctx, manager, proxyRouteReconcileRetryInterval, proxyRouteReconcileTimeout)
+	}()
+	defer selfHealWG.Wait()
+
 	for ctx.Err() == nil {
-		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
+		reconcileCtx, cancel := context.WithTimeout(ctx, proxyRouteReconcileTimeout)
+		err := manager.ReconcileProxyRoutes(reconcileCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			klog.ErrorS(err, "Reconcile Fastlet Proxy routes after control reconnect")
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(proxyRouteReconcileRetryInterval):
 				continue
 			}
 		}
 		if err := proxyClient.Watch(ctx, func(fastletproxy.Event) error { return nil }); err != nil && ctx.Err() == nil {
 			manager.MarkProxyRouteUnavailable()
 			klog.ErrorS(err, "Fastlet Proxy control watch disconnected; route readiness revoked")
+		}
+	}
+}
+
+func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReconciler, retryInterval, reconcileTimeout time.Duration) {
+	if reconcileTimeout <= 0 {
+		reconcileTimeout = proxyRouteReconcileTimeout
+	}
+	notify := manager.RouteUnavailableNotify()
+	for ctx.Err() == nil {
+		if manager.RouteReady() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-notify:
+			}
+			continue
+		}
+		reconcileCtx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+		err := manager.ReconcileProxyRoutes(reconcileCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			klog.ErrorS(err, "Self-heal Fastlet Proxy routes while route readiness is unavailable")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryInterval):
+			}
 		}
 	}
 }

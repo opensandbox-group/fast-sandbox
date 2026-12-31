@@ -100,6 +100,8 @@ type SandboxManager struct {
 	recovering                  bool
 	runtimeReady                bool
 	routeReady                  bool
+	routeProbeTimeout           time.Duration
+	routeUnavailableCh          chan struct{}
 	nodeRuntimeUnavailable      bool
 	nodeRuntimeReason           string
 	draining                    bool
@@ -251,11 +253,12 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		fastletPodUID: config.FastletPodUID,
 		clock:         config.Clock,
 		recovering:    config.RecoverOnStart, runtimeReady: !config.RecoverOnStart,
-		routeReady:      config.RoutePublisher == nil || !config.RecoverOnStart,
-		tombstones:      make(map[string]fastletapi.SandboxIdentity),
-		diagnostics:     make(map[string][]fastletapi.SandboxDiagnosticEvent),
-		cacheTracker:    fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
-		cacheProtection: protection, warmImages: append([]string(nil), config.WarmImages...),
+		routeReady:         config.RoutePublisher == nil || !config.RecoverOnStart,
+		routeUnavailableCh: make(chan struct{}, 1),
+		tombstones:         make(map[string]fastletapi.SandboxIdentity),
+		diagnostics:        make(map[string][]fastletapi.SandboxDiagnosticEvent),
+		cacheTracker:       fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
+		cacheProtection:    protection, warmImages: append([]string(nil), config.WarmImages...),
 		warmImageStates:        warmImageStates,
 		readinessChanged:       make(chan struct{}),
 		routePublisher:         config.RoutePublisher,
