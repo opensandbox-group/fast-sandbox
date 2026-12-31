@@ -936,6 +936,13 @@ func (s *firecrackerBackendServices) ListImages(_ context.Context) ([]string, er
 	return listCachedImages(s.config.StateRoot)
 }
 
+// SupportsWarmPullCancel allows hard cancellation only for OCI metadata
+// prewarming. Native images share the pod-scoped agent.PinImage request key
+// with on-demand delivery and therefore use logical cancellation in Fastlet.
+func (s *firecrackerBackendServices) SupportsWarmPullCancel(image string) bool {
+	return strings.HasPrefix(image, ocitemplate.Prefix)
+}
+
 func (s *firecrackerBackendServices) PullImage(ctx context.Context, image string) error {
 	if err := validateOCISupport(image); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -38,12 +39,9 @@ type admissionRuntime struct {
 	ensureBlock   chan struct{}
 	deleteEntered chan struct{}
 	deleteBlock   chan struct{}
-	pullEntered   chan struct{}
 	pullBlock     chan struct{}
-	pullErrors    map[string]error
 	listEntered   chan struct{}
 	listRelease   chan struct{}
-	pulledImages  []string
 	images        []string
 	resourceReady *bool
 }
@@ -340,23 +338,13 @@ func (r *admissionRuntime) ListImages(context.Context) ([]string, error) {
 
 func (r *admissionRuntime) PullImage(_ context.Context, image string) error {
 	r.mu.Lock()
-	entered, block := r.pullEntered, r.pullBlock
-	r.pulledImages = append(r.pulledImages, image)
-	err := r.pullErrors[image]
-	if err == nil {
-		r.images = append(r.images, image)
-	}
+	block := r.pullBlock
+	r.images = append(r.images, image)
 	r.mu.Unlock()
-	if entered != nil {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-	}
 	if block != nil {
 		<-block
 	}
-	return err
+	return nil
 }
 
 func (r *admissionRuntime) counts() (int, int) {
@@ -1546,53 +1534,62 @@ func TestProxyControlReconnectRevokesAndRestoresReadiness(t *testing.T) {
 }
 
 func TestWarmImagesAreAsynchronousAndProtectedFromEviction(t *testing.T) {
-	runtime := newAdmissionRuntime()
-	runtime.pullEntered = make(chan struct{}, 2)
-	runtime.pullBlock = make(chan struct{})
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: []string{"alpine:latest", "ubuntu:24.04"},
+	synctest.Test(t, func(t *testing.T) {
+		runtime := newAdmissionRuntime()
+		runtime.pullBlock = make(chan struct{})
+		images := []string{"alpine:latest", "ubuntu:24.04"}
+		manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+			Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: images,
+		})
+		require.NoError(t, err)
+		require.True(t, manager.Ready(), "warmImages never gate Fastlet readiness")
+
+		go manager.RunWarmImageLoop(t.Context())
+		synctest.Wait()
+		readyDuringPull := manager.Ready()
+		close(runtime.pullBlock)
+		synctest.Wait()
+		require.True(t, readyDuringPull)
+		require.ElementsMatch(t, images, runtime.images)
+		require.Equal(t, []fastletapi.WarmImageState{
+			{Image: images[0], State: "Cached"}, {Image: images[1], State: "Cached"},
+		}, manager.WarmImageStates())
+		require.Equal(t, []string{"cold:1"}, manager.PlanCacheEviction([]string{"ubuntu:24.04", "cold:1", "alpine:latest"}))
 	})
-	require.NoError(t, err)
-	require.True(t, manager.Ready(), "warmImages never gate Fastlet readiness")
-	completed := make(chan error, 1)
-	go func() { completed <- manager.WarmCache(context.Background()) }()
-	<-runtime.pullEntered
-	require.True(t, manager.Ready())
-	close(runtime.pullBlock)
-	require.NoError(t, <-completed)
-	runtime.mu.Lock()
-	require.ElementsMatch(t, []string{"alpine:latest", "ubuntu:24.04"}, runtime.pulledImages)
-	runtime.mu.Unlock()
-	require.Equal(t, []string{"cold:1"}, manager.PlanCacheEviction([]string{"ubuntu:24.04", "cold:1", "alpine:latest"}))
 }
 
-func TestWarmCacheRetriesOnlyUnsuccessfulImages(t *testing.T) {
-	const validTag = "oci://registry.example/team/template:latest"
-	const missingTag = "oci://registry.example/team/template:missing"
-	missing := errors.New("registry HTTP 404")
-	runtime := newAdmissionRuntime()
-	runtime.pullErrors = map[string]error{missingTag: missing}
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: []string{validTag, missingTag},
+func TestWarmImageLoopRetriesOnlyUnsuccessfulImages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const validTag = "oci://registry.example/team/template:latest"
+		const missingTag = "oci://registry.example/team/template:missing"
+		missing := errors.New("registry HTTP 404")
+		rt := newFakeWarmCacheRuntime(nil)
+		rt.pullFn = func(_ context.Context, image string) error {
+			if image == missingTag && rt.pullCount(image) <= 2 {
+				return missing
+			}
+			return nil
+		}
+		manager := newWarmTestManager(t, rt, rt, SandboxManagerConfig{WarmImages: []string{validTag, missingTag}})
+
+		cached := fastletapi.WarmImageState{Image: validTag, State: "Cached"}
+		failed := fastletapi.WarmImageState{Image: missingTag, State: "Failed", Message: missing.Error()}
+		go manager.RunWarmImageLoop(t.Context())
+		synctest.Wait()
+		require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
+		require.Equal(t, 1, rt.pullCount(missingTag))
+
+		time.Sleep(defaultWarmRetryInitial)
+		synctest.Wait()
+		require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
+		require.Equal(t, 2, rt.pullCount(missingTag))
+
+		time.Sleep(2 * defaultWarmRetryInitial)
+		synctest.Wait()
+		require.Equal(t, []fastletapi.WarmImageState{cached, {Image: missingTag, State: "Cached"}}, manager.WarmImageStates())
+		require.Equal(t, 3, rt.pullCount(missingTag))
+		require.Equal(t, 1, rt.pullCount(validTag))
 	})
-	require.NoError(t, err)
-
-	cached := fastletapi.WarmImageState{Image: validTag, State: "Cached"}
-	failed := fastletapi.WarmImageState{Image: missingTag, State: "Failed", Message: missing.Error()}
-	require.ErrorIs(t, manager.WarmCache(t.Context()), missing)
-	require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
-	require.ElementsMatch(t, []string{validTag, missingTag}, runtime.pulledImages)
-
-	// A redundant request for the already-warmed tag would now be rate limited.
-	runtime.pullErrors[validTag] = errors.New("registry HTTP 429")
-	require.ErrorIs(t, manager.WarmCache(t.Context()), missing)
-	require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
-	require.ElementsMatch(t, []string{validTag, missingTag, missingTag}, runtime.pulledImages)
-
-	delete(runtime.pullErrors, missingTag)
-	require.NoError(t, manager.WarmCache(t.Context()))
-	require.Equal(t, []fastletapi.WarmImageState{cached, {Image: missingTag, State: "Cached"}}, manager.WarmImageStates())
-	require.ElementsMatch(t, []string{validTag, missingTag, missingTag, missingTag}, runtime.pulledImages)
 }
 
 func TestDeleteBeforeCreateFencesDelayedAdmission(t *testing.T) {
