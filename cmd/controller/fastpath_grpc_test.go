@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -12,6 +13,7 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -148,7 +150,7 @@ func TestNewFastPathGRPCServerRecoversPanics(t *testing.T) {
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := newFastPathGRPCServer(nil, nil)
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, nil)
 	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
 	server.RegisterService(&testPanicStreamServiceDesc, struct{}{})
 	go func() { _ = server.Serve(listener) }()
@@ -192,4 +194,93 @@ func TestNewFastPathGRPCServerRecoversPanics(t *testing.T) {
 	pool, err = client.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "after-stream-panic"})
 	require.NoError(t, err)
 	require.Equal(t, "after-stream-panic", pool.GetName())
+}
+
+func TestValidateFastPathKeepalive(t *testing.T) {
+	require.NoError(t, validateFastPathKeepalive(fastPathKeepaliveConfig{}))
+	require.NoError(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAge:      5 * time.Minute,
+		maxConnectionAgeGrace: 20 * time.Second,
+	}))
+	require.ErrorContains(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAge: -time.Second,
+	}), "--fastpath-max-connection-age")
+	require.ErrorContains(t, validateFastPathKeepalive(fastPathKeepaliveConfig{
+		maxConnectionAgeGrace: -time.Second,
+	}), "--fastpath-max-connection-age-grace")
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{
+		maxConnectionAge:      150 * time.Millisecond,
+		maxConnectionAgeGrace: 100 * time.Millisecond,
+	}, nil)
+	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+	})
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := fastpathv2.NewFastPathServiceClient(conn)
+
+	pool, err := client.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "aged-conn"})
+	require.NoError(t, err)
+	require.Equal(t, "aged-conn", pool.GetName())
+}
+
+func TestFastPathGRPCServerPermitsShortIdleClientKeepalivePings(t *testing.T) {
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, nil)
+	fastpathv2.RegisterFastPathServiceServer(server, panickingFastPathService{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+	})
+
+	rawConn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(t.Context(), "tcp", listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawConn.Close() })
+	require.NoError(t, rawConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	_, err = rawConn.Write([]byte(http2.ClientPreface))
+	require.NoError(t, err)
+
+	framer := http2.NewFramer(rawConn, rawConn)
+	require.NoError(t, framer.WriteSettings())
+
+	// Read server SETTINGS and acknowledge them on an idle transport (0 streams).
+	sawServerSettings := false
+	for !sawServerSettings {
+		frame, readErr := framer.ReadFrame()
+		require.NoError(t, readErr)
+		if sf, ok := frame.(*http2.SettingsFrame); ok && !sf.IsAck() {
+			sawServerSettings = true
+			require.NoError(t, framer.WriteSettingsAck())
+		}
+	}
+
+	// Send an HTTP/2 PING while 0 streams are open; PermitWithoutStream=true
+	// must reply with PING ACK instead of GOAWAY ENHANCE_YOUR_CALM.
+	pingPayload := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	require.NoError(t, framer.WritePing(false, pingPayload))
+
+	for {
+		frame, readErr := framer.ReadFrame()
+		require.NoError(t, readErr)
+		switch f := frame.(type) {
+		case *http2.GoAwayFrame:
+			t.Fatalf("unexpected GOAWAY on idle client keepalive ping: code=%v debug=%q", f.ErrCode, string(f.DebugData()))
+		case *http2.PingFrame:
+			if f.IsAck() {
+				require.Equal(t, pingPayload, f.Data)
+				return
+			}
+		}
+	}
 }

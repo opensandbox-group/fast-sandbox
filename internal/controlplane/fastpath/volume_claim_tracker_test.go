@@ -728,3 +728,53 @@ func TestVolumeClaimTrackerStaleReleasedUIDEventDoesNotEraseNewPendingToken(t *t
 	_, err = tracker.Reserve(t.Context(), "default", "sb-conflict-2", "", "hash-conflict-2", vols)
 	requireVolumeInUseError(t, err, "ws-stale")
 }
+
+func TestVolumeClaimTrackerPollReleasingUnblocksReserveWithoutInformer(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	vols := []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-handoff", false)}
+	now := metav1.Now()
+	holder := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sb-releasing",
+			Namespace:         "default",
+			UID:               "uid-releasing",
+			Finalizers:        []string{assignment.CleanupFinalizer},
+			DeletionTimestamp: &now,
+		},
+		Spec: apiv1alpha2.SandboxSpec{Volumes: vols},
+	}
+
+	durableClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(holder).Build()
+	tracker := NewVolumeClaimTracker()
+	tracker.ReleaseWaitTimeout = 3 * time.Second
+	tracker.SyncSandbox(holder)
+
+	pollCtx, cancelPoll := context.WithCancel(t.Context())
+	defer cancelPoll()
+	go tracker.PollReleasing(pollCtx, durableClient, 20*time.Millisecond)
+
+	reserveErrCh := make(chan error, 1)
+	go func() {
+		res, err := tracker.Reserve(t.Context(), "default", "sb-waiter", "uid-waiter", "hash-waiter", vols)
+		if res != nil {
+			res.Cancel()
+		}
+		reserveErrCh <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, durableClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: holder.Name}, &current))
+	orig := current.DeepCopy()
+	current.Finalizers = nil
+	require.NoError(t, durableClient.Patch(t.Context(), &current, client.MergeFrom(orig)))
+
+	select {
+	case err := <-reserveErrCh:
+		require.NoError(t, err, "PollReleasing must unblock Reserve via live API reader after informer stops")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PollReleasing to release volume holder")
+	}
+}

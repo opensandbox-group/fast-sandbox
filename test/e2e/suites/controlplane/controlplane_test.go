@@ -77,47 +77,69 @@ func TestMultiActiveControlPlane(t *testing.T) {
 		waitForDeploymentReady(ctx, t, k8sClient, "fast-sandbox-fastpath", 3)
 	})
 
-	t.Run("role all supports the single-process topology", func(t *testing.T) {
-		enableAllInOneTopology(ctx, t, k8sClient)
+	t.Run("role all supports multi-replica active-standby failover", func(t *testing.T) {
+		initialLeaderPod := enableAllInOneTopology(ctx, t, k8sClient)
 
-		endpoint, portForward, err := e2eenv.StartControllerPortForward(ctx, controlPlaneNamespace)
-		if err != nil {
-			t.Fatalf("start all-in-one FastPath port-forward: %v", err)
-		}
-		defer func() {
-			if err := portForward.Cleanup(); err != nil {
-				t.Errorf("cleanup all-in-one FastPath port-forward: %v", err)
+		createViaAllInOneService := func(requestID string) {
+			t.Helper()
+			endpoint, portForward, err := e2eenv.StartControllerPortForward(ctx, controlPlaneNamespace)
+			if err != nil {
+				t.Fatalf("start all-in-one FastPath port-forward (%s): %v", requestID, err)
 			}
-		}()
-		connection, err := grpc.DialContext(ctx, endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
-		if err != nil {
-			t.Fatalf("dial all-in-one FastPath: %v", err)
-		}
-		defer connection.Close()
-		allInOne := fastpathv2.NewFastPathServiceClient(connection)
+			defer func() {
+				if err := portForward.Cleanup(); err != nil {
+					t.Errorf("cleanup all-in-one FastPath port-forward (%s): %v", requestID, err)
+				}
+			}()
+			connection, err := grpc.DialContext(ctx, endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+			if err != nil {
+				t.Fatalf("dial all-in-one FastPath (%s): %v", requestID, err)
+			}
+			defer connection.Close()
+			allInOne := fastpathv2.NewFastPathServiceClient(connection)
 
-		var response *fastpathv2.CreateSandboxResponse
-		waitUntil(ctx, t, "all-in-one Registry heartbeat and Create", func() (bool, error) {
-			requestCtx, requestCancel := context.WithTimeout(ctx, 10*time.Second)
-			defer requestCancel()
-			created, createErr := allInOne.CreateSandbox(requestCtx, createRequest(namespace, pool.Name, namespace+"-all-in-one"))
-			if createErr == nil {
-				response = created
-				return true, nil
+			var response *fastpathv2.CreateSandboxResponse
+			waitUntil(ctx, t, "all-in-one Registry heartbeat and Create "+requestID, func() (bool, error) {
+				requestCtx, requestCancel := context.WithTimeout(ctx, 10*time.Second)
+				defer requestCancel()
+				created, createErr := allInOne.CreateSandbox(requestCtx, createRequest(namespace, pool.Name, requestID))
+				if createErr == nil {
+					response = created
+					return true, nil
+				}
+				switch status.Code(createErr) {
+				case codes.ResourceExhausted, codes.Unavailable:
+					return false, nil
+				default:
+					return false, createErr
+				}
+			})
+			ready := waitForSandbox(ctx, t, k8sClient, types.NamespacedName{Namespace: namespace, Name: response.GetSandbox().GetIdentity().GetName()}, func(item *apiv1alpha2.Sandbox) bool {
+				return item.Status.Runtime.State == apiv1alpha2.RuntimeReady
+			})
+			if response.GetSandbox().GetIdentity().GetUid() != string(ready.UID) {
+				t.Fatalf("all-in-one returned UID %q, want CRD UID %q", response.GetSandbox().GetIdentity().GetUid(), ready.UID)
 			}
-			switch status.Code(createErr) {
-			case codes.ResourceExhausted, codes.Unavailable:
-				return false, nil
-			default:
-				return false, createErr
-			}
-		})
-		ready := waitForSandbox(ctx, t, k8sClient, types.NamespacedName{Namespace: namespace, Name: response.GetSandbox().GetIdentity().GetName()}, func(item *apiv1alpha2.Sandbox) bool {
-			return item.Status.Runtime.State == apiv1alpha2.RuntimeReady
-		})
-		if response.GetSandbox().GetIdentity().GetUid() != string(ready.UID) {
-			t.Fatalf("all-in-one returned UID %q, want CRD UID %q", response.GetSandbox().GetIdentity().GetUid(), ready.UID)
 		}
+
+		createViaAllInOneService(namespace + "-all-in-one")
+
+		// Gracefully delete the active --role=all Leader Pod and verify that the
+		// warm Standby wins the Lease, claims fast-sandbox.io/leader=true, takes
+		// over Service/fast-sandbox-fastpath, and serves new CreateSandbox calls.
+		if err := k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: controlPlaneNamespace,
+			Name:      initialLeaderPod,
+		}}); err != nil {
+			t.Fatalf("delete active role=all leader Pod %s: %v", initialLeaderPod, err)
+		}
+		promotedLeaderPod := waitForSingleAllInOneServiceLeader(ctx, t, k8sClient, initialLeaderPod)
+		if promotedLeaderPod == initialLeaderPod {
+			t.Fatalf("promoted leader %q did not change from deleted leader", promotedLeaderPod)
+		}
+		waitForDeploymentReady(ctx, t, k8sClient, "fast-sandbox-controller", 2)
+
+		createViaAllInOneService(namespace + "-all-in-one-failover")
 	})
 
 	endpoint, portForward, err := e2eenv.StartControllerPortForward(ctx, controlPlaneNamespace)
@@ -647,7 +669,7 @@ func waitForFastPathPodCount(ctx context.Context, t *testing.T, k8sClient client
 	})
 }
 
-func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.Client) {
+func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.Client) string {
 	t.Helper()
 	controllerKey := types.NamespacedName{Namespace: controlPlaneNamespace, Name: "fast-sandbox-controller"}
 	fastPathKey := types.NamespacedName{Namespace: controlPlaneNamespace, Name: "fast-sandbox-fastpath"}
@@ -724,14 +746,26 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 	})
 
 	controller := originalController.DeepCopy()
-	one := int32(1)
-	controller.Spec.Replicas = &one
+	two := int32(2)
+	controller.Spec.Replicas = &two
 	controller.Labels["fast-sandbox.io/control-plane-role"] = "all"
 	controller.Spec.Template.Labels["fast-sandbox.io/control-plane-role"] = "all"
 	manager := &controller.Spec.Template.Spec.Containers[0]
 	manager.Args = replaceArgument(manager.Args, "--role=", "--role=all")
 	if !hasArgumentPrefix(manager.Args, "--fastpath-bind-address=") {
 		manager.Args = append(manager.Args, "--fastpath-bind-address=:9090")
+	}
+	if !hasEnv(manager.Env, "POD_NAME") {
+		manager.Env = append(manager.Env, corev1.EnvVar{
+			Name:      "POD_NAME",
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+		})
+	}
+	if !hasEnv(manager.Env, "POD_NAMESPACE") {
+		manager.Env = append(manager.Env, corev1.EnvVar{
+			Name:      "POD_NAMESPACE",
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}},
+		})
 	}
 	if !hasEnv(manager.Env, "FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY") {
 		manager.Env = append(manager.Env, corev1.EnvVar{
@@ -747,11 +781,13 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 	if err := k8sClient.Update(ctx, controller); err != nil {
 		t.Fatalf("transition Controller Deployment to role=all: %v", err)
 	}
-	waitForDeploymentReady(ctx, t, k8sClient, controller.Name, 1)
+	waitForDeploymentReady(ctx, t, k8sClient, controller.Name, 2)
 
 	service := originalService.DeepCopy()
 	service.Spec.Selector = map[string]string{
-		"app": "fast-sandbox-controller", "fast-sandbox.io/control-plane-role": "all",
+		"app":                                "fast-sandbox-controller",
+		"fast-sandbox.io/control-plane-role": "all",
+		"fast-sandbox.io/leader":             "true",
 	}
 	if err := k8sClient.Update(ctx, service); err != nil {
 		t.Fatalf("route FastPath Service to role=all Pod: %v", err)
@@ -768,7 +804,35 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 		t.Fatalf("scale separate FastPath Deployment to zero for all-in-one test: %v", err)
 	}
 	waitForFastPathPodCount(ctx, t, k8sClient, 0)
-	waitUntil(ctx, t, "FastPath Service selecting one role=all Pod", func() (bool, error) {
+	return waitForSingleAllInOneServiceLeader(ctx, t, k8sClient, "")
+}
+
+func waitForSingleAllInOneServiceLeader(ctx context.Context, t *testing.T, k8sClient client.Client, excludePod string) string {
+	t.Helper()
+	fastPathKey := types.NamespacedName{Namespace: controlPlaneNamespace, Name: "fast-sandbox-fastpath"}
+	var electedPod string
+	waitUntil(ctx, t, "FastPath Service selecting single active role=all leader Pod", func() (bool, error) {
+		var pods corev1.PodList
+		if err := k8sClient.List(ctx, &pods,
+			client.InNamespace(controlPlaneNamespace),
+			client.MatchingLabels{"app": "fast-sandbox-controller", "fast-sandbox.io/control-plane-role": "all"},
+		); err != nil {
+			return false, err
+		}
+		var labeledLeaders []string
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
+			if pod.Labels["fast-sandbox.io/leader"] == "true" {
+				labeledLeaders = append(labeledLeaders, pod.Name)
+			}
+		}
+		if len(labeledLeaders) != 1 || (excludePod != "" && labeledLeaders[0] == excludePod) {
+			return false, nil
+		}
+
 		var endpoints corev1.Endpoints
 		if err := k8sClient.Get(ctx, fastPathKey, &endpoints); err != nil {
 			return false, err
@@ -777,9 +841,13 @@ func enableAllInOneTopology(ctx context.Context, t *testing.T, k8sClient client.
 		for _, subset := range endpoints.Subsets {
 			addresses = append(addresses, subset.Addresses...)
 		}
-		return len(addresses) == 1 && addresses[0].TargetRef != nil &&
-			strings.HasPrefix(addresses[0].TargetRef.Name, "fast-sandbox-controller-"), nil
+		if len(addresses) != 1 || addresses[0].TargetRef == nil || addresses[0].TargetRef.Name != labeledLeaders[0] {
+			return false, nil
+		}
+		electedPod = labeledLeaders[0]
+		return true, nil
 	})
+	return electedPod
 }
 
 func replaceArgument(arguments []string, prefix, value string) []string {

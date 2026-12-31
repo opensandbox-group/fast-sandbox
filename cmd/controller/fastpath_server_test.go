@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -14,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -82,6 +88,7 @@ func (f *fakeHealthRegistrar) checkReady() error {
 
 func TestFastPathServerDoesNotNeedLeaderElection(t *testing.T) {
 	require.False(t, (&fastPathServer{}).NeedLeaderElection())
+	require.True(t, (&fastPathServer{leaderElection: true}).NeedLeaderElection())
 }
 
 func TestFastPathServerGracefulShutdownDrainsInFlightRPC(t *testing.T) {
@@ -582,4 +589,182 @@ func TestFastPathServerBeforeServeFailsClosed(t *testing.T) {
 	err = srv.Start(t.Context())
 	require.True(t, called)
 	require.ErrorContains(t, err, "hydration failed")
+}
+
+func TestFastPathServerOnServingErrorStopsCleanly(t *testing.T) {
+	var boundAddr string
+	srv := &fastPathServer{
+		address:        "127.0.0.1:0",
+		leaderElection: true,
+		grpcServer:     grpc.NewServer(),
+		listenGRPC: func(ctx context.Context) (net.Listener, error) {
+			lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err == nil {
+				boundAddr = lis.Addr().String()
+			}
+			return lis, err
+		},
+		onServing: func(context.Context) error {
+			return errors.New("patch leader label forbidden")
+		},
+		gracefulStopTimeout: time.Second,
+	}
+
+	err := srv.Start(t.Context())
+	require.ErrorContains(t, err, "advertise fastpath server")
+	require.ErrorContains(t, err, "patch leader label forbidden")
+	require.NotEmpty(t, boundAddr)
+
+	dialConn, dialErr := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(t.Context(), "tcp", boundAddr)
+	if dialErr == nil {
+		_ = dialConn.Close()
+		t.Fatalf("expected FastPath listener %s to be closed after onServing failure", boundAddr)
+	}
+}
+
+func TestBuildFastPathHTTPListenFunc(t *testing.T) {
+	require.Nil(t, buildFastPathHTTPListenFunc(nil, nil))
+
+	plainServer := newFastPathHTTPServer(8090, grpc.NewServer())
+	require.NotNil(t, plainServer)
+	plainServer.Server.Addr = "127.0.0.1:0"
+	plainListen := buildFastPathHTTPListenFunc(plainServer, nil)
+	require.NotNil(t, plainListen)
+
+	plainLis, err := plainListen(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, plainLis.Addr().String())
+	require.NoError(t, plainLis.Close())
+
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pubKey, privKey)
+	require.NoError(t, err)
+
+	baseTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2"},
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privKey}},
+	}
+	tlsServer := newFastPathHTTPServer(8443, grpc.NewServer())
+	tlsServer.Server.Addr = "127.0.0.1:0"
+	tlsListen := buildFastPathHTTPListenFunc(tlsServer, baseTLS)
+	require.NotNil(t, tlsListen)
+
+	tlsLis, err := tlsListen(t.Context())
+	require.NoError(t, err)
+	defer tlsLis.Close()
+	// Base TLS config used by native HTTP/2 gRPC must not be mutated.
+	require.Equal(t, []string{"h2"}, baseTLS.NextProtos)
+
+	acceptDone := make(chan error, 1)
+	go func() {
+		srvConn, acceptErr := tlsLis.Accept()
+		if acceptErr != nil {
+			acceptDone <- acceptErr
+			return
+		}
+		defer srvConn.Close()
+		acceptDone <- srvConn.(*tls.Conn).HandshakeContext(t.Context())
+	}()
+
+	roots := x509.NewCertPool()
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots.AddCert(cert)
+	clientConn, err := tls.Dial("tcp", tlsLis.Addr().String(), &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: "localhost",
+		RootCAs:    roots,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "http/1.1", clientConn.ConnectionState().NegotiatedProtocol)
+	require.NoError(t, clientConn.Close())
+	require.NoError(t, <-acceptDone)
+}
+
+func TestFastPathServerLeadershipLossStopsTransportsBeforeSlowLabelCleanup(t *testing.T) {
+	lostCh := make(chan struct{})
+	var boundAddr atomic.Value
+	var admissionStopped atomic.Bool
+	labelReleaseStarted := make(chan struct{})
+	allowLabelReleaseFinish := make(chan struct{})
+
+	grpcSrv := grpc.NewServer()
+	fastpathv2.RegisterFastPathServiceServer(grpcSrv, panickingFastPathService{})
+
+	srv := &fastPathServer{
+		address:        "127.0.0.1:0",
+		leaderElection: true,
+		leadershipLost: lostCh,
+		grpcServer:     grpcSrv,
+		listenGRPC: func(ctx context.Context) (net.Listener, error) {
+			lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err == nil {
+				boundAddr.Store(lis.Addr().String())
+			}
+			return lis, err
+		},
+		stopAdmission: func() {
+			admissionStopped.Store(true)
+		},
+		beforeShutdown: func(context.Context) error {
+			close(labelReleaseStarted)
+			<-allowLabelReleaseFinish
+			return nil
+		},
+		fastDrainBudget:     25 * time.Millisecond,
+		gracefulStopTimeout: time.Second,
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() { startErrCh <- srv.Start(t.Context()) }()
+
+	require.Eventually(t, func() bool {
+		return boundAddr.Load() != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	addr := boundAddr.Load().(string)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	resp, err := fastpathv2.NewFastPathServiceClient(conn).GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "live"})
+	require.NoError(t, err)
+	require.Equal(t, "live", resp.GetName())
+	require.Equal(t, connectivity.Ready, conn.GetState())
+
+	// Trigger involuntary lease loss while beforeShutdown (API-server label
+	// cleanup) is blocked: listener closure and HTTP/2 GOAWAY must complete
+	// BEFORE beforeShutdown finishes.
+	close(lostCh)
+
+	select {
+	case <-labelReleaseStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for best-effort label release hook to start after transport shutdown")
+	}
+
+	require.True(t, admissionStopped.Load())
+	require.Eventually(t, func() bool {
+		return conn.GetState() != connectivity.Ready
+	}, 500*time.Millisecond, 10*time.Millisecond, "native transport must retire before slow API-server label cleanup completes")
+
+	dialConn, dialErr := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "tcp", addr)
+	if dialErr == nil {
+		_ = dialConn.Close()
+		t.Fatalf("expected listener %s to already be closed while label cleanup is still blocked", addr)
+	}
+
+	close(allowLabelReleaseFinish)
+	require.ErrorContains(t, <-startErrCh, "leader election renewal lost")
 }

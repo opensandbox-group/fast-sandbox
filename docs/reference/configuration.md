@@ -33,10 +33,16 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 | Flag | Default | Meaning |
 |---|---|---|
 | `--role` | `all` | `fastpath`, `controller`, or `all` |
+| `--leader-elect` | `true` (`controller`, `all`); `false` (`fastpath`) | Enable Kubernetes Lease leader election; in `--role=all`, gates both CRD reconcilers and FastPath (`fast-sandbox.io/leader=true`). Set `false` for out-of-cluster `--role=all` dev runs; rejected with `--role=fastpath` |
+| `--leader-elect-lease-duration` | `15s` | Whole-second duration (`>= 1s`) non-leader candidates wait before forcing leadership acquisition |
+| `--leader-elect-renew-deadline` | `10s` | Duration the acting leader retries refreshing leadership before stepping down |
+| `--leader-elect-retry-period` | `2s` | Interval between leader-elector action retries |
 | `--metrics-bind-address` | `:9091` | Prometheus endpoint |
 | `--health-probe-bind-address` | `:5758` | Health endpoint |
 | `--fastpath-bind-address` | `:9090` | FastPath gRPC listener |
 | `--fastpath-http-port` | `0` (disabled) | TCP port for the optional [gRPC-Web listener](api.md#grpc-web-over-http11) in the `fastpath` and `all` roles |
+| `--fastpath-max-connection-age` | `0` (disabled) | Maximum lifetime of a FastPath gRPC client connection before emitting HTTP/2 `GOAWAY` for connection rotation |
+| `--fastpath-max-connection-age-grace` | `20s` | Grace window after `--fastpath-max-connection-age` for in-flight RPCs to complete before closing the connection |
 | `--fastlet-port` | `5758` | Fastlet control port |
 | `--fastlet-heartbeat-interval` | `20s` | Jittered heartbeat base interval |
 | `--fastlet-heartbeat-timeout` | `5s` | One heartbeat timeout |
@@ -107,8 +113,9 @@ client's rate limiter (they must be set together, and `0` keeps the client-go
 default). Raising them speeds up the initial cache-sync LISTs on large
 clusters; watches are exempt from the limiter.
 
-Image, route-key, and cluster network settings can also be supplied by environment:
+Image, Pod-identity, route-key, and cluster network settings can also be supplied by environment:
 
+- `POD_NAME`, `POD_NAMESPACE`, `POD_UID` (via Downward API; `POD_NAME` and `POD_NAMESPACE` identify the Pod to label `fast-sandbox.io/leader=true` in `--role=all --leader-elect=true`, and `POD_UID` seeds placement tie-breaking);
 - `FASTLET_PROXY_IMAGE`;
 - `FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY`;
 - `FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY`;

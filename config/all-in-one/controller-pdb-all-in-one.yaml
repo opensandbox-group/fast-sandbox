@@ -4,7 +4,9 @@ metadata:
   name: fast-sandbox-controller
   namespace: fast-sandbox-system
 spec:
+  $patch: replace
+  maxUnavailable: 1
   selector:
     matchLabels:
+      control-plane: controller-manager
       app: fast-sandbox-controller
-      fast-sandbox.io/control-plane-role: all

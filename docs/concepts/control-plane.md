@@ -6,11 +6,11 @@ Fast Sandbox separates a multi-active Fast-Path from leader-elected Reconcilers.
 
 | Role | Leader election | Service membership | Main work |
 |---|---:|---:|---|
-| Fast-Path | No | Yes | Synchronous Create, lifecycle intent updates, diagnostics, endpoint resolution |
+| Fast-Path | No | Yes (all ready Pods) | Synchronous Create, lifecycle intent updates, diagnostics, endpoint resolution |
 | Reconciler | Yes | No | Sandbox and SandboxPool convergence, recovery, drain, status projection |
-| All-in-one | No | Development only | Both roles in one process |
+| All-in-one | Yes (default) | Active leader only (`fast-sandbox.io/leader=true`) | Both roles co-located in Active-Standby mode (`1`–`3` replicas; `--leader-elect=false` for out-of-cluster runs) |
 
-Every Fast-Path replica is active. Only the elected Controller replica runs Reconcilers.
+Every `--role=fastpath` replica is active. Only the elected `--role=controller` replica runs Reconcilers. In `--role=all` (`--leader-elect=true`), every replica keeps informer caches and Fastlet heartbeats warm so `/readyz` stays green for `RollingUpdate`, while only the elected Leader opens the Fast-Path listener, runs Reconcilers, and advertises `fast-sandbox.io/leader=true` for `Service/fast-sandbox-fastpath` routing.
 
 ## Imperative and declarative operations
 
@@ -119,5 +119,6 @@ Registries need not be perfectly synchronized. They produce candidates; Fastlet 
 | Fastlet explicitly rejects before side effects | Fast-Path may CAS to another Top-K candidate |
 | Controller leader is lost | Another Controller becomes leader; Fast-Path remains available |
 | A Fast-Path replica is lost | Other replicas continue serving through the Service |
+| Co-located (`--role=all`) leader is lost | Warm Standby wins the Lease, opens Fast-Path, clears stale leader labels, and advertises `fast-sandbox.io/leader=true` |
 
 The model relies on Kubernetes persistence and fenced idempotency, not a distributed execution lease.

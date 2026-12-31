@@ -5,9 +5,10 @@ metadata:
   namespace: fast-sandbox-system
 spec:
   podSelector:
-    matchLabels:
-      app: fast-sandbox-fastpath
-      fast-sandbox.io/control-plane-role: fastpath
+    matchExpressions:
+    - key: fast-sandbox.io/control-plane-role
+      operator: In
+      values: [fastpath, all]
   policyTypes: [Ingress]
   ingress:
   - from:
@@ -54,9 +55,10 @@ metadata:
   namespace: fast-sandbox-system
 spec:
   podSelector:
-    matchLabels:
-      app: fast-sandbox-controller
-      fast-sandbox.io/control-plane-role: controller
+    matchExpressions:
+    - key: fast-sandbox.io/control-plane-role
+      operator: In
+      values: [controller, all]
   policyTypes: [Ingress]
   ingress:
   - from:
@@ -85,7 +87,7 @@ spec:
         matchExpressions:
         - key: fast-sandbox.io/control-plane-role
           operator: In
-          values: [controller, fastpath]
+          values: [controller, fastpath, all]
     ports:
     - {protocol: TCP, port: 5758}
   - from:

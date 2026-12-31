@@ -7,11 +7,26 @@ metadata:
     fast-sandbox.io/control-plane-role: all
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   template:
     metadata:
       labels:
         fast-sandbox.io/control-plane-role: all
     spec:
+      terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: fast-sandbox-controller
       containers:
       - name: manager
         args:
@@ -20,6 +35,15 @@ spec:
         - --health-probe-bind-address=:5758
         - --fastpath-bind-address=:9090
         env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef: {fieldPath: metadata.namespace}
+        - name: POD_UID
+          valueFrom:
+            fieldRef: {fieldPath: metadata.uid}
         - name: FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY
           valueFrom:
             secretKeyRef: {name: fast-sandbox-route-keys, key: private-key}

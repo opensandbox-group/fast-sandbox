@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -61,10 +62,16 @@ func init() {
 
 func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wiring and role bootstrap; refactor tracked separately
 	var roleValue string
+	var leaderElectOverride optionalBoolFlag
+	var leaderElectLeaseDuration time.Duration
+	var leaderElectRenewDeadline time.Duration
+	var leaderElectRetryPeriod time.Duration
 	var metricsAddress string
 	var probeAddress string
 	var fastPathAddress string
 	var fastPathHTTPPort int
+	var fastPathMaxConnectionAge time.Duration
+	var fastPathMaxConnectionAgeGrace time.Duration
 	var fastPathAuthEnabled bool
 	var fastPathPolicy, fastPathCert, fastPathKey string
 	var fastletPort int
@@ -103,10 +110,16 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	defaultFastletProxyResources := reconciler.DefaultFastletProxyResources()
 
 	flag.StringVar(&roleValue, "role", "all", "Control-plane role: fastpath, controller, or all.")
+	flag.Var(&leaderElectOverride, "leader-elect", "Enable leader election (defaults to true for controller and all, false for fastpath; set false for out-of-cluster --role=all dev runs).")
+	flag.DurationVar(&leaderElectLeaseDuration, "leader-elect-lease-duration", defaultLeaderElectLeaseDuration, "Duration that non-leader candidates wait before forcing a leadership acquisition.")
+	flag.DurationVar(&leaderElectRenewDeadline, "leader-elect-renew-deadline", defaultLeaderElectRenewDeadline, "Duration that the acting leader retries refreshing leadership before stepping down.")
+	flag.DurationVar(&leaderElectRetryPeriod, "leader-elect-retry-period", defaultLeaderElectRetryPeriod, "Duration that LeaderElector clients wait between tries of actions.")
 	flag.StringVar(&metricsAddress, "metrics-bind-address", ":9091", "Metrics listen address.")
 	flag.StringVar(&probeAddress, "health-probe-bind-address", ":5758", "Health probe listen address.")
 	flag.StringVar(&fastPathAddress, "fastpath-bind-address", ":9090", "FastPath gRPC listen address.")
 	flag.IntVar(&fastPathHTTPPort, "fastpath-http-port", 0, "FastPath gRPC-Web port for HTTP/1.1 clients (0 disables this listener).")
+	flag.DurationVar(&fastPathMaxConnectionAge, "fastpath-max-connection-age", 0, "Maximum age of a FastPath gRPC client connection before sending GOAWAY (0 disables connection age rotation).")
+	flag.DurationVar(&fastPathMaxConnectionAgeGrace, "fastpath-max-connection-age-grace", defaultFastPathGracefulStopTimeout, "Additive grace period after --fastpath-max-connection-age for pending RPCs to complete before forcefully closing the connection.")
 	flag.BoolVar(&fastPathAuthEnabled, "fastpath-auth-enabled", false, "Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS).")
 	flag.StringVar(&fastPathPolicy, "fastpath-auth-policy-file", "", "Required FastPath caller policy JSON file when --fastpath-auth-enabled is true.")
 	flag.StringVar(&fastPathCert, "fastpath-tls-cert-file", "", "Required FastPath serving certificate PEM file when --fastpath-auth-enabled is true.")
@@ -151,6 +164,35 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	if err != nil {
 		klog.ErrorS(err, "Invalid control-plane role")
 		os.Exit(1)
+	}
+	leaderElect, err := resolveLeaderElection(role, leaderElectOverride)
+	if err != nil {
+		klog.ErrorS(err, "Invalid leader election configuration")
+		os.Exit(1)
+	}
+	if leaderElect {
+		if err := validateLeaderElectionTimings(leaderElectLeaseDuration, leaderElectRenewDeadline, leaderElectRetryPeriod); err != nil {
+			klog.ErrorS(err, "Invalid leader election timing configuration")
+			os.Exit(1)
+		}
+	}
+	fastPathKeepalive := fastPathKeepaliveConfig{
+		maxConnectionAge:      fastPathMaxConnectionAge,
+		maxConnectionAgeGrace: fastPathMaxConnectionAgeGrace,
+	}
+	if err := validateFastPathKeepalive(fastPathKeepalive); err != nil {
+		klog.ErrorS(err, "Invalid FastPath keepalive configuration")
+		os.Exit(1)
+	}
+	var leaderPod types.NamespacedName
+	if role == controlplane.RoleAll && leaderElect {
+		leaderPod, err = resolveLeaderPodIdentity(
+			os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"), os.Getenv("HOSTNAME"), inClusterNamespacePath,
+		)
+		if err != nil {
+			klog.ErrorS(err, "Resolve leader Pod identity")
+			os.Exit(1)
+		}
 	}
 	fastletProxyResources := mustParseFastletProxyResources(
 		role.RunsControllers(), defaultFastletProxyResources,
@@ -239,13 +281,39 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 
 	restConfig := ctrl.GetConfigOrDie()
 	applyKubeClientTuning(restConfig, kubeClientQPS, kubeClientBurst)
+	var leaseTracker *leadershipTracker
+	if role == controlplane.RoleAll && leaderElect {
+		leaseTracker, err = newTrackedLeaseResourceLock(
+			restConfig,
+			leaderPod.Namespace,
+			leaderElectionLeaseName,
+			leaderPod.Name,
+			leaderElectLeaseDuration,
+			leaderElectRenewDeadline,
+			leaderElectRetryPeriod,
+		)
+		if err != nil {
+			klog.ErrorS(err, "Create tracked leader election resource lock")
+			os.Exit(1)
+		}
+		defer leaseTracker.Close()
+	}
+	gracefulShutdownTimeout := defaultManagerGracefulShutdown
 	managerOptions := ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
 		HealthProbeBindAddress:        probeAddress,
-		LeaderElection:                role.LeaderElection(),
-		LeaderElectionID:              "fast-sandbox-reconciler.sandbox.fast.io",
+		GracefulShutdownTimeout:       &gracefulShutdownTimeout,
+		LeaderElection:                leaderElect,
+		LeaderElectionID:              leaderElectionLeaseName,
+		LeaderElectionNamespace:       leaderPod.Namespace,
 		LeaderElectionReleaseOnCancel: true,
+		LeaseDuration:                 &leaderElectLeaseDuration,
+		RenewDeadline:                 &leaderElectRenewDeadline,
+		RetryPeriod:                   &leaderElectRetryPeriod,
+	}
+	if leaseTracker != nil {
+		managerOptions.LeaderElectionResourceLockInterface = leaseTracker
 	}
 	if namespaces, scoped := cacheNamespaceConfigs(cacheNamespaceSet); scoped {
 		managerOptions.Cache = cache.Options{DefaultNamespaces: namespaces}
@@ -405,13 +473,16 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		os.Exit(1)
 	}
 
+	var fastPathRunnable *fastPathServer
 	if role.RunsFastPath() {
-		listener, err := net.Listen("tcp", fastPathAddress)
-		if err != nil {
-			klog.ErrorS(err, "Listen for FastPath", "address", fastPathAddress)
+		if _, _, splitErr := net.SplitHostPort(fastPathAddress); splitErr != nil {
+			klog.ErrorS(splitErr, "Invalid FastPath bind address", "address", fastPathAddress)
 			os.Exit(1)
 		}
-		defer listener.Close()
+		if fastPathHTTPPort < 0 || fastPathHTTPPort > 65535 {
+			klog.ErrorS(nil, "Invalid FastPath HTTP port", "port", fastPathHTTPPort)
+			os.Exit(1)
+		}
 		var tlsConfig *tls.Config
 		var callerAuth *fastpath.CallerAuthenticator
 		if fastPathAuthEnabled {
@@ -433,41 +504,46 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		} else {
 			klog.InfoS("FastPath caller authentication disabled; serving legacy plaintext gRPC")
 		}
-		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth)
-		fastpathv2.RegisterFastPathServiceServer(grpcServer, &fastpath.Server{
+		var serverAdmitting atomic.Bool
+		admitRPC := func() bool {
+			if !serverAdmitting.Load() {
+				return false
+			}
+			if leaseTracker != nil {
+				return leaseTracker.AdmitRPC()
+			}
+			return true
+		}
+		fastPathHandler := &fastpath.Server{
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
 			Retention:          retentionConfig,
 			ManifestDeleter:    snapshotManifestDeleter,
 			VolumeClaimTracker: volumeClaimTracker,
-		})
-		httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer)
-		if httpServer != nil {
-			var httpListener net.Listener
-			if tlsConfig != nil {
-				httpTLS := tlsConfig.Clone()
-				httpTLS.NextProtos = []string{"http/1.1"}
-				httpListener, err = tls.Listen("tcp", httpServer.Server.Addr, httpTLS)
-				if err != nil {
-					klog.ErrorS(err, "Listen for FastPath HTTPS")
-					os.Exit(1)
-				}
-			} else {
-				httpListener, err = net.Listen("tcp", httpServer.Server.Addr)
-				if err != nil {
-					klog.ErrorS(err, "Listen for FastPath HTTP")
-					os.Exit(1)
-				}
-			}
-			defer httpListener.Close()
-			httpServer.Listener = httpListener
 		}
-		if err := manager.Add(&fastPathServer{
-			address:      fastPathAddress,
-			grpcServer:   grpcServer,
-			grpcListener: listener,
-			httpServer:   httpServer,
+		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth, fastPathKeepalive, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(grpcServer, fastPathHandler)
+
+		var webGRPCServer *grpc.Server
+		if fastPathHTTPPort > 0 {
+			// Give gRPC-Web its own grpc.Server wrapper over the shared handler so
+			// native GracefulStop can emit HTTP/2 GOAWAY immediately on handoff
+			// without colliding with active gRPC-Web ServeHTTP transports.
+			webGRPCServer = newFastPathGRPCServer(nil, callerAuth, fastPathKeepaliveConfig{}, admitRPC)
+			fastpathv2.RegisterFastPathServiceServer(webGRPCServer, fastPathHandler)
+		}
+		httpServer := newFastPathHTTPServer(fastPathHTTPPort, webGRPCServer)
+		fastPathRunnable = &fastPathServer{
+			address:        fastPathAddress,
+			leaderElection: role == controlplane.RoleAll && leaderElect,
+			grpcServer:     grpcServer,
+			webGRPCServer:  webGRPCServer,
+			listenGRPC: func(ctx context.Context) (net.Listener, error) {
+				return (&net.ListenConfig{}).Listen(ctx, "tcp", fastPathAddress)
+			},
+			httpServer: httpServer,
+			listenHTTP: buildFastPathHTTPListenFunc(httpServer, tlsConfig),
 			beforeServe: func(ctx context.Context) error {
 				if !manager.GetCache().WaitForCacheSync(ctx) {
 					if err := ctx.Err(); err != nil {
@@ -475,10 +551,48 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 					}
 					return errors.New("informer cache stopped before synchronization completed")
 				}
-				return volumeClaimTracker.Hydrate(ctx, manager.GetCache())
+				if hydrateErr := volumeClaimTracker.Hydrate(ctx, manager.GetCache()); hydrateErr != nil {
+					return hydrateErr
+				}
+				serverAdmitting.Store(true)
+				if leaseTracker != nil {
+					leaseTracker.SetServing(true)
+				}
+				return nil
+			},
+			stopAdmission: func() {
+				serverAdmitting.Store(false)
 			},
 			gracefulStopTimeout: defaultFastPathGracefulStopTimeout,
-		}); err != nil {
+		}
+		if role == controlplane.RoleAll && leaderElect {
+			labeler := &leaderPodLabeler{
+				client:       durableClient,
+				self:         leaderPod,
+				syncInterval: defaultLeaderLabelSyncInterval,
+				leaseKey: types.NamespacedName{
+					Namespace: leaderPod.Namespace,
+					Name:      leaderElectionLeaseName,
+				},
+				tracker: leaseTracker,
+			}
+			fastPathRunnable.leadershipLost = leaseTracker.Lost()
+			fastPathRunnable.onServing = func(ctx context.Context) error {
+				if claimErr := labeler.Claim(ctx); claimErr != nil {
+					serverAdmitting.Store(false)
+					leaseTracker.SetServing(false)
+					return claimErr
+				}
+				return nil
+			}
+			fastPathRunnable.maintainWhileServing = labeler.Maintain
+			fastPathRunnable.stopAdmission = func() {
+				serverAdmitting.Store(false)
+				leaseTracker.SetServing(false)
+			}
+			fastPathRunnable.beforeShutdown = labeler.Release
+		}
+		if err := manager.Add(fastPathRunnable); err != nil {
 			klog.ErrorS(err, "Register FastPath server")
 			os.Exit(1)
 		}
@@ -487,9 +601,34 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	go func() {
 		klog.ErrorS(http.ListenAndServe("localhost:6060", nil), "pprof server exited")
 	}()
-	klog.InfoS("starting control plane", "role", role, "leaderElection", role.LeaderElection())
-	if err := manager.Start(runContext); err != nil {
-		klog.ErrorS(err, "Control-plane manager exited")
+	klog.InfoS("starting control plane", "role", role, "leaderElection", leaderElect)
+	managerErr := manager.Start(runContext)
+	if fastPathRunnable != nil {
+		var stopVolumePoll context.CancelFunc
+		var volumePollDone chan struct{}
+		if volumeClaimTracker != nil && fastPathRunnable.HasPendingDrain() {
+			pollCtx, cancelPoll := context.WithCancel(context.Background())
+			stopVolumePoll = cancelPoll
+			volumePollDone = make(chan struct{})
+			go func() {
+				defer close(volumePollDone)
+				volumeClaimTracker.PollReleasing(pollCtx, durableClient, 0)
+			}()
+		}
+		drainErr := fastPathRunnable.WaitForDrain()
+		if stopVolumePoll != nil {
+			stopVolumePoll()
+			<-volumePollDone
+		}
+		if drainErr != nil {
+			klog.ErrorS(drainErr, "FastPath server drain failed")
+			if managerErr == nil {
+				managerErr = drainErr
+			}
+		}
+	}
+	if managerErr != nil {
+		klog.ErrorS(managerErr, "Control-plane manager exited")
 		os.Exit(1)
 	}
 }

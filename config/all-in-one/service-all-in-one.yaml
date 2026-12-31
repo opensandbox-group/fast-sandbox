@@ -7,3 +7,4 @@ spec:
   selector:
     app: fast-sandbox-controller
     fast-sandbox.io/control-plane-role: all
+    fast-sandbox.io/leader: "true"

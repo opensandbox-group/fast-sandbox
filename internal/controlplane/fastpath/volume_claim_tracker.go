@@ -33,6 +33,7 @@ const (
 	defaultAmbiguousPollInterval = 250 * time.Millisecond
 	maxAmbiguousPollInterval     = 2 * time.Second
 	maxReleasedUIDTombstones     = 4096
+	defaultReleasingPollInterval = 100 * time.Millisecond
 )
 
 type claimKey struct {
@@ -212,6 +213,78 @@ func (t *VolumeClaimTracker) Hydrate(ctx context.Context, reader client.Reader) 
 		t.SyncSandbox(&list.Items[index])
 	}
 	return nil
+}
+
+type releasingHolderRef struct {
+	namespace   string
+	sandboxName string
+	uid         types.UID
+}
+
+// RefreshReleasing queries reader directly for any Sandbox currently tracked in
+// Releasing state and updates or releases its claims. Used during post-handoff
+// detached RPC draining after the controller-runtime Sandbox informer has
+// stopped so an in-flight Reserve wait still observes finalizer removal by the
+// newly promoted leader.
+func (t *VolumeClaimTracker) RefreshReleasing(ctx context.Context, reader client.Reader) {
+	if t == nil || reader == nil {
+		return
+	}
+	t.mu.Lock()
+	var targets []releasingHolderRef
+	seen := make(map[types.UID]struct{})
+	for _, entry := range t.claims {
+		for uid, rel := range entry.releasing {
+			if _, ok := seen[uid]; ok {
+				continue
+			}
+			seen[uid] = struct{}{}
+			targets = append(targets, releasingHolderRef{
+				namespace:   rel.namespace,
+				sandboxName: rel.sandboxName,
+				uid:         uid,
+			})
+		}
+	}
+	t.mu.Unlock()
+
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		var live apiv1alpha2.Sandbox
+		err := reader.Get(ctx, types.NamespacedName{Namespace: target.namespace, Name: target.sandboxName}, &live)
+		switch {
+		case apierrors.IsNotFound(err):
+			t.Release(target.namespace, target.sandboxName, target.uid)
+		case err == nil:
+			if live.UID != target.uid {
+				t.Release(target.namespace, target.sandboxName, target.uid)
+			}
+			t.SyncSandbox(&live)
+		}
+	}
+}
+
+// PollReleasing periodically runs RefreshReleasing until ctx is cancelled.
+func (t *VolumeClaimTracker) PollReleasing(ctx context.Context, reader client.Reader, interval time.Duration) {
+	if t == nil || reader == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = defaultReleasingPollInterval
+	}
+	t.RefreshReleasing(ctx, reader)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			t.RefreshReleasing(ctx, reader)
+		}
+	}
 }
 
 // RegisterInformer subscribes the tracker to Sandbox Informer events so claim
