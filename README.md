@@ -228,23 +228,18 @@ Fast Sandbox also supports `container`, `gvisor`, `kata-qemu`, `kata-clh`,
 Firecracker integration and has a different startup path from `firecracker`.
 See [Runtime support](docs/reference/runtime-support.md) for profile details.
 
-OverlayBD on-demand loading currently uses the host-side
-[`fsb-vm` path](docs/guides/fsb-vm-user-guide.en.md). The OpenSandbox/Kubernetes
-integration uses fully cached native snapshot artifacts.
+Both native object-store (`output.format: native`, S3 + XFS reflink) and OverlayBD + ublk OCI (`output.format: overlaybd`, `output.publish: oci://...`) templates, pause/resume checkpoints, and live snapshots (`Full` and `RootfsOnly`) are supported in Kubernetes on `firecracker` Pools (see [OverlayBD OCI quick start](docs/guides/overlaybd-oci-sandboxes.md) and the standalone [`fsb-vm` CLI guide](docs/guides/fsb-vm-user-guide.en.md)).
 
 - The CRD and Fast-Path API version is `v1alpha2` and is still alpha.
 - Kubernetes compatibility floor is v1.22+: CRDs intentionally ship without CEL
   (`x-kubernetes-validations`) so older API servers (< 1.25) can load them;
   cross-field and immutability rules are enforced in Go by Fast-Path and the
   controllers rather than API-server CEL.
-- Firecracker requires compatible KVM hosts and snapshot artifacts; the direct
-  runtime requires an XFS state directory with reflink support.
-- Firecracker Sandboxes consume published snapshots. Prepare an OCI image with
-  `SandboxTemplate` before using it on this runtime.
-- Pause/resume and live snapshots are implemented by the Firecracker runtime;
-  cross-host restore requires snapshot-compatible hosts.
+- Firecracker requires compatible KVM hosts and snapshot artifacts; native S3 artifacts require an XFS state directory with reflink support, while OCI/OverlayBD nodes (`FAST_SANDBOX_OCI_ENABLED=true`) use `ublk` on-demand block loading without requiring XFS reflink.
+- Firecracker Sandboxes consume published templates or snapshots (`SandboxTemplate` or `SandboxSnapshot`).
+- Pause/resume, live snapshots (`Full` and `RootfsOnly`), and per-Sandbox volume attachments (`spec.volumes`) are implemented by the direct Firecracker runtime; cross-host `Full` restore requires snapshot-compatible hosts.
 - Fastlet Pod loss destroys its live instances. Automatic recreation creates a
-  new generation. Persistent storage and live migration are outside the scope.
+  new generation. Live migration is outside the scope.
 
 ## Documentation
 

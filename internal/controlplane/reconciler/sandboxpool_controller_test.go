@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/yaml"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -408,7 +410,7 @@ func TestPoolDemandSyntheticRegistry(t *testing.T) {
 			status := fastletapi.SandboxStatus{SandboxID: "sandbox-a", InstanceGeneration: 2, AssignmentAttempt: 3, AcceptedGeneration: 7}
 			serving.SandboxStatuses = map[string]fastletapi.SandboxStatus{status.SandboxID: status}
 			seedControllerRegistry(t, registry, serving)
-			require.True(t, registry.ReserveLocal(serving.ID, defaultSandboxDemandForTest(pool)))
+			require.True(t, registry.ReserveLocal(serving.ID, serving.PodUID, defaultSandboxDemandForTest(pool)))
 			otherNamespace := serving
 			otherNamespace.Namespace = "default"
 			if namespace == "default" {
@@ -1384,6 +1386,32 @@ func TestPoolSummarySeparatesFastletsResourcesAndSandboxes(t *testing.T) {
 	}
 	summary := summarizePoolSandboxes(sandboxes, "pool-a")
 	require.Equal(t, &apiv1alpha2.SandboxPoolSandboxSummary{Total: 5, Pending: 1, Running: 1, Paused: 1, Terminating: 1, Failed: 1}, summary)
+}
+
+func TestPoolSummaryExcludesDrainingPodBeforeRegistryUpdate(t *testing.T) {
+	now := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pods := []corev1.Pod{
+		*fastletPod("serving", "uid-serving", "10.0.0.1"),
+		*fastletPod("draining", "uid-draining", "10.0.0.2"),
+	}
+	registry := placement.NewInMemoryRegistry()
+	for i := range pods {
+		pod := &pods[i]
+		pod.Annotations = map[string]string{fastletsettings.CommitmentCapacityAnnotation: `{"cpu":"4","memory":"8Gi"}`}
+		seedControllerRegistry(t, registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 1, fastletapi.AdmissionStateOpen, now))
+	}
+	observed := resourceFastletsForPoolChildren(registry, pool, pods)
+	pods[1].Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+
+	fastlets, resources := summarizePoolFastlets(pool, pods, 2, 2, 0, 2, observed, nil, now)
+	require.Equal(t, int32(1), fastlets.Draining)
+	require.Equal(t, "8", resources.Capacity.CPU.String())
+	require.Equal(t, "16Gi", resources.Capacity.Memory.String())
+	require.Equal(t, "2", resources.Committed.CPU.String())
+	require.Equal(t, "4Gi", resources.Committed.Memory.String())
+	require.Equal(t, "3", resources.Free.CPU.String())
+	require.Equal(t, "6Gi", resources.Free.Memory.String())
 }
 
 func TestPoolStructuredSummaryUpdatesAtLowFrequency(t *testing.T) {
@@ -3248,6 +3276,15 @@ func (r *warmImageStatusRegistry) GetAllFastlets() []placement.FastletInfo {
 	return r.fastlets
 }
 
+func (r *warmImageStatusRegistry) GetFastletByID(id placement.FastletID) (placement.FastletInfo, bool) {
+	for _, info := range r.fastlets {
+		if placement.NewFastletID(info.Namespace, info.PodName) == id {
+			return info, true
+		}
+	}
+	return placement.FastletInfo{}, false
+}
+
 func TestPoolWarmImageFailuresConvergeRegardlessOfFastletOrder(t *testing.T) {
 	pool := &apiv1alpha2.SandboxPool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default", Generation: 1},
@@ -4372,4 +4409,157 @@ func TestConstructPodForwardsOTELEnvToFastletProxy(t *testing.T) {
 	require.NotNil(t, headersEnv.ValueFrom.SecretKeyRef)
 	require.Equal(t, "otel-auth", headersEnv.ValueFrom.SecretKeyRef.Name)
 	require.Equal(t, "headers", headersEnv.ValueFrom.SecretKeyRef.Key)
+}
+
+func (r *SandboxPoolReconciler) constructPod(pool *apiv1alpha2.SandboxPool, profile runtimecatalog.RuntimeProfile) (*corev1.Pod, error) {
+	plan, err := runtimeenv.ResolveDefault(r.Catalog, profile.Name)
+	if err != nil {
+		return nil, err
+	}
+	return r.constructPodWithRuntimePlan(pool, plan)
+}
+
+func (r *SandboxPoolReconciler) constructPodWithRuntimePlan(pool *apiv1alpha2.SandboxPool, runtimePlan runtimeenv.ResolvedRuntimePlan) (*corev1.Pod, error) {
+	if err := pool.Spec.ValidateActionHandlers(); err != nil {
+		return nil, err
+	}
+	profile := runtimePlan.Profile
+	sandboxResources := pool.Spec.SandboxResources
+	if err := apiv1alpha2.ValidateSandboxResourceProfile(sandboxResources); err != nil {
+		return nil, err
+	}
+	resolvedResources, err := compileFastletResources(pool, profile.Deployment.Overhead)
+	if err != nil {
+		return nil, err
+	}
+	r.applyResourceAwareFeatureGates(&resolvedResources)
+	fastletProxyResources, err := r.resolvedFastletProxyResources()
+	if err != nil {
+		return nil, err
+	}
+	settings, err := buildFastletSettingsFromResolved(pool, resolvedResources, fastletProxyResources)
+	if err != nil {
+		return nil, err
+	}
+	return r.constructPodWithResolvedResources(context.Background(), pool, runtimePlan, resolvedResources, settings, fastletProxyResources)
+}
+
+func (r *SandboxPoolReconciler) resolveRuntimeProfile(pool *apiv1alpha2.SandboxPool) (runtimecatalog.RuntimeProfile, error) {
+	if err := pool.Spec.ValidateRuntime(); err != nil {
+		return runtimecatalog.RuntimeProfile{}, err
+	}
+	catalog := r.Catalog
+	if catalog == nil {
+		catalog = runtimecatalog.Builtin()
+	}
+	return catalog.Resolve(pool.Spec.Runtime)
+}
+
+func buildFastletSettings(pool *apiv1alpha2.SandboxPool, profile runtimecatalog.RuntimeProfile) (fastletsettings.Bundle, error) {
+	resolved, err := compileFastletResources(pool, profile.Deployment.Overhead)
+	if err != nil {
+		return fastletsettings.Bundle{}, err
+	}
+	return buildFastletSettingsFromResolved(pool, resolved, DefaultFastletProxyResources())
+}
+
+type countingPoolRegistry struct {
+	placement.FastletRegistry
+	getAllCalls atomic.Int32
+}
+
+func (r *countingPoolRegistry) GetAllFastlets() []placement.FastletInfo {
+	r.getAllCalls.Add(1)
+	return r.FastletRegistry.GetAllFastlets()
+}
+
+func TestPoolWatchSecretPredicateIgnoresCompiledRegistryAndServiceAccountTokens(t *testing.T) {
+	pred := poolWatchSecretPredicate()
+	compiled := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "pool-a-registry",
+			Labels: map[string]string{"fast-sandbox.io/registry-config": "compiled"},
+		},
+		Type: corev1.SecretTypeOpaque,
+	}
+	saToken := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-token"},
+		Type:       corev1.SecretTypeServiceAccountToken,
+	}
+	userAuth := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "registry-creds"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+	}
+
+	require.False(t, pred.Create(event.CreateEvent{Object: compiled}))
+	require.False(t, pred.Update(event.UpdateEvent{ObjectOld: compiled, ObjectNew: compiled}))
+	require.True(t, pred.Delete(event.DeleteEvent{Object: compiled}), "external deletion of compiled registry Secret must trigger Pool self-healing")
+
+	require.False(t, pred.Create(event.CreateEvent{Object: saToken}))
+	require.False(t, pred.Update(event.UpdateEvent{ObjectOld: saToken, ObjectNew: saToken}))
+	require.False(t, pred.Delete(event.DeleteEvent{Object: saToken}))
+
+	require.True(t, pred.Create(event.CreateEvent{Object: userAuth}))
+	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: userAuth, ObjectNew: userAuth}))
+	require.True(t, pred.Delete(event.DeleteEvent{Object: userAuth}))
+}
+
+func TestSandboxPoolReconcileCallsGetAllFastletsAtMostOnce(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	pool := &apiv1alpha2.SandboxPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default", UID: "pool-uid", Generation: 1},
+		Spec: apiv1alpha2.SandboxPoolSpec{
+			Runtime:            apiv1alpha2.RuntimeContainer,
+			MaxSandboxesPerPod: 5,
+			Capacity:           apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 3},
+			WarmImages:         []string{"alpine:latest"},
+			SandboxResources: apiv1alpha2.NewLegacySandboxResourceProfile(
+				resource.MustParse("1"), resource.MustParse("1Gi"), 256,
+			),
+			FastletTemplate: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "fastlet", Image: "fastlet:dev"}},
+				},
+			},
+		},
+	}
+	baseRegistry := placement.NewInMemoryRegistry()
+	countingReg := &countingPoolRegistry{FastletRegistry: baseRegistry}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.SandboxPool{}).WithObjects(pool).Build()
+	reconciler := &SandboxPoolReconciler{
+		Client:               k8sClient,
+		Scheme:               scheme,
+		Registry:             countingReg,
+		Catalog:              runtimecatalog.Builtin(),
+		FastletProxyImage:    "fastlet-proxy:test",
+		RouteVerifyPublicKey: "test-public-key",
+	}
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "pool-a"}})
+	require.NoError(t, err)
+	require.LessOrEqual(t, countingReg.getAllCalls.Load(), int32(1))
+}
+
+func (r *SandboxPoolReconciler) calculatePoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, sandboxes []apiv1alpha2.Sandbox) (poolDemand, error) {
+	return r.calculatePoolDemandWithFastlets(ctx, pool, pods, sandboxes, resourceFastletsForPoolChildren(r.Registry, pool, pods))
+}
+
+func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
+	pool *apiv1alpha2.SandboxPool,
+	pods []corev1.Pod,
+) []apiv1alpha2.WarmImageStatus {
+	return aggregateWarmImageStatusFromFastlets(pool, pods, resourceFastletsForPoolChildren(r.Registry, pool, pods))
+}
+
+func (r *SandboxPoolReconciler) fastletUtilizationCounts(
+	pool *apiv1alpha2.SandboxPool,
+	pods []corev1.Pod,
+) (idle int32, busy int32) {
+	return fastletUtilizationCountsFromFastlets(pods, resourceFastletsForPoolChildren(r.Registry, pool, pods))
+}
+
+func (r *SandboxPoolReconciler) runtimeCapabilityCondition(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (metav1.Condition, int32) {
+	return r.runtimeCapabilityConditionFromFastlets(pool, resourceFastletsForPoolChildren(r.Registry, pool, pods))
 }

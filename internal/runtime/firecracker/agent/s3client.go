@@ -36,7 +36,7 @@ func (e *httpError) Error() string {
 	if len(body) > 200 {
 		body = body[:200] + "..."
 	}
-	return fmt.Sprintf("S3 GET failed with status %d: %s", e.StatusCode, body)
+	return fmt.Sprintf("S3 request failed with status %d: %s", e.StatusCode, body)
 }
 
 const (
@@ -173,7 +173,7 @@ func (c *s3Client) put(ctx context.Context, storeKey string, size int64, open fu
 		if openErr != nil {
 			return openErr
 		}
-		err := c.putOnce(ctx, urlString, key, body, size, attempt+1)
+		err := c.putOnce(ctx, urlString, body, size, attempt+1)
 		_ = body.Close()
 		if err == nil {
 			if attempt > 0 {
@@ -194,7 +194,7 @@ func (c *s3Client) put(ctx context.Context, storeKey string, size int64, open fu
 // putOnce performs a single signed PUT. The payload is signed as
 // UNSIGNED-PAYLOAD so multi-GiB artifacts stream from disk without a second
 // read for the content hash; Content-Length still carries the exact size.
-func (c *s3Client) putOnce(ctx context.Context, urlString, key string, body io.Reader, size int64, attempt int) (resultErr error) {
+func (c *s3Client) putOnce(ctx context.Context, urlString string, body io.Reader, size int64, attempt int) (resultErr error) {
 	ctx, span := observability.StartClient(ctx, "s3.put",
 		attribute.String("http.request.method", http.MethodPut),
 		attribute.String("fast_sandbox.s3_bucket", c.bucket),
@@ -216,9 +216,6 @@ func (c *s3Client) putOnce(ctx context.Context, urlString, key string, body io.R
 	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if response.StatusCode == http.StatusNotFound {
-			return fmt.Errorf("%w: %s", ErrObjectNotFound, key)
-		}
 		return &httpError{StatusCode: response.StatusCode, Body: string(payload)}
 	}
 	// Drain the (small) success body so the connection can be reused.

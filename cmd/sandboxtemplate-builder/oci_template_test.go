@@ -75,6 +75,22 @@ func TestOCIBuildPCIOptIn(t *testing.T) {
 	}
 }
 
+func TestPrepareFSBVMBuildArgsDefaultsEmptyRootfsSizeTo30Gi(t *testing.T) {
+	for _, rawSize := range []string{"", "   "} {
+		spec := apiv1alpha2.SandboxTemplateSpec{
+			Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "512Mi"},
+			Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: rawSize, Publish: "oci://example.test/template"},
+		}
+		dir := t.TempDir()
+		args, err := prepareFSBVMBuildArgs(spec, dir, "/vmlinux-6.1", "source", "", dir, "", nil, builderRegistryPolicy{})
+		require.NoError(t, err)
+		idx := slices.Index(args, "--disk-size-gb")
+		require.GreaterOrEqual(t, idx, 0)
+		require.Greater(t, len(args), idx+1)
+		require.Equal(t, "30", args[idx+1])
+	}
+}
+
 func TestOCIBuildUsesRemoteSourceWithoutDownloadingSourceLayers(t *testing.T) {
 	for _, test := range []struct {
 		private bool

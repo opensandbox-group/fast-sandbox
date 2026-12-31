@@ -149,6 +149,9 @@ func (r *BackendRuntime) deleteContainerdSandbox(ctx context.Context, sandboxID 
 			return fmt.Errorf("remove Sandbox cgroup: %w", err)
 		}
 	}
+	if err := r.closeAndRemoveSandboxLog(sandboxID); err != nil {
+		return err
+	}
 	return nil
 }
 

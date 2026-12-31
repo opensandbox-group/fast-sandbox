@@ -107,4 +107,6 @@ func TestBuildBootAndErrorWrapping(t *testing.T) {
 	require.ErrorContains(t, WrapBuildOpError("/balloon", baseErr), "configure free-page reporting")
 	require.ErrorContains(t, WrapBuildOpError("/entropy", baseErr), "attach entropy device")
 	require.ErrorContains(t, WrapBuildOpError("/drives/rootfs", baseErr), "attach rootfs drive")
+	require.ErrorContains(t, WrapBuildOpError("/network-interfaces/eth0", baseErr), "attach network interface")
+	require.ErrorContains(t, WrapBuildOpError("/vsock", baseErr), "attach vsock device")
 }

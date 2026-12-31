@@ -386,16 +386,6 @@ func validatePoolRegistrySecret(pool *apiv1alpha2.SandboxPool, secret *corev1.Se
 	return nil
 }
 
-// CheckActiveConsumers fails closed with SnapshotManifestInUseError if any
-// existing Sandbox (including deleting Sandboxes until finalizer removal) or
-// non-terminal SandboxSnapshot in the namespace still depends on manifestRef.
-// It checks the indexed informer cache first and performs a linearizable
-// DurableReader pass right before deletion when the cache reports zero
-// consumers.
-func (d *SnapshotManifestDeleter) CheckActiveConsumers(ctx context.Context, namespace, manifestRef, excludeSnapshotName string) error {
-	return d.checkActiveConsumersWithID(ctx, namespace, manifestRef, "", excludeSnapshotName)
-}
-
 func (d *SnapshotManifestDeleter) checkActiveConsumersWithID(ctx context.Context, namespace, manifestRef, snapshotID, excludeSnapshotName string) error {
 	manifestRef = CanonicalOCIReference(manifestRef)
 	if !strings.HasPrefix(manifestRef, ocitemplate.Prefix) {

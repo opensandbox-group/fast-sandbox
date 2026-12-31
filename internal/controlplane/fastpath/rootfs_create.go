@@ -27,7 +27,8 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		return nil, status.Error(codes.InvalidArgument, "create is required")
 	}
 	req := proto.Clone(in.Create).(*pb.CreateSandboxRequest)
-	if err := s.validateCreateRequest(req); err != nil {
+	parsed, err := s.parseCreateRequest(req)
+	if err != nil {
 		return nil, err
 	}
 	ns := req.Namespace
@@ -48,9 +49,26 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		if pinned == "" || prior.Spec.Resources == nil || !strings.HasSuffix(prior.Annotations[assignment.AnnotationCreateSpecHash], ":"+intentHash) {
 			return nil, status.Error(codes.AlreadyExists, "request ID belongs to a different create intent")
 		}
+		hint := createAffinityHint{resolved: true}
+		pinnedAffinity, affinityErr := assignment.PlacementAffinityFromAnnotation(&prior)
+		if affinityErr != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "invalid placement affinity on existing Sandbox: %v", affinityErr)
+		}
+		if pinnedAffinity != nil && pinnedAffinity.Mode == assignment.PlacementAffinityModeRequired {
+			hint.affinity = placement.FastletAffinity{
+				Mode:        placement.AffinityRequired,
+				FastletName: pinnedAffinity.FastletName,
+				PodUID:      pinnedAffinity.FastletPodUID,
+			}
+			hint.sourceSnapshotName = pinnedAffinity.SourceSnapshotName
+		} else if existingAssignment, assignErr := assignment.AssignmentFromAnnotation(&prior); assignErr == nil && existingAssignment == nil {
+			if _, _, sourceHint, resolveErr := s.resolveRootfsSource(ctx, req, in); resolveErr == nil {
+				hint = sourceHint
+			}
+		}
 		limits := prior.Spec.Resources.Limits
 		req.Resources = &pb.SandboxResourceRequirements{Limits: &pb.ComputeResourceProfile{Cpu: limits.CPU.String(), Memory: limits.Memory.String()}}
-		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID, createAffinityHint{resolved: true})
+		return s.createSandbox(ctx, req, parsed, pinned, intentHash, prior.UID, hint)
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
@@ -82,7 +100,7 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 	limits.Limits.Cpu = resources.Limits.CPU.String()
 	limits.Limits.Memory = resources.Limits.Memory.String()
 	req.Resources = limits
-	return s.createSandbox(ctx, req, sum, intentHash, "", affinityHint)
+	return s.createSandbox(ctx, req, parsed, sum, intentHash, "", affinityHint)
 }
 
 func canonicalRootfsCreateIntent(req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (*pb.CreateRootfsSandboxRequest, error) {

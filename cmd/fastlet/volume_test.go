@@ -485,3 +485,54 @@ func TestRunVolumeBackendAsksNodeJanitorToReconcileLeaseConflicts(t *testing.T) 
 	}))
 	assert.Equal(t, nodecleanup.ReconcileVolumeRequest{Namespace: "team-a", ClaimName: "workspace"}, <-received)
 }
+
+func TestAutoVolumeBackendCallerCancelDoesNotPoisonSingleFlight(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var openCalls atomic.Int32
+
+	backend := newDeferredAutoVolumeBackend(
+		volumefactory.BackendConfig{Driver: volumecontract.DriverKindAuto, MountPath: t.TempDir()},
+		func(_ context.Context, _ volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+			openCalls.Add(1)
+			close(started)
+			<-release
+			drv := drivertest.NewFakeBlockDriver(nil)
+			return drv.Assembled(), volumecontract.CapabilityReport{
+				Driver: volumecatalog.DriverKindJuiceFS,
+				State:  volumecontract.CapabilityReady,
+				Reason: "Ready",
+			}, nil
+		},
+		time.Second,
+	)
+	t.Cleanup(func() { _ = backend.Close() })
+
+	caller1Ctx, cancelCaller1 := context.WithCancel(context.Background())
+	caller1Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller1Done <- backend.Probe(caller1Ctx)
+	}()
+	<-started
+
+	caller2Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller2Done <- backend.Probe(context.Background())
+	}()
+
+	cancelCaller1()
+	rep1 := <-caller1Done
+	assert.Equal(t, volumecontract.CapabilityDegraded, rep1.State)
+	assert.NotEqual(t, reasonVolumeAutoResolveTimedOut, rep1.Reason)
+
+	caller3Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller3Done <- backend.Probe(context.Background())
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+
+	assert.Equal(t, volumecontract.CapabilityReady, (<-caller2Done).State)
+	assert.Equal(t, volumecontract.CapabilityReady, (<-caller3Done).State)
+	assert.Equal(t, int32(1), openCalls.Load())
+}

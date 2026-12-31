@@ -662,7 +662,7 @@ func guestIPLabel(slot *fastletnetwork.Slot) string {
 	if slot.GuestIP != "" {
 		return slot.GuestIP
 	}
-	if ip, err := fastletnetwork.GuestVMIP(slot); err == nil {
+	if ip, err := fastletnetwork.BakedGuestIP(slot); err == nil {
 		return ip
 	}
 	return "?"

@@ -49,6 +49,20 @@ jobs:
       - name: Run unit tests with race detector
         run: make test SCOPE=race
 
+  python-sdk-test:
+    name: Python SDK unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python SDK
+        run: pip install "./sdk/python[dev]"
+      - name: Run Python SDK tests
+        run: make test SCOPE=python
+
   generated-code:
     name: Generated code up to date
     runs-on: ubuntu-latest

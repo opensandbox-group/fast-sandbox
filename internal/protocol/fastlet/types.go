@@ -233,6 +233,12 @@ const (
 type RuntimeObservation struct {
 	State   RuntimeState `json:"state"`
 	Message string       `json:"message,omitempty"`
+	// CheckpointPreserved is true when a checkpoint resume failed strictly
+	// before guest vCPUs thawed and local/volume state rolled back cleanly
+	// (e.g. cold-resume pre-launch VAULT_IMPORT failure), allowing the control
+	// plane to return the Sandbox to Paused/Publishing with its checkpoint
+	// intact for retry.
+	CheckpointPreserved bool `json:"checkpointPreserved,omitempty"`
 }
 
 type DataPlaneObservation struct {
@@ -593,6 +599,10 @@ type DeleteSandboxRequest struct {
 	// completes asynchronously in the background. Older Fastlets ignore this
 	// field and return RuntimeReleased=false, falling back to RuntimeGone polling.
 	ReleasePaused bool `json:"releasePaused,omitempty"`
+	// WaitMillis asks Fastlet to await asynchronous runtime teardown for up to
+	// the specified bounded duration (in milliseconds) before returning,
+	// setting RuntimeReleased=true when teardown finishes cleanly within budget.
+	WaitMillis int64 `json:"waitMillis,omitempty"`
 }
 
 type DeleteSandboxResponse struct {
@@ -805,6 +815,9 @@ type SnapshotSpec struct {
 	// artifact-store index key. OCI templates use SnapshotID instead and need
 	// no name index. Must be empty for Checkpoint.
 	TemplateName string `json:"templateName,omitempty"`
+	// Optimize requests best-effort pre-pause checkpoint optimization (e.g.
+	// guest page-cache reclamation + FPR wait) for Full Checkpoint snapshots.
+	Optimize bool `json:"optimize,omitempty"`
 }
 
 // SnapshotStatus is the Fastlet observation of one snapshot task. Reason

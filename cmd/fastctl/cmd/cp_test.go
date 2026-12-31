@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
@@ -96,4 +100,35 @@ func TestDownloadFile(t *testing.T) {
 		require.Equal(t, "target", target)
 		require.NoFileExists(t, filepath.Join(filepath.Dir(local), "target"))
 	})
+}
+
+func TestDownloadSandboxFilePreservesDestinationOnRemoteFailure(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "existing.txt")
+	require.NoError(t, os.WriteFile(dest, []byte("keep-me"), 0o600))
+
+	err := downloadSandboxFile(
+		context.Background(),
+		func(context.Context, string, string) (io.ReadCloser, error) {
+			return nil, errors.New("remote file not found")
+		},
+		"/remote/missing",
+		dest,
+	)
+	require.ErrorContains(t, err, "remote file not found")
+
+	content, readErr := os.ReadFile(dest)
+	require.NoError(t, readErr)
+	require.Equal(t, "keep-me", string(content))
+}
+
+type failingCloseWriter struct {
+	bytes.Buffer
+	closeErr error
+}
+
+func (w *failingCloseWriter) Close() error { return w.closeErr }
+
+func TestDownloadSandboxFilePropagatesCloseError(t *testing.T) {
+	err := copyAndCloseDownload(&failingCloseWriter{closeErr: errors.New("flush failed")}, strings.NewReader("payload"), nil)
+	require.ErrorContains(t, err, "flush failed")
 }

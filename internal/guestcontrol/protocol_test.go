@@ -265,4 +265,24 @@ func TestProtocolVolumeFramingAndDynamicDeadlines(t *testing.T) {
 			t.Fatalf("frame %q unexpectedly extended deadline: %v", frame, ds)
 		}
 	}
+
+	// optimize_pause extends deadline to at least 30s floor, or step budgets + 5s margin when larger.
+	before = time.Now()
+	var owFloor recordingDeadlineWriter
+	if err := s.ServeOne(strings.NewReader(`{"protocol":"fsb-freeze-v1","method":"optimize_pause","epoch":"stale"}`+"\n"), &owFloor); err != nil {
+		t.Fatal(err)
+	}
+	if ds := owFloor.snapshotDeadlines(); len(ds) != 1 || ds[0].Sub(before) < 28*time.Second || ds[0].Sub(before) > 35*time.Second {
+		t.Fatalf("optimize_pause default deadlines = %v, want ~30s floor", ds)
+	}
+
+	before = time.Now()
+	var owLarge recordingDeadlineWriter
+	largeOptimize := `{"protocol":"fsb-freeze-v1","method":"optimize_pause","epoch":"stale","optimize":{"syncRootfsMs":25000,"trimRootfsMs":20000}}` + "\n"
+	if err := s.ServeOne(strings.NewReader(largeOptimize), &owLarge); err != nil {
+		t.Fatal(err)
+	}
+	if ds := owLarge.snapshotDeadlines(); len(ds) != 1 || ds[0].Sub(before) < 48*time.Second {
+		t.Fatalf("optimize_pause custom budget deadlines = %v, want ~50s", ds)
+	}
 }

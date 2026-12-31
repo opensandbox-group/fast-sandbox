@@ -91,15 +91,14 @@ type FastletClient interface {
 
 type Registry interface {
 	ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error
-	TopK(placement.CandidateRequest, int) []placement.FastletInfo
 	SelectCandidates(placement.CandidateRequest, int) ([]placement.FastletInfo, error)
 	GetFastletByID(placement.FastletID) (placement.FastletInfo, bool)
 	RecordFeedback(placement.FastletID, placement.LocalFeedback)
 }
 
 type localReservationRegistry interface {
-	ReserveLocal(placement.FastletID, placement.ResourceDemand) bool
-	ReleaseLocal(placement.FastletID, placement.ResourceDemand)
+	ReserveLocal(placement.FastletID, string, placement.ResourceDemand) bool
+	ReleaseLocal(placement.FastletID, string, placement.ResourceDemand)
 }
 
 type Orchestrator struct {
@@ -556,17 +555,6 @@ func (o *Orchestrator) CreateRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	return o.createRuntimeOnTarget(ctx, sandbox, fastlet, envelope, identity, "", parameters, true)
 }
 
-// CreateRuntimeOnCandidate is used immediately after FastPath wins an
-// annotation Create/CAS. The annotation is revalidated, while a concurrently
-// stale status projection is deliberately ignored.
-func (o *Orchestrator) CreateRuntimeOnCandidate(ctx context.Context, sandbox *apiv1alpha2.Sandbox, fastlet placement.FastletInfo, envelope assignment.AssignmentEnvelope) (*fastletapi.CreateSandboxResponse, error) {
-	parameters, err := o.ResolveRuntime(ctx, sandbox)
-	if err != nil {
-		return nil, err
-	}
-	return o.CreateRuntimeOnCandidateWithCompletion(ctx, sandbox, fastlet, envelope, "", parameters)
-}
-
 func (o *Orchestrator) CreateRuntimeOnCandidateWithCompletion(ctx context.Context, sandbox *apiv1alpha2.Sandbox, fastlet placement.FastletInfo, envelope assignment.AssignmentEnvelope, completion fastletapi.CreateCompletion, parameters RuntimeParameters) (*fastletapi.CreateSandboxResponse, error) {
 	current, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
@@ -714,8 +702,8 @@ func (o *Orchestrator) reserveLocalForCreate(
 	if !ok || !createNeedsLocalReservation(sandbox, fastlet, identity) {
 		return func() {}, nil
 	}
-	if local.ReserveLocal(fastlet.ID, demand) {
-		return func() { local.ReleaseLocal(fastlet.ID, demand) }, nil
+	if local.ReserveLocal(fastlet.ID, fastlet.PodUID, demand) {
+		return func() { local.ReleaseLocal(fastlet.ID, fastlet.PodUID, demand) }, nil
 	}
 	if hasRequiredAffinity {
 		placement.RecordPlacementAffinity(placement.AffinityRequired, string(placement.AffinityFastletFull))
@@ -828,19 +816,32 @@ func (o *Orchestrator) ObserveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 	return response.Sandbox, nil
 }
 
+// DefaultDeleteWaitMillis bounds how long DeleteRuntimeAndWait asks Fastlet to
+// await synchronous teardown before returning so volume-bearing deletions can
+// release CleanupFinalizer and RWO volume claims in one reconcile pass instead
+// of falling back to a 1s DeletionPollInterval requeue.
+const DefaultDeleteWaitMillis int64 = 350
+
 func (o *Orchestrator) DeleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
-	_, err := o.deleteRuntime(ctx, sandbox, false)
+	_, err := o.deleteRuntime(ctx, sandbox, false, 0)
 	return err
+}
+
+// DeleteRuntimeAndWait initiates runtime deletion and asks Fastlet to await
+// synchronous teardown for up to DefaultDeleteWaitMillis. When released is
+// true, callers may skip RuntimeGone InspectSandbox polling.
+func (o *Orchestrator) DeleteRuntimeAndWait(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return o.deleteRuntime(ctx, sandbox, false, DefaultDeleteWaitMillis)
 }
 
 // DeletePausedRuntime asks Fastlet to synchronously fence routes/actions, stop
 // the checkpointed VMM, and release admission capacity while reaping resources
 // asynchronously. When released is true, callers do not need RuntimeGone polling.
 func (o *Orchestrator) DeletePausedRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
-	return o.deleteRuntime(ctx, sandbox, true)
+	return o.deleteRuntime(ctx, sandbox, true, 0)
 }
 
-func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
+func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox, releasePaused bool, waitMillis int64) (bool, error) {
 	fastlet, _, identity, err := o.assignedTarget(sandbox)
 	if err != nil {
 		return false, err
@@ -848,6 +849,7 @@ func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	response, err := o.FastletClient.DeleteSandbox(ctx, fastlet.PodIP, &fastletapi.DeleteSandboxRequest{
 		Identity:      identity,
 		ReleasePaused: releasePaused,
+		WaitMillis:    waitMillis,
 	})
 	if response != nil {
 		admission := response.Admission
@@ -862,10 +864,12 @@ func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	if err != nil {
 		return false, err
 	}
-	if releasePaused && response != nil && response.RuntimeReleased {
+	if response != nil && response.RuntimeReleased {
 		// ResourceAware mode already applied the monotonic Admission update via
 		// RecordFeedback above. LegacySlot mode lacks a revision fence, so
-		// refresh via Heartbeat before ClearAssignment allows immediate resume.
+		// refresh via Heartbeat whenever synchronous deletion confirms release
+		// (normal teardown, reset, or paused runtime release) since callers skip
+		// RuntimeGone.
 		if response.Admission.Resources == nil {
 			o.refreshFastletCapacityAfterDelete(ctx, fastlet)
 		}
@@ -881,7 +885,7 @@ func (o *Orchestrator) refreshFastletCapacityAfterDelete(ctx context.Context, fa
 		Cache: fastletapi.CacheCursor{Epoch: fastlet.CacheEpoch, Revision: fastlet.CacheRevision},
 	})
 	if refreshErr == nil {
-		refreshErr = o.Registry.ApplyHeartbeat(fastlet.ID, fastlet.PodUID, heartbeat, time.Now())
+		refreshErr = o.Registry.ApplyHeartbeat(fastlet.ID, fastlet.PodUID, heartbeat, o.now())
 	}
 	// A newer periodic heartbeat may have won the race. On other failures,
 	// retain the existing observation and let periodic probing recover;

@@ -62,10 +62,7 @@ func (m *SandboxManager) ReconcileBindings(ctx context.Context, req *fastletapi.
 		failure := fastletError(fastletapi.ErrorActionUnavailable, "Fastlet has no Sandbox Action configuration", false)
 		return &fastletapi.ReconcileBindingsResponse{Error: failure}, failure
 	}
-	desired := make([]fastletaction.DesiredInput, 0, len(req.ActionBindings))
-	for _, input := range req.ActionBindings {
-		desired = append(desired, fastletaction.DesiredInput{Handler: input.Handler, Input: input.Input})
-	}
+	desired := desiredActionInputs(req.ActionBindings)
 	statuses, appliedGeneration, reconcileErr := actionManager.Reconcile(ctx, attachment, req.SpecGeneration, desired)
 
 	m.mu.Lock()
@@ -210,7 +207,7 @@ func (m *SandboxManager) dispatchEarlyActionBindings(
 	uid := placeholder.Config.Identity.SandboxUID
 	allowed := m.sandboxes[uid] == placeholder &&
 		m.terminalFailureWorkers[uid] != placeholder &&
-		placeholder.Phase == sandboxStateCreating
+		(placeholder.Phase == sandboxStateCreating || placeholder.Phase == sandboxStateImagePending)
 	if allowed {
 		placeholder.Allocation.Network = network
 	}
@@ -251,7 +248,10 @@ func (m *SandboxManager) promoteDataPlaneReadyActions(metadata *SandboxMetadata)
 	if m.sandboxes[uid] != metadata || !m.runtimeWorkAllowedLocked(metadata) {
 		return
 	}
-	if metadata.Phase != sandboxStateInfraPending && metadata.Phase != sandboxStatePublishingRoute {
+	if metadata.Phase != sandboxStateInfraPending &&
+		metadata.Phase != sandboxStatePublishingRoute &&
+		metadata.Phase != sandboxStateRoutePending &&
+		metadata.Phase != sandboxStateRouteUnavailable {
 		return
 	}
 	var statuses []fastletapi.ActionBindingStatus
@@ -260,6 +260,9 @@ func (m *SandboxManager) promoteDataPlaneReadyActions(metadata *SandboxMetadata)
 		statuses, applied = m.actionManager.Statuses(uid)
 		metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)
 		metadata.AppliedGeneration = applied
+	} else {
+		statuses = metadata.ActionBindingStatuses
+		applied = metadata.AppliedGeneration
 	}
 	ready := applied > 0 && applied >= metadata.AcceptedGeneration && actionStatusesReady(statuses)
 	if ready {
@@ -319,7 +322,7 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 }
 
 // handleActionTerminalFailure tears down a Sandbox when an exec Action Handler
-// with failurePolicy=FailSandbox fails terminally, waking any synchronous
+// exhausts its retry budget or attempt limit, waking any synchronous
 // CreateSandbox waiter immediately with the failure reason.
 func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachment fastletaction.Attachment, handlerName, message string) {
 	m.mu.Lock()

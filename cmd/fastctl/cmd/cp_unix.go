@@ -85,16 +85,8 @@ func stageDownload(download io.Reader, parent, name string) error {
 	} else if err := inheritDownloadAccess(pfd, int(out.Fd())); err != nil {
 		return fmt.Errorf("inherit access for %q: %w", name, err)
 	}
-	if _, err := io.Copy(out, download); err != nil {
-		return err
-	}
-	if dst.verifyLabel != nil {
-		if err := dst.verifyLabel(); err != nil {
-			return fmt.Errorf("verify access for %q: %w", name, err)
-		}
-	}
-	if err := out.Close(); err != nil {
-		return err
+	if err := copyAndCloseDownload(out, download, dst.verifyLabel); err != nil {
+		return fmt.Errorf("write download for %q: %w", name, err)
 	}
 	if !sameDownloadEntry(pfd, temp, &dir) || !sameDownloadEntry(dfd, stagedName, &staged) {
 		return fmt.Errorf("download staging entry changed")

@@ -829,6 +829,7 @@ func (s *firecrackerBackendServices) touchImage(image string) {
 
 func (s *firecrackerBackendServices) gcImageCache() {
 	reapStaleRemovingSandboxDirs(s.config.StateRoot, staleRemovingSandboxDirGrace)
+	s.pruneExpiredImageDeliveries()
 	s.mu.RLock()
 	useCount := make(map[string]int64, len(s.imageUseCount))
 	for digest, uses := range s.imageUseCount {
@@ -1021,6 +1022,7 @@ func (s *firecrackerBackendServices) deliverReference(reference string, pin func
 	requireCommit := s.agentSocket != "" || s.hasAgentClient()
 	if err := verifyDeliveredImage(s.config.StateRoot, reference, requireCommit); err == nil {
 		s.touchImage(reference)
+		s.evictIdleCheckpointDelivery(reference)
 		return runtimecontract.ImageDelivered, nil
 	}
 	client, err := s.agentClientOrNil()
@@ -1088,8 +1090,50 @@ func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requir
 		entry.failedAt = time.Now()
 	}
 	entry.mu.Unlock()
-	if err != nil {
+	if err == nil {
+		s.evictIdleCheckpointDelivery(reference)
+	} else {
 		klog.ErrorS(err, "firecracker artifact delivery attempt failed", "reference", reference)
+	}
+}
+
+func (s *firecrackerBackendServices) evictIdleCheckpointDelivery(reference string) {
+	if !strings.HasPrefix(reference, "checkpoint:") {
+		return
+	}
+	key := imageKey(reference)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.imageDeliveries[key]
+	if entry == nil {
+		return
+	}
+	entry.mu.Lock()
+	idle := !entry.inFlight && entry.failedErr == nil
+	entry.mu.Unlock()
+	if idle {
+		delete(s.imageDeliveries, key)
+	}
+}
+
+func (s *firecrackerBackendServices) pruneExpiredImageDeliveries() {
+	failureWindow := s.imageDeliveryFailureWindow
+	if failureWindow <= 0 {
+		failureWindow = defaultImageDeliveryFailureWindow
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, entry := range s.imageDeliveries {
+		if entry == nil {
+			delete(s.imageDeliveries, key)
+			continue
+		}
+		entry.mu.Lock()
+		expiredFailed := !entry.inFlight && entry.failedErr != nil && time.Since(entry.failedAt) >= failureWindow
+		entry.mu.Unlock()
+		if expiredFailed {
+			delete(s.imageDeliveries, key)
+		}
 	}
 }
 

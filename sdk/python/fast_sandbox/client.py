@@ -56,7 +56,9 @@ class Client:
         metadata: Optional[Mapping[str, str]] = None,
         failure_policy: str = "Manual",
         recovery_timeout_seconds: int = 60,
-        action_bindings: Optional[Iterable[tuple[str, str]]] = None,
+        action_bindings: Optional[
+            Iterable[tuple[str, str] | tuple[str, str, str]]
+        ] = None,
         completion: str = "Ready",
         cpu_limit: str = "",
         memory_limit: str = "",
@@ -130,12 +132,14 @@ class Client:
         request_id: str = "",
         expected_uid: str = "",
         expected_generation: int = 0,
+        optimize: bool = False,
     ):
         return self._stub.PauseSandbox(
             fastpath_pb2.PauseSandboxRequest(
                 request_id=request_id,
                 sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
                 expected_generation=expected_generation,
+                optimize=optimize,
             ),
             metadata=grpc_metadata(),
         )
@@ -179,7 +183,9 @@ class Client:
                 sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
                 expected_generation=expected_generation,
                 action_bindings=fastpath_pb2.ReplaceActionBindings(
-                    items=_action_bindings(action_bindings),
+                    items=_action_bindings(
+                        action_bindings, allow_sensitive_input=False
+                    ),
                 ),
             ),
             metadata=grpc_metadata(),
@@ -263,7 +269,9 @@ def _sandbox_reference(name: str, namespace: str, expected_uid: str = ""):
     )
 
 
-def _action_bindings(values: Iterable[tuple]):
+def _action_bindings(
+    values: Iterable[tuple], *, allow_sensitive_input: bool = True
+):
     result = []
     for item in values:
         if len(item) == 2:
@@ -271,6 +279,12 @@ def _action_bindings(values: Iterable[tuple]):
             sensitive = ""
         elif len(item) == 3:
             handler, value, sensitive = item
+            if not isinstance(sensitive, str):
+                raise TypeError("Action Binding input and sensitive_input must be opaque strings")
+            if sensitive and not allow_sensitive_input:
+                raise ValueError(
+                    "replace_action_bindings does not accept non-empty sensitive_input"
+                )
         else:
             raise TypeError("Action Binding must be a (handler, input) or (handler, input, sensitive_input) tuple")
         if not isinstance(value, str) or not isinstance(sensitive, str):

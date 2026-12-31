@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -75,5 +78,37 @@ func TestEndpointConfigurationPrecedence(t *testing.T) {
 				t.Fatalf("flag value = %q, want %q", got, test.flagValue)
 			}
 		})
+	}
+}
+
+func TestInitConfigDoesNotWriteStdout(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"endpoint":"cfg:9090"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	prevCfgFile := cfgFile
+	cfgFile = cfgPath
+	t.Cleanup(func() {
+		cfgFile = prevCfgFile
+		viper.Reset()
+	})
+
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stdout = w
+	initConfig()
+	_ = w.Close()
+	os.Stdout = origStdout
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("expected empty stdout from initConfig, got %q", string(out))
 	}
 }

@@ -11,6 +11,7 @@ func TestValidateHandlerRelay(t *testing.T) {
 	valid := []struct{ method, path string }{
 		{"", "/vault/s-a"},
 		{"", "/vault/s-a?x=1"},
+		{"POST", "/hook?cb=http://127.0.0.1:9000/callback&next=../ok"},
 		{"POST", "/vault/s-a"},
 		{"PUT", "/vault/s-a"},
 		{"GET", "/vault/s-a"},
@@ -45,6 +46,10 @@ func TestValidateHandlerRelay(t *testing.T) {
 		{"POST", "/_fastlet/v1/actions", "reserved"},
 		{"GET", "/_fastlet/v1/actions/status", "reserved"},
 		{"PUT", "/_fastlet/", "reserved"},
+		{"GET", "/_fastlet", "reserved"},
+		{"GET", "/_fastlet?x=1", "reserved"},
+		{"POST", "//_fastlet/v1/actions", "empty segments"},
+		{"GET", "/vault//s-a", "empty segments"},
 		{"POST", "/_fastlet/v1/actions/../vault/s-a", "reserved|dot"},
 		{"POST", "/vault/../_fastlet/v1/actions", "dot segments"},
 		{"GET", "/vault/../../_fastlet/v1/actions/status", "dot segments"},

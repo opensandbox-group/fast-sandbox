@@ -79,6 +79,8 @@ type verifiedDigestEntry struct {
 type verifiedDigestCache struct {
 	mu      sync.RWMutex
 	entries map[string]verifiedDigestEntry
+	order   []string
+	maxSize int
 }
 
 // VerifiedFile binds a verified SHA-256 digest to the stat identity observed
@@ -129,11 +131,10 @@ func HashAndTrackFile(path string) (string, int64, VerifiedFile, error) {
 	if err != nil {
 		return "", 0, VerifiedFile{}, err
 	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, input); err != nil {
+	sum, err := artifacts.SHA256OpenedFile(input)
+	if err != nil {
 		return "", 0, VerifiedFile{}, err
 	}
-	sum := hex.EncodeToString(digest.Sum(nil))
 	afterInfo, err := input.Stat()
 	if err != nil {
 		return "", 0, VerifiedFile{}, err
@@ -159,17 +160,61 @@ func (c *verifiedDigestCache) matches(path string, id fileIdentity, expected str
 func (c *verifiedDigestCache) record(path string, id fileIdentity, digest string) {
 	cleaned := filepath.Clean(path)
 	c.mu.Lock()
-	if len(c.entries) >= maxVerifiedDigestCacheEntries {
+	defer c.mu.Unlock()
+	if c.entries == nil {
 		c.entries = make(map[string]verifiedDigestEntry)
 	}
+	if _, exists := c.entries[cleaned]; exists {
+		c.entries[cleaned] = verifiedDigestEntry{id: id, sha256: digest}
+		return
+	}
+	limit := c.maxSize
+	if limit <= 0 {
+		limit = maxVerifiedDigestCacheEntries
+	}
+	for len(c.entries) >= limit {
+		if len(c.order) > 0 {
+			victim := c.order[0]
+			c.order[0] = ""
+			c.order = c.order[1:]
+			delete(c.entries, victim)
+			continue
+		}
+		for victim := range c.entries {
+			delete(c.entries, victim)
+			break
+		}
+	}
+	if cap(c.order) > limit*2 {
+		compacted := make([]string, 0, len(c.entries)+1)
+		for _, key := range c.order {
+			if _, ok := c.entries[key]; ok {
+				compacted = append(compacted, key)
+			}
+		}
+		c.order = compacted
+	}
 	c.entries[cleaned] = verifiedDigestEntry{id: id, sha256: digest}
-	c.mu.Unlock()
+	c.order = append(c.order, cleaned)
 }
 
 func (c *verifiedDigestCache) invalidate(path string) {
 	cleaned := filepath.Clean(path)
 	c.mu.Lock()
 	delete(c.entries, cleaned)
+	if len(c.order) > 0 {
+		writeIdx := 0
+		for _, key := range c.order {
+			if key != cleaned {
+				c.order[writeIdx] = key
+				writeIdx++
+			}
+		}
+		for i := writeIdx; i < len(c.order); i++ {
+			c.order[i] = ""
+		}
+		c.order = c.order[:writeIdx]
+	}
 	c.mu.Unlock()
 }
 
@@ -387,6 +432,9 @@ func stageFile(ctx context.Context, c *Client, dir, storeKey string, file native
 	// post-rename stat identity is derived from its open descriptor (fstat)
 	// rather than re-stating target by name.
 	PrepareCommittedCacheFile(tmp.Name())
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	if err := os.Rename(tmp.Name(), target); err != nil {
 		return err
 	}
@@ -444,16 +492,22 @@ func commitManifest(dir string, payload []byte) error {
 		return err
 	}
 	closed := false
+	renamed := false
 	defer func() {
 		if !closed {
 			_ = tmp.Close()
 		}
-		_ = os.Remove(tmp.Name())
+		if !renamed {
+			_ = os.Remove(tmp.Name())
+		}
 	}()
 	if _, err := tmp.Write(payload); err != nil {
 		return err
 	}
 	if err := tmp.Chmod(cacheFileMode); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		return err
 	}
 	// Flush before the rename so the committed name never points at a
@@ -462,7 +516,11 @@ func commitManifest(dir string, payload []byte) error {
 		return err
 	}
 	closed = true
-	return os.Rename(tmp.Name(), filepath.Join(dir, manifestName))
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, manifestName)); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 // fileMatches reports whether the file exists with the expected size and
@@ -498,11 +556,10 @@ func fileMatches(path string, file nativeFile) (bool, error) {
 		return false, nil
 	}
 	fileMatchesHashCount.Add(1)
-	digest := sha256.New()
-	if _, err := io.Copy(digest, input); err != nil {
+	sum, err := artifacts.SHA256OpenedFile(input)
+	if err != nil {
 		return false, err
 	}
-	sum := hex.EncodeToString(digest.Sum(nil))
 	if sum != file.sha256 {
 		defaultVerifiedDigests.invalidate(path)
 		return false, nil

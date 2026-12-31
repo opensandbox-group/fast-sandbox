@@ -185,10 +185,7 @@ func ParseCompiled(content []byte) (Compiled, error) {
 	if err := json.Unmarshal(content, &compiled); err != nil {
 		return Compiled{}, fmt.Errorf("decode compiled registry configuration: %w", err)
 	}
-	if _, err := NewCompiled(compiled.Credentials); err != nil {
-		return Compiled{}, err
-	}
-	return compiled, nil
+	return NewCompiled(compiled.Credentials)
 }
 
 func LoadCompiled(path string) (Compiled, error) {

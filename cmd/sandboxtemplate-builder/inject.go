@@ -484,6 +484,15 @@ mkdir -p /dev/pts /dev/shm /run /tmp
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
 mountpoint -q /run || mount -t tmpfs tmpfs /run
 mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
+mkdir -p /sys/fs/cgroup 2>/dev/null || true
+mountpoint -q /sys/fs/cgroup 2>/dev/null || mount -t cgroup2 -o nosuid,nodev,noexec none /sys/fs/cgroup 2>/dev/null || true
+if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  mkdir -p /sys/fs/cgroup/fsb-system /sys/fs/cgroup/fsb-workload 2>/dev/null || true
+  [ -w /sys/fs/cgroup/fsb-system/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-system/cgroup.procs; } 2>/dev/null || true
+  for ctrl in cpu memory pids; do
+    [ -w /sys/fs/cgroup/cgroup.subtree_control ] && { echo "+$ctrl" > /sys/fs/cgroup/cgroup.subtree_control; } 2>/dev/null || true
+  done
+fi
 ` + loGate + `
 exec </dev/console >/dev/console 2>&1
 hostname sandbox
@@ -493,9 +502,9 @@ grep -Eq '^[[:space:]]*[^#].*[[:space:]]sandbox([[:space:]]|$)' /etc/hosts 2>/de
 ` + workdirStart + `if [ -x /opt/opensandbox/bootstrap.sh ]; then
   # Pass entrypoint as BOOTSTRAP_CMD: bootstrap.sh stops execd on exit, and its
   # no-command shell exits immediately on the EOF serial console stdin.
-  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
+  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh -c '[ -w /sys/fs/cgroup/fsb-workload/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-workload/cgroup.procs; } 2>/dev/null || true; exec /bin/sh "$1"' _ /opt/opensandbox/bootstrap.sh &
 elif [ -n "${ENTRYPOINT:-}" ]; then
-  setsid /bin/sh -c ` + workdirCommand + `"$ENTRYPOINT" &
+  setsid /bin/sh -c '[ -w /sys/fs/cgroup/fsb-workload/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-workload/cgroup.procs; } 2>/dev/null || true; exec /bin/sh -c "$1"' _ ` + workdirCommand + `"$ENTRYPOINT" &
 fi
 ` + readinessBlock + `
 select_nc() {
@@ -508,18 +517,19 @@ select_nc() {
     exit 1
   fi
 }
+ready_sleep() { ` + guestBusyboxPath + ` usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null || sleep 1; }
 ready_tcp() { host=${1#tcp://}; host=${host%%:*}; port=${1##*:}; guest_nc -w 1 "$host" "$port" </dev/null >/dev/null 2>&1; }
 ready_cmd() { /bin/sh -c "${1#cmd://}" >/dev/null 2>&1; }
 ready_execd_ping() { guest_nc -w 1 127.0.0.1 44772 </dev/null >/dev/null 2>&1; }
 if [ -n "${READINESS_PROBE:-}" ]; then
   case "$READINESS_PROBE" in
-    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do sleep 1; done ;;
-    cmd://*) until ready_cmd "$READINESS_PROBE"; do sleep 1; done ;;
+    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do ready_sleep; done ;;
+    cmd://*) until ready_cmd "$READINESS_PROBE"; do ready_sleep; done ;;
     *) echo "` + startupFailedMarker + ` invalid_probe"; exit 1 ;;
   esac
 elif [ -x /opt/opensandbox/execd ]; then
   select_nc
-  until ready_execd_ping; do sleep 1; done
+  until ready_execd_ping; do ready_sleep; done
 else
   sleep "${WARMUP_SECONDS:-60}"
   if [ -n "${HEALTHCHECK:-}" ]; then

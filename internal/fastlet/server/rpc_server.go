@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	defaultReadHeaderTimeout = 10 * time.Second
-	defaultShutdownTimeout   = 5 * time.Second
+	defaultReadHeaderTimeout   = 10 * time.Second
+	defaultShutdownTimeout     = 5 * time.Second
+	maxControlRequestBodyBytes = 8 << 20
 )
 
 // FastletServer handles HTTP requests from controller.
@@ -293,7 +294,7 @@ func (s *FastletServer) handleSnapshotInspect(w http.ResponseWriter, r *http.Req
 	if !decodePost(w, r, &req) {
 		return
 	}
-	_ = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity.Sandbox))
+	withFastletRequestIdentity(r.Context(), req.Identity.Sandbox)
 	response, err := s.sandboxManager.InspectSnapshot(&req)
 	writeResponse(w, response, err)
 }
@@ -399,7 +400,7 @@ func (s *FastletServer) handleSandboxDiagnostics(w http.ResponseWriter, r *http.
 	if !decodePost(w, r, &req) {
 		return
 	}
-	_ = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity))
+	withFastletRequestIdentity(r.Context(), req.Identity)
 	response, err := s.sandboxManager.SandboxDiagnostics(&req)
 	writeResponse(w, response, err)
 }
@@ -409,7 +410,13 @@ func decodePost(w http.ResponseWriter, r *http.Request, target any) bool {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return false
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxControlRequestBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(target); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return false
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return false
 	}

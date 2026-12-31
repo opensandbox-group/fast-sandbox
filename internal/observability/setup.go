@@ -40,6 +40,7 @@ func Configure(ctx context.Context, defaultServiceName string) (Shutdown, error)
 		resource.WithAttributes(attribute.String("service.name", serviceName)),
 	)
 	if err != nil {
+		_ = exporter.Shutdown(ctx)
 		return nil, err
 	}
 	provider := sdktrace.NewTracerProvider(

@@ -313,11 +313,9 @@ func (s *Server) handleMutating(writer http.ResponseWriter, request *http.Reques
 	}
 	// The identity envelope decodes the common subset of every mutating
 	// request; the route handler decodes the full payload itself.
-	var envelope struct {
-		Identity agentprotocol.Identity `json:"identity"`
-	}
-	_ = json.Unmarshal(payload, &envelope)
-	result, err := run(withAgentIdentity(request.Context(), envelope.Identity), payload)
+	var identity agentprotocol.Identity
+	_ = json.Unmarshal(payload, &identity)
+	result, err := run(withAgentIdentity(request.Context(), identity), payload)
 	if err != nil {
 		writeError(writer, err)
 		return

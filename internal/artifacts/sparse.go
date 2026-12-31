@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -61,17 +62,30 @@ func (k *AsyncWritebackKicker) Flush() {
 // holes, then fsyncs dstPath. Use only for Full memory snapshots without a
 // parent memory layer.
 func CopyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
-	return copyFileSparseZeroSkipping(srcPath, dstPath, flags, mode, true, seek)
+	return copyFileSparseZeroSkipping(context.Background(), srcPath, dstPath, flags, mode, true, false, seek)
 }
 
 // CopyFileSparseZeroSkippingNoSync behaves like CopyFileSparseZeroSkipping
 // without calling fsync on dstPath; callers must flush and check writeback
 // errors (e.g. via syncfs(2)) before unmounting or sealing.
 func CopyFileSparseZeroSkippingNoSync(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
-	return copyFileSparseZeroSkipping(srcPath, dstPath, flags, mode, false, seek)
+	return copyFileSparseZeroSkipping(context.Background(), srcPath, dstPath, flags, mode, false, false, seek)
 }
 
-func copyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.FileMode, syncFile bool, seek func(int, int64, int) (int64, error)) (resultErr error) {
+// CopyFileSparseZeroSkippingContext copies srcPath to dstPath while preserving
+// sparse holes and skipping all-zero 4 KiB pages, respecting ctx cancellation,
+// and removing dstPath on any copy or cancellation failure.
+func CopyFileSparseZeroSkippingContext(ctx context.Context, srcPath, dstPath string, flags int, mode os.FileMode) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return copyFileSparseZeroSkipping(ctx, srcPath, dstPath, flags, mode, false, true, unix.Seek)
+}
+
+func copyFileSparseZeroSkipping(ctx context.Context, srcPath, dstPath string, flags int, mode os.FileMode, syncFile, removeAlwaysOnError bool, seek func(int, int64, int) (int64, error)) (resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return err
@@ -91,7 +105,7 @@ func copyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.File
 	defer func() {
 		if resultErr != nil {
 			_ = dst.Close()
-			if flags&os.O_EXCL != 0 {
+			if removeAlwaysOnError || flags&os.O_EXCL != 0 {
 				_ = os.Remove(dstPath)
 			}
 		}
@@ -100,7 +114,7 @@ func copyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.File
 	if err = dst.Truncate(length); err != nil {
 		return err
 	}
-	if err = copyExtentsZeroSkipping(src, dst, length, seek); err != nil {
+	if err = copyExtentsZeroSkipping(ctx, src, dst, length, seek); err != nil {
 		return err
 	}
 	if syncFile {
@@ -111,25 +125,28 @@ func copyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.File
 	return dst.Close()
 }
 
-func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int64, int) (int64, error)) error {
+func copyExtentsZeroSkipping(ctx context.Context, src, dst *os.File, length int64, seek func(int, int64, int) (int64, error)) error {
 	buffer := make([]byte, sparseCopyBufferBytes)
 	zeros := make([]byte, sparsePageBytes)
 	writeback := NewAsyncWritebackKicker(int(dst.Fd()))
 	defer writeback.Flush()
 	for offset := int64(0); offset < length; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
 		if errors.Is(seekErr, unix.ENXIO) {
 			return nil
 		}
-		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyRangeNonZero(src, dst, 0, length, buffer, zeros, &writeback)
+		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) || errors.Is(seekErr, errors.ErrUnsupported) {
+			return copyRangeNonZero(ctx, src, dst, 0, length, buffer, zeros, &writeback)
 		}
 		if seekErr != nil {
 			return fmt.Errorf("seek data extent: %w", seekErr)
 		}
 		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
-		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyRangeNonZero(src, dst, data, length, buffer, zeros, &writeback)
+		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) || errors.Is(seekErr, errors.ErrUnsupported) {
+			return copyRangeNonZero(ctx, src, dst, data, length, buffer, zeros, &writeback)
 		}
 		if seekErr != nil {
 			return fmt.Errorf("seek hole extent: %w", seekErr)
@@ -140,7 +157,7 @@ func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int
 		if hole <= data {
 			return fmt.Errorf("invalid extent [%d, %d)", data, hole)
 		}
-		if err := copyRangeNonZero(src, dst, data, hole, buffer, zeros, &writeback); err != nil {
+		if err := copyRangeNonZero(ctx, src, dst, data, hole, buffer, zeros, &writeback); err != nil {
 			return err
 		}
 		offset = hole
@@ -148,8 +165,11 @@ func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int
 	return nil
 }
 
-func copyRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, zeros []byte, writeback *AsyncWritebackKicker) error {
+func copyRangeNonZero(ctx context.Context, src, dst *os.File, startOffset, endOffset int64, buffer, zeros []byte, writeback *AsyncWritebackKicker) error {
 	for pos := startOffset; pos < endOffset; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		size := int64(len(buffer))
 		if endOffset-pos < size {
 			size = endOffset - pos

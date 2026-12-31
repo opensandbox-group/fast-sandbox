@@ -205,12 +205,43 @@ type gcImageEntry struct {
 }
 
 func isCachedImagePinned(stateRoot, digest string) bool {
-	info, err := os.Stat(filepath.Join(stateRoot, imageCacheDir, digest, rootfsImageName))
-	if err != nil {
-		return false
+	dir := filepath.Join(stateRoot, imageCacheDir, digest)
+	for _, name := range []string{
+		rootfsImageName,
+		vmstateSnapshotName,
+		memorySnapshotName,
+		vaultBundleName,
+		policyBundleName,
+	} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+			return true
+		}
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Nlink > 1
+	return false
+}
+
+func cachedImageAllocatedBytes(dir string) (int64, error) {
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, entry := range dirEntries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		_, allocated := artifacts.AllocatedFileInfoBytes(info)
+		total += allocated
+	}
+	return total, nil
 }
 
 func collectReferencedImageKeys(stateRoot string) (map[string]struct{}, error) {
@@ -252,7 +283,11 @@ func collectEvictableImages(stateRoot string, referenced map[string]struct{}, us
 		if !validImageDigest(digest) {
 			continue
 		}
-		info, err := os.Stat(filepath.Join(stateRoot, imageCacheDir, digest, rootfsImageName))
+		dir := filepath.Join(stateRoot, imageCacheDir, digest)
+		if _, err := os.Stat(filepath.Join(dir, rootfsImageName)); err != nil {
+			continue
+		}
+		entryBytes, err := cachedImageAllocatedBytes(dir)
 		if err != nil {
 			continue
 		}
@@ -262,14 +297,14 @@ func collectEvictableImages(stateRoot string, referenced map[string]struct{}, us
 		// never eviction candidates — but their bytes still count toward
 		// the limit, so reclaimable entries stay eligible for eviction
 		// while the pins hold.
-		total += info.Size()
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+		total += entryBytes
+		if isCachedImagePinned(stateRoot, digest) {
 			continue
 		}
 		if _, used := referenced[digest]; used {
 			continue
 		}
-		entries = append(entries, gcImageEntry{digest: digest, bytes: info.Size(), uses: useCount[digest]})
+		entries = append(entries, gcImageEntry{digest: digest, bytes: entryBytes, uses: useCount[digest]})
 	}
 	// Least-frequently-used first; ties resolve deterministically by digest.
 	sort.Slice(entries, func(i, j int) bool {

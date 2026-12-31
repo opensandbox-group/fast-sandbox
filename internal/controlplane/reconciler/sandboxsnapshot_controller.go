@@ -690,10 +690,7 @@ func (r *SandboxSnapshotReconciler) waitSnapshotTerminal(ctx context.Context, sn
 	if snapshot.Status.Phase.Terminal() {
 		return true, nil
 	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
+	now := r.nowTime()
 	if exceeded, _ := snapshotDeadlineExceeded(snapshot, now); exceeded {
 		return true, nil
 	}
@@ -730,7 +727,7 @@ func (r *SandboxSnapshotReconciler) waitSnapshotTerminal(ctx context.Context, sn
 
 func (r *SandboxSnapshotReconciler) markSnapshotFailed(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, reason, message string) error {
 	return r.patchStatus(ctx, snapshot, func(status *apiv1alpha2.SandboxSnapshotStatus) {
-		now := metav1.Now()
+		now := metav1.NewTime(r.nowTime())
 		status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
 		status.Message = message
 		if status.CompletedAt == nil {

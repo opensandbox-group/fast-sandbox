@@ -56,16 +56,22 @@ func ProjectAssignmentToStatus(
 		if err := k8sClient.Status().Patch(ctx, patchTarget, client.RawPatch(types.MergePatchType, patchBody)); err != nil {
 			return err
 		}
-		if err := k8sClient.Get(ctx, key, &current); err != nil {
+		if _, err := EffectiveAssignment(patchTarget); err != nil {
 			return err
 		}
-		if _, err := EffectiveAssignment(&current); err != nil {
-			return err
-		}
-		result = current.DeepCopy()
+		result = patchTarget
 		return nil
 	})
 	return result, err
+}
+
+func StatusMatchesEnvelope(sandbox *apiv1alpha2.Sandbox, envelope AssignmentEnvelope) bool {
+	if sandbox == nil {
+		return false
+	}
+	return placementsEqual(sandbox.Status.Placement, envelope.StatusPlacement()) &&
+		sandbox.Status.Runtime.Generation == envelope.InstanceGeneration &&
+		sandbox.Status.DataPlane.RouteGeneration == envelope.RouteGeneration
 }
 
 func placementsEqual(a, b apiv1alpha2.PlacementStatus) bool {

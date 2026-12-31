@@ -64,9 +64,7 @@ func (h *proxyHarness) request(t *testing.T, ctx context.Context, suffix string)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, h.server.URL+dataplane.RoutePath(h.route.SandboxUID, h.port)+suffix, nil)
 	require.NoError(t, err)
 	request.Header.Set(dataplane.HeaderRouteCredential, h.token)
-	for name, values := range RouteHeaders(h.route) {
-		request.Header[name] = values
-	}
+	setTestRouteHeaders(request.Header, h.route)
 	return request
 }
 

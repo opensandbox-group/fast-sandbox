@@ -57,12 +57,7 @@ var cpCmd = &cobra.Command{
 }
 
 func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, local string) error {
-	download, err := client.DownloadFile(ctx, remote, "")
-	if err != nil {
-		return err
-	}
-	defer download.Close()
-	return saveDownload(download, local)
+	return downloadSandboxFile(ctx, client.DownloadFile, remote, local)
 }
 
 func saveDownload(download io.Reader, local string) error {
@@ -93,3 +88,28 @@ func parseSandboxPath(value string) (sandboxPath, bool) {
 }
 
 func init() { openSandboxCmd.AddCommand(cpCmd) }
+
+func downloadSandboxFile(
+	ctx context.Context,
+	downloadFn func(context.Context, string, string) (io.ReadCloser, error),
+	remotePath, localPath string,
+) error {
+	download, err := downloadFn(ctx, remotePath, "")
+	if err != nil {
+		return err
+	}
+	defer download.Close()
+	return saveDownload(download, localPath)
+}
+
+func copyAndCloseDownload(output io.WriteCloser, download io.Reader, verify func() error) error {
+	_, err := io.Copy(output, download)
+	if err == nil && verify != nil {
+		err = verify()
+	}
+	closeErr := output.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}

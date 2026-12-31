@@ -3,7 +3,6 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -1143,7 +1142,7 @@ func TestBackendRecoverUnavailablePromotesToRunningAndPublishesRoute(t *testing.
 
 func TestBackendUnverifiedTransitionSuspendsAndRestoresRealProxyRoute(t *testing.T) {
 	store := fastletproxy.NewStore()
-	socket := filepath.Join(t.TempDir(), "p.sock")
+	socket := shortSandboxSocketPath(t, "p.sock")
 	srvCtx, cancelSrv := context.WithCancel(t.Context())
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- (&fastletproxy.ControlServer{Store: store, SocketPath: socket}).Serve(srvCtx) }()

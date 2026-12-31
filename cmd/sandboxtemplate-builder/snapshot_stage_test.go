@@ -32,7 +32,7 @@ func TestNativeVMMStartsWithSelectedTransport(t *testing.T) {
 			firecrackerBin = stub
 			t.Cleanup(func() { firecrackerBin = original })
 			socket := filepath.Join(dir, "api.sock")
-			vm, err := startNativeVMM(socket, filepath.Join(dir, "console"), dir, tc.pci)
+			vm, err := startNativeVMM(t.Context(), socket, filepath.Join(dir, "console"), dir, tc.pci)
 			require.NoError(t, err)
 			defer vm.stop()
 			args, err := os.ReadFile(filepath.Join(dir, "args"))
@@ -109,7 +109,7 @@ func TestWaitForAnyMarkerReturnsTheMatchedMarker(t *testing.T) {
 			if err := os.WriteFile(logPath, []byte(test.log), 0o644); err != nil {
 				t.Fatalf("stage log: %v", err)
 			}
-			got, err := waitForAnyMarker(logPath, 200*time.Millisecond, "SANDBOX_READY", startupFailedMarker)
+			got, err := waitForAnyMarker(t.Context(), logPath, 200*time.Millisecond, "SANDBOX_READY", startupFailedMarker)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("error = %v, want containing %q", err, test.wantErr)
@@ -143,7 +143,7 @@ func TestWaitForAnyMarkerReadsAppendedBytes(t *testing.T) {
 		_, _ = file.WriteString("SANDBOX_READY\n")
 		_ = file.Close()
 	}()
-	got, err := waitForAnyMarker(logPath, 5*time.Second, "SANDBOX_READY")
+	got, err := waitForAnyMarker(t.Context(), logPath, 5*time.Second, "SANDBOX_READY")
 	if err != nil {
 		t.Fatalf("waitForAnyMarker: %v", err)
 	}
@@ -167,6 +167,28 @@ func TestLastMarkerLineMissingLogFallsBackToMarker(t *testing.T) {
 	if got := lastMarkerLine(filepath.Join(t.TempDir(), "missing.log"), startupFailedMarker); got != startupFailedMarker {
 		t.Fatalf("lastMarkerLine = %q, want %q", got, startupFailedMarker)
 	}
+}
+
+func TestFormatStartupFailureErrorIncludesConsoleTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "boot.console.log")
+	content := strings.Repeat("x", consoleLogTailBytes+512) +
+		"\nwarning: update-ca-certificates failed\n" +
+		"mitm_ca_gate: debian anchor missing\n" +
+		"SANDBOX_STARTUP_FAILED mitm_ca_not_installed\n"
+	require.NoError(t, os.WriteFile(logPath, []byte(content), 0o644))
+
+	err := formatStartupFailureError(logPath)
+	require.Error(t, err)
+	msg := err.Error()
+	require.Contains(t, msg, "guest init startup failed: SANDBOX_STARTUP_FAILED mitm_ca_not_installed")
+	require.Contains(t, msg, "warning: update-ca-certificates failed")
+	require.Contains(t, msg, "mitm_ca_gate: debian anchor missing")
+	require.LessOrEqual(t, len(readConsoleLogTail(logPath, consoleLogTailBytes)), consoleLogTailBytes)
+
+	// Missing log still degrades cleanly to the marker-only error.
+	missingErr := formatStartupFailureError(filepath.Join(dir, "missing.log"))
+	require.Equal(t, "guest init startup failed: "+startupFailedMarker, missingErr.Error())
 }
 
 func TestCPUTemplateForVendor(t *testing.T) {
@@ -287,7 +309,7 @@ func testNativeSnapshotStage(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode)
 	raw, err := json.Marshal(spec)
 	require.NoError(t, err)
 	t.Setenv(specEnv, string(raw))
-	require.NoError(t, runSnapshotStage([]string{kernel, rootfs, filepath.Join(work, "vmstate.snap"), filepath.Join(work, "memory.snap")}))
+	require.NoError(t, runSnapshotStage(t.Context(), []string{kernel, rootfs, filepath.Join(work, "vmstate.snap"), filepath.Join(work, "memory.snap")}))
 	raw, err = os.ReadFile(filepath.Join(work, "snapshot-phases.json"))
 	require.NoError(t, err)
 	var phases snapshotPhaseTimings

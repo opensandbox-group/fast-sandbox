@@ -170,6 +170,14 @@ func TestValidateInfraComponents(t *testing.T) {
 	}}}
 	require.NoError(t, valid.ValidateInfraComponents())
 
+	rootHealthPath := *valid.DeepCopy()
+	rootHealthPath.InfraComponents[0].Process.HealthCheck.HTTPGet.Path = "/"
+	require.NoError(t, rootHealthPath.ValidateInfraComponents())
+
+	uncleanHealthPath := *valid.DeepCopy()
+	uncleanHealthPath.InfraComponents[0].Process.HealthCheck.HTTPGet.Path = "/health/"
+	require.ErrorIs(t, uncleanHealthPath.ValidateInfraComponents(), ErrInfraComponentsInvalid)
+
 	duplicatePort := *valid.DeepCopy()
 	second := duplicatePort.InfraComponents[0]
 	second.Name = "envd"

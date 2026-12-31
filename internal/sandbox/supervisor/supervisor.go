@@ -57,11 +57,14 @@ func (s *Supervisor) Run(ctx context.Context, config Config, userArgs []string) 
 	user := exec.Command(userArgs[0], userArgs[1:]...)
 	user.Stdout, user.Stderr, user.Stdin = s.Stdout, s.Stderr, os.Stdin
 	user.SysProcAttr = userProcessAttributes(config.UserCredential)
-	if err := user.Start(); err != nil {
+	started, err := s.startAndTrack(user)
+	if err != nil {
 		s.stopAll(syscall.SIGTERM, defaultStopGrace)
 		return 1, fmt.Errorf("start user process: %w", err)
 	}
-	s.track(user.Process)
+	if !started {
+		return 1, ctx.Err()
+	}
 	userDone := make(chan error, 1)
 	go func() {
 		err := user.Wait()
@@ -75,7 +78,7 @@ func (s *Supervisor) Run(ctx context.Context, config Config, userArgs []string) 
 		s.stopAll(syscall.SIGTERM, defaultStopGrace)
 		return exitCode(err), nil
 	case <-ctx.Done():
-		s.Forward(syscall.SIGTERM)
+		cancel()
 		s.stopAll(syscall.SIGTERM, defaultStopGrace)
 		err := <-userDone
 		return exitCode(err), ctx.Err()
@@ -99,10 +102,13 @@ func (s *Supervisor) startComponent(ctx context.Context, component Component) er
 	command.Stdout, command.Stderr = s.Stdout, s.Stderr
 	command.Env = mergeEnv(os.Environ(), component.Env)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := command.Start(); err != nil {
+	started, err := s.startAndTrack(command)
+	if err != nil {
 		return err
 	}
-	s.track(command.Process)
+	if !started {
+		return nil
+	}
 	go s.monitorComponent(ctx, component, command)
 	return nil
 }
@@ -126,12 +132,15 @@ func (s *Supervisor) monitorComponent(ctx context.Context, component Component, 
 		command.Stdout, command.Stderr = s.Stdout, s.Stderr
 		command.Env = mergeEnv(os.Environ(), component.Env)
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := command.Start(); err != nil {
-			fmt.Fprintf(s.Stderr, "sandbox-init: component %s restart failed: %v\n", component.Name, err)
+		started, startErr := s.startAndTrack(command)
+		if startErr != nil {
+			fmt.Fprintf(s.Stderr, "sandbox-init: component %s restart failed: %v\n", component.Name, startErr)
+			return
+		}
+		if !started {
 			return
 		}
 		fmt.Fprintf(s.Stderr, "sandbox-init: component %s restarted\n", component.Name)
-		s.track(command.Process)
 	}
 }
 
@@ -180,13 +189,19 @@ func (s *Supervisor) stopAll(signal syscall.Signal, grace time.Duration) {
 	}
 }
 
-func (s *Supervisor) track(process *os.Process) {
-	if process == nil {
-		return
-	}
+// startAndTrack atomically checks s.stopping, spawns command, and registers
+// its PID under s.mu so stopAll can never miss a concurrently restarting child.
+func (s *Supervisor) startAndTrack(command *exec.Cmd) (bool, error) {
 	s.mu.Lock()
-	s.processes[process.Pid] = process
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return false, nil
+	}
+	if err := command.Start(); err != nil {
+		return false, err
+	}
+	s.processes[command.Process.Pid] = command.Process
+	return true, nil
 }
 
 func (s *Supervisor) untrack(pid int) {

@@ -40,6 +40,22 @@ type mountInfoEntry struct {
 }
 
 func (v *volumeState) discoverDevices(ctx context.Context, vols []VolumeSpec) (map[string]string, error) {
+	needed := make(map[string]struct{}, len(vols))
+	for _, vol := range vols {
+		needed[vol.FSUUID] = struct{}{}
+	}
+
+	// Fast pre-check: cold-boot drives (attached before InstanceStart) and
+	// already-enumerated PCI hotplug drives are visible without triggering a
+	// synchronous guest PCI bus rescan.
+	if devs, _, err := v.scanBlockDevices(); err == nil && len(devs) >= len(needed) {
+		if matched, matchErr := matchExt4Devices(devs, needed); matchErr != nil {
+			return nil, matchErr
+		} else if len(matched) == len(needed) {
+			return matched, nil
+		}
+	}
+
 	if f, err := os.OpenFile(v.env.pciRescanPath, os.O_WRONLY, 0); err == nil {
 		_, writeErr := f.WriteString("1\n")
 		_ = f.Close()
@@ -50,15 +66,12 @@ func (v *volumeState) discoverDevices(ctx context.Context, vols []VolumeSpec) (m
 		return nil, fmt.Errorf("pci rescan: %w", err)
 	}
 
-	needed := make(map[string]struct{}, len(vols))
-	for _, vol := range vols {
-		needed[vol.FSUUID] = struct{}{}
-	}
 	deadline := time.Now().Add(v.env.pollTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
-	interval := max(v.env.pollInterval, time.Millisecond)
+	maxInterval := max(v.env.pollInterval, time.Millisecond)
+	interval := min(2*time.Millisecond, maxInterval)
 
 	var (
 		matched     map[string]string
@@ -80,6 +93,7 @@ func (v *volumeState) discoverDevices(ctx context.Context, vols []VolumeSpec) (m
 			break
 		}
 		time.Sleep(interval)
+		interval = min(interval*2, maxInterval)
 	}
 	if len(matched) == len(needed) {
 		return matched, nil

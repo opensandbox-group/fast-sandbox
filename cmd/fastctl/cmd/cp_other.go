@@ -80,7 +80,7 @@ func writeStagedDownload(download io.Reader, root, dir *downloadRoot, source, na
 		return err
 	}
 	published = true
-	return nil
+	return out.Close()
 }
 
 type downloadAccess struct {

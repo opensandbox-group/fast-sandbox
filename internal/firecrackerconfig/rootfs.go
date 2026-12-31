@@ -62,7 +62,7 @@ func ResolveKernel(kernelDir, kernelVersion, override string) (string, error) {
 		}
 		name := "vmlinux-" + kernelVersion
 		// The standard Builder uses an unversioned default filename.
-		if kernelVersion == "vmlinux.bin" {
+		if kernelVersion == "vmlinux.bin" || strings.HasPrefix(kernelVersion, "vmlinux-") {
 			name = kernelVersion
 		}
 		path = filepath.Join(kernelDir, name)
