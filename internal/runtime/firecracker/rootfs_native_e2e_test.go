@@ -352,6 +352,9 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 2, journal.record.Version)
 		require.Equal(t, captureRecovered, journal.record.Phase)
+		// Acknowledge publication as the controller does to release the local staging pin.
+		_, err = manager.DeleteSnapshot(ctx, &fastletapi.DeleteSnapshotRequest{Identity: snap.Identity})
+		require.NoError(t, err)
 		require.NoDirExists(t, journal.record.Staging)
 		require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
 		payload, err := os.ReadFile(cachedManifestPath(stateRoot, ref))
@@ -556,7 +559,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 	size, assumedSpillDirect, assumedDiff, memBytes, err := dumpFootprintForCaptureWithDiff(fcCfg.StateRoot, "", plan, os.Stat, engine.spillPrecheckCapacity, nil)
 	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
 	require.Positive(t, size)
-	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
+	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, source.PID, 0, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
 
 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
 	require.NoError(t, os.MkdirAll(cache, 0o700))
