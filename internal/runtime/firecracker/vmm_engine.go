@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,7 +43,9 @@ var (
 )
 
 const (
-	vmmStopExitTimeout       = 2 * time.Second
+	// vmmStopExitTimeout allows kernel exit_mm / EPT teardown headroom when
+	// dozens of multi-GiB microVMs are SIGKILL'd concurrently during batch drain.
+	vmmStopExitTimeout       = 10 * time.Second
 	vmmStopPollInterval      = 20 * time.Millisecond
 	defaultVMMInspectTimeout = 5 * time.Second
 )
@@ -89,6 +92,7 @@ type VMMEngineConfig struct {
 	SnapshotCapacityWait   time.Duration
 	SpillFree              func(string) int64
 	SpillTotal             func(string) int64
+	ReadLiveMemoryBytes    func(sandboxID string, pid int) (int64, error)
 	MaxConcurrentDumps     int
 	SpillBudgetWait        time.Duration
 	TriggerImageGC         func()
@@ -96,11 +100,12 @@ type VMMEngineConfig struct {
 	SyncGuestClock         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
 	StageJailVolume        func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
 	MountGuestVolumes      func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
-	QuiesceGuestVolumes    func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error
+	QuiesceGuestVolumes    func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error)
 	RunFSBVM               FSBVMCommandRunner
 	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
 	RootfsCaptureHooks     *rootfsCaptureHooks
+	PauseOptimizeHooks     *pauseOptimizeHooks
 }
 
 type trackedVM struct {
@@ -1092,7 +1097,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 
-	tracked, _ := e.getTracked(sandboxID)
+	tracked, hasTracked := e.getTracked(sandboxID)
 	binaryPath, jailerPath := e.resolveVMMPaths(state, tracked)
 	binaryName := filepath.Base(binaryPath)
 	jailed := jailerPath != ""
@@ -1154,7 +1159,18 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		}
 	}
 
-	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
+	// Best-effort pre-pause optimization runs strictly after capacity admission
+	// (preserving zero-side-effect ErrInsufficientStorage rejection) and strictly
+	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
+	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
+	pid := e.resolvedPID(state, tracked, hasTracked)
+	preOptimizeRSSBytes, optErr := e.maybeOptimizeCapture(ctx, spec, kind, sandboxID, state, pid, endpoint, prevalidatedDiff != nil)
+	if optErr != nil {
+		_ = os.RemoveAll(plan.staging)
+		return directvm.BootArtifact{}, optErr
+	}
+
+	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, pid, preOptimizeRSSBytes, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
 		_ = os.RemoveAll(plan.staging)
@@ -1259,6 +1275,8 @@ func resolveFullDumpTargets(plan *dumpPlan, diskPath, spillDir string, isOCI boo
 	}
 	if plan.spilled {
 		plan.spillDir = spillDir
+	} else {
+		plan.spillDir = ""
 	}
 	return dumpTargets{
 		rootfs:        rootfs,
@@ -1269,35 +1287,90 @@ func resolveFullDumpTargets(plan *dumpPlan, diskPath, spillDir string, isOCI boo
 	}, nil
 }
 
-func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, state *SandboxState) (spillAcquireResult, string, error) {
+func (e *VMMEngine) readLiveSandboxMemoryBytes(sandboxID string, state *SandboxState, pid int) (int64, bool) {
+	if e.cfg.ReadLiveMemoryBytes != nil {
+		if n, err := e.cfg.ReadLiveMemoryBytes(sandboxID, pid); err == nil && n > 0 {
+			return n, true
+		}
+		return 0, false
+	}
+	if pid > 0 {
+		if rss, err := readProcStatmRSSBytes(pid); err == nil && rss > 0 {
+			if rss > math.MaxInt64 {
+				return math.MaxInt64, true
+			}
+			return int64(rss), true
+		}
+	}
+	if e.cfg.RuntimeCgroups != nil && sandboxID != "" {
+		if stat, err := e.cfg.RuntimeCgroups.ReadSandboxMemoryStat(sandboxID); err == nil && stat.CurrentBytes > 0 {
+			if stat.CurrentBytes > math.MaxInt64 {
+				return math.MaxInt64, true
+			}
+			return int64(stat.CurrentBytes), true
+		}
+	}
+	if state != nil && state.Direct != nil && state.Direct.CgroupPath != "" {
+		if cur, err := readCgroupMemoryCurrentBytes(state.Direct.CgroupPath); err == nil && cur > 0 {
+			return cur, true
+		}
+	}
+	return 0, false
+}
+
+func (e *VMMEngine) acquireFullDumpSlot(
+	ctx context.Context,
+	plan *dumpPlan,
+	state *SandboxState,
+	pid int,
+	preOptimizeRSSBytes int64,
+	diffEligible bool,
+) (spillAcquireResult, string, int64, error) {
 	wantSpill := false
 	candidateSpillDir := ""
-	var need int64
+	var memBytes, need, fullNeed int64
 	preFallbackReason := ""
 
 	if plan.spillRoot != "" {
 		if err := validateSandboxID(plan.snapshotID); err != nil {
 			preFallbackReason = "invalid_snapshot_id"
-		} else if memBytes, ok := spillMemoryBytes(state.Config.Limits.Memory); !ok {
+		} else if parsedMem, ok := spillMemoryBytes(state.Config.Limits.Memory); !ok {
 			preFallbackReason = "invalid_memory_limit"
 		} else if plan.jailed {
 			if info, statErr := os.Stat(filepath.Join(plan.jailRoot(), jailerSpillDirName)); statErr != nil || !info.IsDir() {
 				preFallbackReason = "jail_mount_missing"
 			} else {
 				wantSpill = true
-				need = spillNeedBytes(memBytes)
+				memBytes = parsedMem
+				fullNeed = spillNeedBytes(memBytes)
+				need = fullNeed
 				candidateSpillDir = filepath.Join(plan.spillRoot, plan.snapshotID)
 			}
 		} else {
 			wantSpill = true
-			need = spillNeedBytes(memBytes)
+			memBytes = parsedMem
+			fullNeed = spillNeedBytes(memBytes)
+			need = fullNeed
 			candidateSpillDir = filepath.Join(plan.spillRoot, plan.snapshotID)
+		}
+	}
+
+	if wantSpill && diffEligible {
+		liveBytes, ok := e.readLiveSandboxMemoryBytes(plan.sandboxID, state, pid)
+		// Pre-pause FPR (MADV_DONTNEED) lowers post-optimize host RSS without
+		// clearing earlier KVM dirty-bitmap bits, so keep the pre-FPR RSS floor.
+		if preOptimizeRSSBytes > liveBytes {
+			liveBytes = preOptimizeRSSBytes
+			ok = true
+		}
+		if ok {
+			need = diffSpillNeedBytes(memBytes, liveBytes)
 		}
 	}
 
 	acquired, err := e.spillBudget.acquire(ctx, wantSpill, plan.spillRoot, need)
 	if err != nil {
-		return spillAcquireResult{}, "", err
+		return spillAcquireResult{}, "", 0, err
 	}
 	if acquired.fallbackReason == "" && preFallbackReason != "" {
 		acquired.fallbackReason = preFallbackReason
@@ -1311,7 +1384,7 @@ func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, sta
 			acquired.reservation.Release()
 			acquired, err = e.spillBudget.acquire(ctx, false, "", 0)
 			if err != nil {
-				return spillAcquireResult{}, "", err
+				return spillAcquireResult{}, "", 0, err
 			}
 			acquired.fallbackReason = "spill_mkdir_failed"
 		} else {
@@ -1321,7 +1394,7 @@ func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, sta
 		klog.InfoS("firecracker snapshot spill area unavailable, falling back to staging dump",
 			"spillRoot", plan.spillRoot, "needBytes", need, "waitMs", acquired.waitDuration.Milliseconds(), "reason", acquired.fallbackReason)
 	}
-	return acquired, spillDir, nil
+	return acquired, spillDir, fullNeed, nil
 }
 
 func (e *VMMEngine) recheckFallbackStateRootCapacity(
@@ -1397,17 +1470,69 @@ func (e *VMMEngine) prepareDiffSnapshotParent(ctx context.Context, plan *dumpPla
 	return &candidate
 }
 
+func (e *VMMEngine) reacquireFullDumpSlotAfterDiffFallback(
+	ctx context.Context,
+	plan *dumpPlan,
+	state *SandboxState,
+	pid int,
+	diskPath string,
+	isOCI bool,
+	acquired *spillAcquireResult,
+) (dumpTargets, error) {
+	// Diff unexpectedly degraded to Full after acquiring a tightened /spill
+	// reservation. Release the diff slot and re-acquire for the full memory
+	// footprint (falling back cleanly to StateRoot if /spill cannot hold it).
+	prevWait := acquired.waitDuration
+	acquired.reservation.Release()
+	plan.cleanupSpill()
+	plan.spilled = false
+	e.NotifySpillFreed()
+
+	next, nextSpillDir, _, acqErr := e.acquireFullDumpSlot(ctx, plan, state, pid, 0, false)
+	if acqErr != nil {
+		return dumpTargets{}, acqErr
+	}
+	next.waitDuration += prevWait
+	*acquired = next
+
+	targets, err := resolveFullDumpTargets(plan, diskPath, nextSpillDir, isOCI)
+	if err != nil {
+		return dumpTargets{}, err
+	}
+	if nextSpillDir != "" && !plan.spilled {
+		acquired.reservation.ClearSpill()
+		if acquired.fallbackReason == "" {
+			acquired.fallbackReason = "jail_spill_invisible"
+		}
+	}
+	if err := unlinkStaleDumpTargets(plan, targets.vmstateTarget, targets.memoryTarget, targets.spillDir, targets.jailDumpDir); err != nil {
+		return dumpTargets{}, err
+	}
+	if plan.spilled && targets.spillDir != "" {
+		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
+	}
+	return targets, nil
+}
+
 func (e *VMMEngine) dumpFullSnapshotWindow(
 	ctx context.Context,
 	plan *dumpPlan,
 	state *SandboxState,
+	pid int,
+	preOptimizeRSSBytes int64,
 	diskPath, endpoint string,
 	isOCI bool,
 	precheckNeed, precheckMemBytes int64,
 	assumedSpillDirect, assumedDiff bool,
 	prevalidatedDiff *resolvedDiffCandidate,
 ) error {
-	acquired, spillDir, err := e.acquireFullDumpSlot(ctx, plan, state)
+	diffSpillEligible := isOCI &&
+		prevalidatedDiff != nil &&
+		plan.spillRoot != "" &&
+		probeExistingOrAncestorSparseDir(plan.staging) &&
+		probeExistingOrAncestorSparseDir(plan.spillRoot)
+
+	acquired, spillDir, fullNeed, err := e.acquireFullDumpSlot(ctx, plan, state, pid, preOptimizeRSSBytes, diffSpillEligible)
 	if err != nil {
 		return err
 	}
@@ -1446,6 +1571,12 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
 	}
 	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir, prevalidatedDiff)
+	if plan.spilled && !plan.diffMemory && fullNeed > 0 && acquired.reservedBytes < fullNeed {
+		targets, err = e.reacquireFullDumpSlotAfterDiffFallback(ctx, plan, state, pid, diskPath, isOCI, &acquired)
+		if err != nil {
+			return err
+		}
+	}
 	if assumedDiff && !plan.diffMemory {
 		if capErr := e.recheckDiffToFullStateRootCapacity(ctx, *plan, targets, precheckNeed, precheckMemBytes); capErr != nil {
 			return capErr
@@ -1453,7 +1584,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
-	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
@@ -1462,7 +1592,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	dumpSpan.SetAttributes(
 		attribute.Bool("fast_sandbox.spilled", plan.spilled),
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
-		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
 		attribute.Bool("fast_sandbox.oci_root", isOCI),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 		attribute.Int64("fast_sandbox.spill_wait_ms", acquired.waitDuration.Milliseconds()),
@@ -1481,7 +1610,13 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		return err
 	}
 
-	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
+	// Clone native rootfs strictly after PauseVM so live guest writeback
+	// (including a timed-out optimize_pause syncfs) cannot race the staged
+	// disk against the paused memory snapshot.
+	rootfsCloned := !isOCI && e.cfg.LocalStorage.cloneFunc()(targets.rootfs, stagedRootfs) == nil
+	dumpSpan.SetAttributes(attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned))
+
+	dumpErr := e.executePausedDump(ctx, client, plan, state, &targets, diskPath, stagedRootfs, rootfsCloned, isOCI, snapParent, dumpSpan, acquired.reservation)
 	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
 }
 
@@ -1645,21 +1780,12 @@ func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Cli
 	return causeErr
 }
 
-func (e *VMMEngine) executePausedDump(
+func (e *VMMEngine) consumeDirtyEpochForDump(
 	ctx context.Context,
-	client *Client,
 	plan *dumpPlan,
 	state *SandboxState,
-	targets dumpTargets,
-	stagedRootfs string,
-	rootfsCloned, isOCI bool,
-	snapParent ocitemplate.SnapfilesParent,
-) error {
-	if !rootfsCloned && !isOCI {
-		if _, copyErr := e.cfg.LocalStorage.Prepare(ctx, stagedRootfs, targets.rootfs); copyErr != nil {
-			return fmt.Errorf("copy instance rootfs: %w", copyErr)
-		}
-	}
+	isOCI bool,
+) (string, error) {
 	var (
 		snapshotType    string
 		dirtyEpoch      uint64
@@ -1676,7 +1802,7 @@ func (e *VMMEngine) executePausedDump(
 		)
 	}
 	if saveErr != nil {
-		return saveErr
+		return "", saveErr
 	}
 	if isOCI && trackingEnabled && dirtyEpoch > 0 {
 		identity := state.Config.Identity
@@ -1684,15 +1810,120 @@ func (e *VMMEngine) executePausedDump(
 			identity = *plan.identity
 		}
 		if err := writeDirtyCaptureMeta(plan.staging, identity, dirtyEpoch); err != nil {
-			return fmt.Errorf("record dirty-page capture epoch: %w", err)
+			return "", fmt.Errorf("record dirty-page capture epoch: %w", err)
 		}
+	}
+	return snapshotType, nil
+}
+
+func (e *VMMEngine) retryFullDumpOnStateRootAfterSpillENOSPC(
+	ctx context.Context,
+	client *Client,
+	plan *dumpPlan,
+	state *SandboxState,
+	targets *dumpTargets,
+	diskPath string,
+	isOCI bool,
+	dumpSpan oteltrace.Span,
+	reservation *spillReservation,
+	causeErr error,
+) error {
+	wasDiff := plan.diffMemory
+	plan.cleanupSpill()
+	plan.spilled = false
+	reservation.ClearSpill()
+	e.NotifySpillFreed()
+
+	// A failed CreateSnapshot(Diff) may have already consumed KVM's dirty
+	// bitmap (KVM_GET_DIRTY_LOG), so retrying on StateRoot must always write a
+	// Full memory snapshot rather than risking a silently incomplete Diff.
+	plan.diffMemory = false
+	if wasDiff {
+		plan.diffFallbackReason = "spill_enospc"
+		_ = os.RemoveAll(filepath.Join(plan.staging, parentBlobPinsDirName))
+	}
+
+	if memBytes, ok := spillMemoryBytes(state.Config.Limits.Memory); ok {
+		freeFn := e.cfg.SnapshotFree
+		if freeFn == nil {
+			freeFn = stagingFree
+		}
+		need := spillNeedBytes(memBytes)
+		if free := freeFn(e.cfg.Config.StateRoot); free < need {
+			return fmt.Errorf("%w: spill ENOSPC fallback to StateRoot needs %d bytes, %d free (spill error: %w)",
+				runtimecontract.ErrInsufficientStorage, need, free, causeErr)
+		}
+	}
+
+	fallbackTargets, err := resolveFullDumpTargets(plan, diskPath, "", isOCI)
+	if err != nil {
+		return fmt.Errorf("resolve StateRoot fallback targets after spill ENOSPC: %w", err)
+	}
+	if err := unlinkStaleDumpTargets(plan, fallbackTargets.vmstateTarget, fallbackTargets.memoryTarget, "", fallbackTargets.jailDumpDir); err != nil {
+		return fmt.Errorf("clean StateRoot fallback targets after spill ENOSPC: %w", err)
+	}
+	*targets = fallbackTargets
+
+	if dumpSpan != nil {
+		dumpSpan.SetAttributes(
+			attribute.Bool("fast_sandbox.spilled", false),
+			attribute.Bool("fast_sandbox.diff_memory", false),
+			attribute.String("fast_sandbox.spill_fallback_reason", "spill_enospc"),
+		)
+		if wasDiff {
+			dumpSpan.SetAttributes(attribute.String("fast_sandbox.diff_fallback_reason", "spill_enospc"))
+		}
+	}
+	klog.FromContext(ctx).Info("firecracker snapshot spill hit ENOSPC; retrying full dump on StateRoot",
+		"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "wasDiff", wasDiff)
+
+	snapshotType, err := e.consumeDirtyEpochForDump(ctx, plan, state, isOCI)
+	if err != nil {
+		return err
 	}
 	if err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
 		SnapshotType: snapshotType,
 		SnapshotPath: targets.vmstateTarget,
 		MemFilePath:  targets.memoryTarget,
 	}); err != nil {
-		return fmt.Errorf("create Firecracker snapshot: %w", err)
+		return fmt.Errorf("create Firecracker snapshot on StateRoot after spill ENOSPC: %w", err)
+	}
+	return nil
+}
+
+func (e *VMMEngine) executePausedDump(
+	ctx context.Context,
+	client *Client,
+	plan *dumpPlan,
+	state *SandboxState,
+	targets *dumpTargets,
+	diskPath string,
+	stagedRootfs string,
+	rootfsCloned, isOCI bool,
+	snapParent ocitemplate.SnapfilesParent,
+	dumpSpan oteltrace.Span,
+	reservation *spillReservation,
+) error {
+	if !rootfsCloned && !isOCI {
+		if _, copyErr := e.cfg.LocalStorage.Prepare(ctx, stagedRootfs, targets.rootfs); copyErr != nil {
+			return fmt.Errorf("copy instance rootfs: %w", copyErr)
+		}
+	}
+	snapshotType, err := e.consumeDirtyEpochForDump(ctx, plan, state, isOCI)
+	if err != nil {
+		return err
+	}
+	if err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
+		SnapshotType: snapshotType,
+		SnapshotPath: targets.vmstateTarget,
+		MemFilePath:  targets.memoryTarget,
+	}); err != nil {
+		if !plan.spilled || !isSpillENOSPCError(err) {
+			return fmt.Errorf("create Firecracker snapshot: %w", err)
+		}
+		if retryErr := e.retryFullDumpOnStateRootAfterSpillENOSPC(ctx, client, plan, state, targets, diskPath, isOCI, dumpSpan, reservation, err); retryErr != nil {
+			return retryErr
+		}
 	}
 	if !isOCI {
 		return nil

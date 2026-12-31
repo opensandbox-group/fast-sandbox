@@ -70,6 +70,36 @@ func (h *proxyHarness) request(t *testing.T, ctx context.Context, suffix string)
 	return request
 }
 
+// The route suffix, its escaped segments and the query reach the upstream
+// byte for byte; httputil.ReverseProxy would otherwise decode %2F into a
+// separator and drop query parameters it cannot parse.
+func TestProxyForwardsRequestTargetUnchanged(t *testing.T) {
+	observed := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		observed <- request.RequestURI
+	}))
+	defer upstream.Close()
+	harness := newProxyHarness(t, upstream)
+	defer harness.server.Close()
+
+	for _, suffix := range []string{
+		"/objects/team%2Freport",
+		"/objects/team%252Freport",
+		"/files/caf%C3%A9",
+		"/search?b=2&a=1",
+		"/search?filter=a;b&limit=10",
+		"/search?q=100%&limit=10",
+	} {
+		t.Run(suffix, func(t *testing.T) {
+			response, err := http.DefaultClient.Do(harness.request(t, context.Background(), suffix))
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, suffix, <-observed)
+		})
+	}
+}
+
 func TestProxyStreamsLargeChunkedResponseWithoutBuffering(t *testing.T) {
 	chunk := strings.Repeat("x", 32*1024)
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {

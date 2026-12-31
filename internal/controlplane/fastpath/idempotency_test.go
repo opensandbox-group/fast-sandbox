@@ -77,3 +77,31 @@ func TestCreateSpecHashWithEmptyAndPopulatedVolumes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, hashNil, hashWithVol)
 }
+
+func TestCreateSpecHashAnnotationsNormalization(t *testing.T) {
+	base := &fastpathv2.CreateSandboxRequest{
+		RequestId: "request-a",
+		Image:     "example/image:v1",
+		PoolRef:   "default",
+	}
+	emptyMap := &fastpathv2.CreateSandboxRequest{
+		RequestId:   "request-b",
+		Image:       "example/image:v1",
+		PoolRef:     "default",
+		Annotations: map[string]string{},
+	}
+	withAnn := &fastpathv2.CreateSandboxRequest{
+		RequestId:   "request-c",
+		Image:       "example/image:v1",
+		PoolRef:     "default",
+		Annotations: map[string]string{"opensandbox.io/secure-access": "v1:a"},
+	}
+	hashBase, err := CreateSpecHash(base)
+	require.NoError(t, err)
+	hashEmpty, err := CreateSpecHash(emptyMap)
+	require.NoError(t, err)
+	hashWithAnn, err := CreateSpecHash(withAnn)
+	require.NoError(t, err)
+	require.Equal(t, hashBase, hashEmpty)
+	require.NotEqual(t, hashBase, hashWithAnn)
+}

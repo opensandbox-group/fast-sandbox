@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const execRunnerWaitDelay = 2 * time.Second
+const (
+	execRunnerWaitDelay              = 2 * time.Second
+	defaultMaxConcurrentNetNSDestroy = 16
+)
 
 // Shared iproute2 literals used to build `ip` command lines.
 const (
@@ -104,6 +107,10 @@ type LinuxNetNSDriver struct {
 	readyGatewayCIDR string
 	readyPrivateCIDR string
 	readyEgress      string
+
+	// destroySem bounds concurrent iproute2 subprocess teardowns so burst
+	// sandbox deletions do not storm the kernel's global rtnl_lock / cleanup_net.
+	destroySem chan struct{}
 }
 
 func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
@@ -138,6 +145,7 @@ func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
 		resolverPath: config.ResolverPath, ipCommand: config.IPCommand,
 		iptablesCommand: config.IPTablesCommand, iptablesRestoreCommand: config.IPTablesRestoreCommand,
 		sysctlCommand: config.SysctlCommand,
+		destroySem:    make(chan struct{}, defaultMaxConcurrentNetNSDestroy),
 	}
 }
 
@@ -274,6 +282,14 @@ func (d *LinuxNetNSDriver) Validate(ctx context.Context, slot *Slot) error {
 func (d *LinuxNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
 	if slot == nil {
 		return nil
+	}
+	if d.destroySem != nil {
+		select {
+		case d.destroySem <- struct{}{}:
+			defer func() { <-d.destroySem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	var result error
 	// Delete the host-side veth BEFORE the namespace: its peer lives inside

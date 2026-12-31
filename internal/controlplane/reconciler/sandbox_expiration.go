@@ -168,7 +168,7 @@ func projectExpirationRelease(current, target *apiv1alpha2.Sandbox, stopped bool
 	current.Status.ObservedGeneration = current.Generation
 }
 
-func (r *SandboxReconciler) completeExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, claim *expirationClaim, encoded string) error {
+func (r *SandboxReconciler) completeExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, claim *expirationClaim, encoded string, podLost bool) error {
 	target, err := expirationTarget(sandbox, claim)
 	if err != nil {
 		return err
@@ -189,6 +189,9 @@ func (r *SandboxReconciler) completeExpiration(ctx context.Context, orchestrator
 			return nil
 		}
 		delete(current.Annotations, lifecycle.AnnotationExpiration)
+		if len(current.Spec.Volumes) > 0 && podLost {
+			lifecycle.MarkVolumeReconcilePending(&current)
+		}
 		if current.Status.Runtime.State == apiv1alpha2.RuntimeStopped {
 			lifecycle.ClearPause(&current)
 			lifecycle.ClearPauseGrace(&current)
@@ -265,11 +268,13 @@ func (r *SandboxReconciler) reconcileExpiredCleanup(ctx context.Context, orchest
 	if err != nil {
 		return true, err
 	}
+	podLost := false
 	if claim.Assignment != "" {
-		done, err := r.ensureAssignedRuntimeDeleted(ctx, orchestrator, target)
+		done, lost, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, target, false)
 		if err != nil || !done {
 			return true, err
 		}
+		podLost = lost
 	}
 	if isPublishingCheckpoint(claim.Checkpoint) {
 		cancelSupersededPublishingUpload(ctx, orchestrator, target, claim.Checkpoint)
@@ -295,6 +300,13 @@ func (r *SandboxReconciler) reconcileExpiredCleanup(ctx context.Context, orchest
 			}
 			current.Annotations[annotationExpirationCleanup] = string(remaining)
 		}
+		// Atomically record Pod-loss volume cleanup intent in the same metadata
+		// Update that pops the deferred expiration claim so transient failures
+		// during subsequent ClearAssignment or later non-deleting generations
+		// never drop orphan lease reclamation.
+		if len(current.Spec.Volumes) > 0 && podLost {
+			lifecycle.MarkVolumeReconcilePending(&current)
+		}
 		if err := durable.Update(ctx, &current); err != nil {
 			return err
 		}
@@ -317,11 +329,13 @@ func (r *SandboxReconciler) reconcileDeletingExpirationClaim(ctx context.Context
 	if err != nil {
 		return true, err
 	}
+	podLost := false
 	if claim.Assignment != "" {
-		done, err := r.ensureAssignedRuntimeDeleted(ctx, orchestrator, target)
+		done, lost, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, target, false)
 		if err != nil || !done {
 			return true, err
 		}
+		podLost = lost
 	}
 	if isPublishingCheckpoint(claim.Checkpoint) {
 		cancelSupersededPublishingUpload(ctx, orchestrator, target, claim.Checkpoint)
@@ -341,6 +355,9 @@ func (r *SandboxReconciler) reconcileDeletingExpirationClaim(ctx context.Context
 			return nil
 		}
 		delete(current.Annotations, lifecycle.AnnotationExpiration)
+		if len(current.Spec.Volumes) > 0 && podLost {
+			lifecycle.MarkVolumeReconcilePending(&current)
+		}
 		if err := durable.Update(ctx, &current); err != nil {
 			return err
 		}

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sort"
+	"syscall"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -456,7 +459,15 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 		return recoveredEntry{}, err
 	}
 	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 || (obs.PID > 0 && record.PID != obs.PID) {
-		c.completePendingPlatformStateImport(ctx, &record)
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			if isTransientPlatformStateImportError(err) {
+				// Egress may still be starting during a concurrent Fastlet +
+				// Egress Pod restart; keep the healthy VM fenced so
+				// ReconcileSandbox retries rather than tearing it down.
+				return c.holdFencedAttemptLocked(ctx, record, obs, err)
+			}
+			return c.failRecoveringPendingImportLocked(ctx, record, obs, slotOwner, hasSlot, err)
+		}
 		record.Phase = InstancePhaseRunning
 		record.PausedForCheckpoint = ""
 		record.PausedVolumes = nil
@@ -475,6 +486,75 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, nil), true),
 		slotOwner: slotOwner,
 		hasSlot:   hasSlot,
+	}, nil
+}
+
+// isTransientPlatformStateImportError reports whether a StateKindVault import
+// failure is caused by a transient transport or handler-readiness error (such
+// as Egress still binding its loopback port during a concurrent Fastlet +
+// Egress Pod restart) rather than a deterministic cryptographic, integrity, or
+// capability failure.
+func isTransientPlatformStateImportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var transient interface{ IsTransient() bool }
+	if errors.As(err, &transient) {
+		return transient.IsTransient()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
+}
+
+// failRecoveringPendingImportLocked isolates a per-sandbox StateKindVault
+// import failure during Fastlet startup Recover() so sibling sandboxes on the
+// Pod still recover cleanly. The individual VM is torn down and committed as
+// InstancePhaseTerminalFailed (or fenced RecoveryRequired if exit is unconfirmed).
+func (c *Coordinator) failRecoveringPendingImportLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	slotOwner fastletnetwork.Owner,
+	hasSlot bool,
+	importErr error,
+) (recoveredEntry, error) {
+	teardownErr := c.teardownRecord(ctx, &record, false, nil, true, importErr.Error())
+	if teardownErr == nil {
+		return recoveredEntry{
+			sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
+		}, nil
+	}
+	if errors.Is(teardownErr, ErrExitUnconfirmed) {
+		record.RecoveryRequired = true
+		record.FailureMessage = importErr.Error()
+		_ = c.store.Commit(ctx, record)
+		return recoveredEntry{
+			sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, teardownErr), true),
+			slotOwner: slotOwner,
+			hasSlot:   hasSlot,
+		}, nil
+	}
+	stillOwner, stillHasSlot, slotErr := c.verifiedSlotOwner(record)
+	if slotErr != nil {
+		stillOwner, stillHasSlot = slotOwner, hasSlot
+	}
+	return recoveredEntry{
+		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, teardownErr), true),
+		slotOwner: stillOwner,
+		hasSlot:   stillHasSlot,
 	}, nil
 }
 
@@ -706,7 +786,21 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 		if _, err := c.restoreProtectionLocked(ctx, &record, false); err != nil {
 			return err
 		}
-		c.completePendingPlatformStateImport(ctx, &record)
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			if isTransientPlatformStateImportError(err) {
+				return err
+			}
+			teardownErr := c.teardownRecord(ctx, &record, false, nil, true, err.Error())
+			if teardownErr == nil {
+				return nil
+			}
+			if errors.Is(teardownErr, ErrExitUnconfirmed) {
+				record.RecoveryRequired = true
+				record.FailureMessage = err.Error()
+				_ = c.store.Commit(ctx, record)
+			}
+			return teardownErr
+		}
 		record.Phase = InstancePhaseRunning
 		if obs.PID > 0 {
 			record.PID = obs.PID

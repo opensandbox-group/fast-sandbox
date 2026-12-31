@@ -997,13 +997,16 @@ func (r *fakeRestoreInfra) QualifyRestore(_ context.Context, _ directvm.VMRef, _
 type fakeStateMover struct {
 	events *eventLog
 
-	mu            sync.Mutex
-	exportData    map[runtimecontract.StateKind][]byte
-	exportErrKind runtimecontract.StateKind
-	exportErr     error
-	importErr     error
-	exported      []runtimecontract.StateKind
-	imported      []runtimecontract.StateKind
+	mu                   sync.Mutex
+	exportData           map[runtimecontract.StateKind][]byte
+	exportErrKind        runtimecontract.StateKind
+	exportErr            error
+	importErrKind        runtimecontract.StateKind
+	importErr            error
+	exported             []runtimecontract.StateKind
+	imported             []runtimecontract.StateKind
+	lastTransferIdentity runtimecontract.StateTransferIdentity
+	sawTransferIdentity  bool
 }
 
 func newFakeStateMover(events *eventLog) *fakeStateMover {
@@ -1035,20 +1038,28 @@ func (m *fakeStateMover) ExportState(_ context.Context, _ string, kind runtimeco
 	return os.WriteFile(bundlePath, data, 0o600)
 }
 
-func (m *fakeStateMover) ImportState(_ context.Context, _ string, kind runtimecontract.StateKind, _ string) error {
+func (m *fakeStateMover) ImportState(ctx context.Context, _ string, kind runtimecontract.StateKind, _ string) error {
 	m.events.add("stateMover.Import:" + string(kind))
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if id, ok := runtimecontract.StateTransferIdentityFromContext(ctx); ok {
+		m.lastTransferIdentity = id
+		m.sawTransferIdentity = true
+	}
 	m.imported = append(m.imported, kind)
-	return m.importErr
+	if m.importErr != nil && (m.importErrKind == "" || m.importErrKind == kind) {
+		return m.importErr
+	}
+	return nil
 }
 
 type fakeTemplateStateMover struct {
 	*fakeStateMover
-	templateExportErr error
-	templateImportErr error
-	templateExported  []runtimecontract.StateKind
-	templateImported  []runtimecontract.StateKind
+	templateExportErr     error
+	templateImportErrKind runtimecontract.StateKind
+	templateImportErr     error
+	templateExported      []runtimecontract.StateKind
+	templateImported      []runtimecontract.StateKind
 }
 
 func (m *fakeTemplateStateMover) ExportTemplateState(_ context.Context, _ string, kind runtimecontract.StateKind, bundlePath string) error {
@@ -1069,12 +1080,19 @@ func (m *fakeTemplateStateMover) ExportTemplateState(_ context.Context, _ string
 	return os.WriteFile(bundlePath, data, 0o600)
 }
 
-func (m *fakeTemplateStateMover) ImportTemplateState(_ context.Context, _ string, kind runtimecontract.StateKind, _ string) error {
+func (m *fakeTemplateStateMover) ImportTemplateState(ctx context.Context, _ string, kind runtimecontract.StateKind, _ string) error {
 	m.events.add("stateMover.ImportTemplate:" + string(kind))
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if id, ok := runtimecontract.StateTransferIdentityFromContext(ctx); ok {
+		m.lastTransferIdentity = id
+		m.sawTransferIdentity = true
+	}
 	m.templateImported = append(m.templateImported, kind)
-	return m.templateImportErr
+	if m.templateImportErr != nil && (m.templateImportErrKind == "" || m.templateImportErrKind == kind) {
+		return m.templateImportErr
+	}
+	return nil
 }
 
 type testHarness struct {

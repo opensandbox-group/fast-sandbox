@@ -12,12 +12,15 @@ import (
 )
 
 const (
-	AnnotationPause             = "sandbox.fast.io/pause-lifecycle"
-	AnnotationResume            = "sandbox.fast.io/resume-decision"
-	AnnotationExpiration        = "sandbox.fast.io/expiration-claim"
-	AnnotationExpirationCleanup = "sandbox.fast.io/expiration-cleanup"
-	AnnotationPauseGraceApplied = "sandbox.fast.io/pause-grace-applied"
-	AnnotationPausedExpired     = "sandbox.fast.io/paused-expired"
+	AnnotationPause                  = "sandbox.fast.io/pause-lifecycle"
+	AnnotationResume                 = "sandbox.fast.io/resume-decision"
+	AnnotationExpiration             = "sandbox.fast.io/expiration-claim"
+	AnnotationExpirationCleanup      = "sandbox.fast.io/expiration-cleanup"
+	AnnotationPauseGraceApplied      = "sandbox.fast.io/pause-grace-applied"
+	AnnotationPausedExpired          = "sandbox.fast.io/paused-expired"
+	AnnotationVolumeReconcilePending = "sandbox.fast.io/volume-reconcile-pending"
+
+	annotationValueTrue = "true"
 
 	DefaultPausedRetention    = 90 * 24 * time.Hour
 	DefaultMaxPausedRetention = time.Duration(0)
@@ -213,6 +216,14 @@ type PauseRecord struct {
 	OriginalExpireTime *metav1.Time     `json:"originalExpireTime,omitempty"`
 	SpecExpireTime     *metav1.Time     `json:"specExpireTime,omitempty"`
 	PausedExpireTime   *metav1.Time     `json:"pausedExpireTime,omitempty"`
+	// Optimize records whether best-effort pre-pause checkpoint optimization
+	// was requested for this single pause transition.
+	Optimize bool `json:"optimize,omitempty"`
+}
+
+// PauseOptions carries optional per-transition intent persisted on PauseRecord.
+type PauseOptions struct {
+	Optimize bool
 }
 
 // ResumeRecord tracks the committed decision of an accepted Resume for
@@ -406,6 +417,12 @@ func RequeueAfterForExpiration(deadline *metav1.Time, now time.Time, maxInterval
 // before the previous record was consumed, a fresh PauseRecord is created and
 // spec.state is persisted as Paused.
 func AcceptPause(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, cfg RetentionConfig) (*PauseRecord, error) {
+	return AcceptPauseWithOptions(sandbox, requestID, now, cfg, PauseOptions{})
+}
+
+// AcceptPauseWithOptions commits the pause lifecycle record with optional
+// single-use transition hints atomically alongside spec.state=Paused.
+func AcceptPauseWithOptions(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, cfg RetentionConfig, opts PauseOptions) (*PauseRecord, error) {
 	if sandbox.Annotations[AnnotationExpiration] != "" {
 		return nil, ErrExpired
 	}
@@ -443,6 +460,7 @@ func AcceptPause(sandbox *apiv1alpha2.Sandbox, requestID string, now time.Time, 
 		OriginalExpireTime: RuntimeExpiration(sandbox).DeepCopy(),
 		SpecExpireTime:     sandbox.Spec.ExpireTime.DeepCopy(),
 		PausedExpireTime:   pausedDeadline,
+		Optimize:           opts.Optimize,
 	}
 	if err := setRecord(sandbox, AnnotationPause, record); err != nil {
 		return nil, err
@@ -492,7 +510,7 @@ func ApplyPauseRollback(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg Retenti
 			if sandbox.Annotations == nil {
 				sandbox.Annotations = make(map[string]string)
 			}
-			sandbox.Annotations[AnnotationPauseGraceApplied] = "true"
+			sandbox.Annotations[AnnotationPauseGraceApplied] = annotationValueTrue
 			return sandbox.Spec.ExpireTime.DeepCopy()
 		}
 	}
@@ -591,7 +609,21 @@ func MarkPausedExpired(sandbox *apiv1alpha2.Sandbox) {
 	if sandbox.Annotations == nil {
 		sandbox.Annotations = make(map[string]string)
 	}
-	sandbox.Annotations[AnnotationPausedExpired] = "true"
+	sandbox.Annotations[AnnotationPausedExpired] = annotationValueTrue
+}
+
+func VolumeReconcilePending(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && sandbox.Annotations != nil && sandbox.Annotations[AnnotationVolumeReconcilePending] != ""
+}
+
+func MarkVolumeReconcilePending(sandbox *apiv1alpha2.Sandbox) {
+	if sandbox == nil {
+		return
+	}
+	if sandbox.Annotations == nil {
+		sandbox.Annotations = make(map[string]string)
+	}
+	sandbox.Annotations[AnnotationVolumeReconcilePending] = annotationValueTrue
 }
 
 func Clear(sandbox *apiv1alpha2.Sandbox) {

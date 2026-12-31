@@ -1119,6 +1119,43 @@ func TestSandboxTemplateReconcileInvalidMitmCertificateCleansStalePod(t *testing
 	}
 }
 
+// A generation that fails output validation must still replace the builder
+// of the previous generation, which would otherwise publish obsolete
+// artifacts after the template has already failed.
+func TestSandboxTemplateReconcileInvalidOutputCleansStalePod(t *testing.T) {
+	namespace, name := "tenant-a", "invalid-output"
+	template := newSandboxTemplate(namespace, name)
+	dir := t.TempDir()
+	writeArtifactStoreFile(t, dir, artifactstore.StoreKey, "s3://bucket/sandbox-images/")
+	reconciler := newSandboxTemplateReconciler(t, template)
+	reconciler.ArtifactStore = artifactstore.Loader{Dir: dir}
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+
+	reconcileOnce(t, reconciler, key)
+	if pods := listBuilderPods(t, reconciler, namespace); len(pods) != 1 {
+		t.Fatalf("expected one build pod, got %d", len(pods))
+	}
+
+	// Generation 2 publishes somewhere other than the platform store.
+	if err := reconciler.Get(context.Background(), key, template); err != nil {
+		t.Fatalf("get template: %v", err)
+	}
+	template.Generation = 2
+	template.Spec.Output.Publish = "s3://elsewhere/store"
+	if err := reconciler.Update(context.Background(), template); err != nil {
+		t.Fatalf("update template: %v", err)
+	}
+	reconcileOnce(t, reconciler, key)
+
+	updated := getSandboxTemplate(t, reconciler, key)
+	if condition := findBuildCondition(t, &updated); updated.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed || condition.Reason != "InvalidOutput" {
+		t.Fatalf("expected an InvalidOutput failure, got phase %s and %+v", updated.Status.Phase, condition)
+	}
+	if pods := listBuilderPods(t, reconciler, namespace); len(pods) != 0 {
+		t.Fatalf("expected the generation 1 build pod to be deleted, got %d pods", len(pods))
+	}
+}
+
 func TestSandboxTemplateReconcileMountsMitmCertificate(t *testing.T) {
 	namespace, name := "tenant-a", "golden-mitm"
 	template := newSandboxTemplate(namespace, name)

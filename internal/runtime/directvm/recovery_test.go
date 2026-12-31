@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,14 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
+
+type stubTransientError struct {
+	msg       string
+	transient bool
+}
+
+func (e stubTransientError) Error() string     { return e.msg }
+func (e stubTransientError) IsTransient() bool { return e.transient }
 
 func TestRecoverAbortsBeforeSlotReconcileOnUnreadableInventory(t *testing.T) {
 	t.Parallel()
@@ -430,6 +439,8 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		require.Len(t, recovered, 1)
 		require.True(t, recovered[0].Observation.VerifiedRunning())
 		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, h.stateMover.imported)
+		require.True(t, h.stateMover.sawTransferIdentity, "Recover must attach durable StateTransferIdentity on ctx")
+		require.Equal(t, id, h.stateMover.lastTransferIdentity.Identity)
 
 		events := h.events.snapshot()
 		require.Less(t, indexOf(events, "stateMover.Import:policy"), indexOf(events, "store.Commit:Running"))
@@ -462,6 +473,149 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
 		require.False(t, rec.PendingPlatformStateImport)
 		require.False(t, rec.RecoveryRequired)
+	})
+
+	t.Run("Recover isolates StateKindVault failure to TerminalFailed without blocking sibling sandboxes", func(t *testing.T) {
+		t.Parallel()
+		h, badID, _ := seedStartingCheckpoint(t, "sb-rec-vault-bad", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("vault AAD mismatch")
+
+		// Seed a healthy sibling sandbox on the same Pod.
+		goodID := makeIdentity("sb-rec-sibling-good", 1, 1)
+		goodInput := makeEnsureInput(goodID, "ubuntu:22.04")
+		goodSlot, err := h.network.Acquire(context.Background(), fastletnetwork.Owner{
+			SandboxUID:         goodID.SandboxUID,
+			SandboxName:        goodID.Name,
+			SandboxNamespace:   goodID.Namespace,
+			InstanceGeneration: goodID.InstanceGeneration,
+			RuntimeInstanceID:  goodID.RuntimeInstanceID,
+			AssignmentAttempt:  goodID.AssignmentAttempt,
+			ResidualProcess:    runtimecatalog.ResidualProcessFirecracker,
+		})
+		require.NoError(t, err)
+		h.vmm.setVM(goodID, fakeVMRuntime{state: directvm.VMProcessRunning, bootVerified: true, pid: 5151})
+		h.store.seed(directvm.InstanceRecord{
+			Attempt:    directvm.VMRef{Identity: goodID, ContainerID: goodID.RuntimeInstanceID},
+			Config:     goodInput.Sandbox,
+			Phase:      directvm.InstancePhaseRunning,
+			Source:     directvm.ArtifactRef{Ref: "ubuntu:22.04", Digest: "sha256:good"},
+			Prepared:   &directvm.PreparedBoot{Boot: directvm.BootParameters{Kind: directvm.BootKindCold}},
+			Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: goodSlot.ID, IP: goodSlot.IP}},
+			PID:        5151,
+			CreatedAt:  h.now.Unix(),
+		})
+		h.events.reset()
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err, "single-sandbox vault import failure must not fail pod-wide Recover")
+		require.Len(t, recovered, 2)
+
+		byUID := map[string]*runtimecontract.Sandbox{}
+		for _, sb := range recovered {
+			byUID[sb.Config.Identity.SandboxUID] = sb
+		}
+		require.True(t, byUID[goodID.SandboxUID].Observation.VerifiedRunning())
+		require.Equal(t, runtimecontract.ObservationTerminalFailed, byUID[badID.SandboxUID].Observation.State)
+		require.Contains(t, byUID[badID.SandboxUID].Observation.Message, "vault AAD mismatch")
+
+		badRec, ok := h.store.get(badID.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, badRec.Phase)
+		require.True(t, badRec.ResourcesReleased)
+		_, badHasSlot := h.network.Lookup(badID.SandboxUID)
+		require.False(t, badHasSlot, "failed sandbox slot must be released")
+		_, goodHasSlot := h.network.Lookup(goodID.SandboxUID)
+		require.True(t, goodHasSlot, "sibling sandbox slot must stay bound")
+	})
+
+	t.Run("ReconcileSandbox converges StateKindVault failure to TerminalFailed", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-reconcile-vault-bad", true)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("unknown kid")
+
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
+		require.True(t, rec.ResourcesReleased)
+		require.Contains(t, rec.FailureMessage, "unknown kid")
+	})
+
+	t.Run("Recover keeps healthy VM fenced on transient Egress error and ReconcileSandbox recovers when Egress returns", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-rec-vault-transient", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = fmt.Errorf("dial tcp 127.0.0.1:18080: %w", syscall.ECONNREFUSED)
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+
+		// Healthy VM must NOT be torn down on transient connection refused; it stays fenced for retry.
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+		require.True(t, rec.RecoveryRequired)
+		require.True(t, rec.PendingPlatformStateImport)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// A still-transient error during ReconcileSandbox also keeps the VM alive.
+		err = h.coord.ReconcileSandbox(context.Background(), id)
+		require.Error(t, err)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// Once Egress finishes binding its loopback port, ReconcileSandbox completes import and adopts Running.
+		h.stateMover.importErr = nil
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok = h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
+		require.False(t, rec.RecoveryRequired)
+		require.False(t, rec.PendingPlatformStateImport)
+	})
+
+	t.Run("Recover respects IsTransient interface for HTTP 503 vs HTTP 409", func(t *testing.T) {
+		t.Parallel()
+		// 503-style IsTransient()=true keeps VM fenced.
+		h503, id503, _ := seedStartingCheckpoint(t, "sb-rec-vault-503", false)
+		h503.stateMover.importErrKind = runtimecontract.StateKindVault
+		h503.stateMover.importErr = stubTransientError{msg: "HTTP 503: vault starting", transient: true}
+
+		_, err := h503.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec503, ok := h503.store.get(id503.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec503.Phase)
+		require.True(t, rec503.RecoveryRequired)
+		require.NotContains(t, h503.events.snapshot(), "vmm.Stop")
+
+		// 409-style IsTransient()=false tears down to TerminalFailed.
+		h409, id409, _ := seedStartingCheckpoint(t, "sb-rec-vault-409", false)
+		h409.stateMover.importErrKind = runtimecontract.StateKindVault
+		h409.stateMover.importErr = stubTransientError{msg: "HTTP 409: unknown kid", transient: false}
+
+		_, err = h409.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec409, ok := h409.store.get(id409.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec409.Phase)
+		require.True(t, rec409.ResourcesReleased)
+	})
+
+	t.Run("EnsureSandbox replay rolls back Starting attempt when StateKindVault fails", func(t *testing.T) {
+		t.Parallel()
+		h, id, input := seedStartingCheckpoint(t, "sb-ensure-vault-bad", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("vault tampered")
+
+		_, err := h.coord.EnsureSandbox(context.Background(), input)
+		require.ErrorContains(t, err, "vault tampered")
+		_, exists := h.store.get(id.SandboxUID)
+		require.False(t, exists)
+		_, hasSlot := h.network.Lookup(id.SandboxUID)
+		require.False(t, hasSlot)
 	})
 }
 

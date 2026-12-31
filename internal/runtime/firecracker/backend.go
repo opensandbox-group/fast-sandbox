@@ -68,7 +68,7 @@ type BackendConfig struct {
 	SyncGuestClock              func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
 	StageJailVolume             func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
 	MountGuestVolumes           func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
-	QuiesceGuestVolumes         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error
+	QuiesceGuestVolumes         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error)
 	ImageGCInterval             time.Duration
 	ImageCacheLimitBytes        int64
 	ImageDeliveryAttemptTimeout time.Duration

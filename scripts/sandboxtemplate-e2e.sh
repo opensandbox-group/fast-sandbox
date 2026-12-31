@@ -238,7 +238,7 @@ for fmt in "${FORMATS[@]}"; do
     assert "snapshot restore produced a guest heartbeat" grep -q "SANDBOX_HEARTBEAT" "$BUILD/restore.console.log"
     assert "manifest records the baked guest network" jq -e '.guestNetwork.iface == "eth0" and .guestNetwork.ip == "172.30.0.3" and .guestNetwork.mac == "02:00:00:00:00:01" and .guestNetwork.gateway == "172.30.0.1"' "$BUILD/manifest.json"
     assert "boot args bake the static guest IP" grep -q "ip=172.30.0.3::172.30.0.1:255.255.255.0::eth0:off" "$BUILD/boot.console.log"
-    assert "manifest marks the template booted and restore-validated" jq -e '.validation.booted == true and .validation.restored == true' "$BUILD/manifest.json"
+    assert "manifest lists the full native snapshot" jq -e '.files | has("rootfs.ext4") and has("vmstate.snap") and has("memory.snap")' "$BUILD/manifest.json"
 
     # --- env contract --------------------------------------------------------
     # Assert the exact merge semantics from both sides: the baked

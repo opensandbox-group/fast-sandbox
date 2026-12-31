@@ -861,6 +861,9 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 	if plan.sharedDir == "" {
 		return plan.importIt(plan.path)
 	}
+	if err := os.MkdirAll(plan.sharedDir, 0o755); err != nil {
+		return fmt.Errorf("create shared state import directory: %w", err)
+	}
 	staging, err := os.MkdirTemp(plan.sharedDir, "state-import-")
 	if err != nil {
 		return fmt.Errorf("stage verified state for handler: %w", err)
@@ -992,7 +995,11 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	if !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("staged %s is not a regular file", name)
 	}
-	return info.Size(), nil
+	_, allocated, err := artifacts.AllocatedFileBytes(fullPath)
+	if err != nil {
+		return 0, err
+	}
+	return allocated, nil
 }
 
 func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
@@ -1039,7 +1046,16 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 			return snapshotManifestEntries{}, err
 		}
 		rootfsSize = upper.VirtualSizeBytes
-		sizeBytes += rootfsSize
+		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			_, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return snapshotManifestEntries{}, fmt.Errorf("stat staged %s: %w", name, statErr)
+			}
+			sizeBytes += allocated
+		}
 	}
 	return snapshotManifestEntries{
 		Files:          files,

@@ -14,7 +14,20 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const instrumentationName = "fast-sandbox"
+const (
+	instrumentationName = "fast-sandbox"
+
+	ExecutionModeAttribute  = "fast_sandbox.execution_mode"
+	ExecutionModeBackground = "background"
+)
+
+// BackgroundExecutionAttr tags spans that run detached from an admitting
+// request's synchronous lifetime while still continuing its trace, so APM UIs
+// and trace-latency analyzers can separate background work from synchronous
+// API duration.
+func BackgroundExecutionAttr() attribute.KeyValue {
+	return attribute.String(ExecutionModeAttribute, ExecutionModeBackground)
+}
 
 // suppressedTracer hands out no-op spans under a WithoutTracing context.
 var suppressedTracer = noop.NewTracerProvider().Tracer(instrumentationName)

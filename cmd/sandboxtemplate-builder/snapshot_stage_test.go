@@ -169,6 +169,28 @@ func TestLastMarkerLineMissingLogFallsBackToMarker(t *testing.T) {
 	}
 }
 
+func TestFormatStartupFailureErrorIncludesConsoleTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "boot.console.log")
+	content := strings.Repeat("x", consoleLogTailBytes+512) +
+		"\nwarning: update-ca-certificates failed\n" +
+		"mitm_ca_gate: debian anchor missing\n" +
+		"SANDBOX_STARTUP_FAILED mitm_ca_not_installed\n"
+	require.NoError(t, os.WriteFile(logPath, []byte(content), 0o644))
+
+	err := formatStartupFailureError(logPath)
+	require.Error(t, err)
+	msg := err.Error()
+	require.Contains(t, msg, "guest init startup failed: SANDBOX_STARTUP_FAILED mitm_ca_not_installed")
+	require.Contains(t, msg, "warning: update-ca-certificates failed")
+	require.Contains(t, msg, "mitm_ca_gate: debian anchor missing")
+	require.LessOrEqual(t, len(readConsoleLogTail(logPath, consoleLogTailBytes)), consoleLogTailBytes)
+
+	// Missing log still degrades cleanly to the marker-only error.
+	missingErr := formatStartupFailureError(filepath.Join(dir, "missing.log"))
+	require.Equal(t, "guest init startup failed: "+startupFailedMarker, missingErr.Error())
+}
+
 func TestCPUTemplateForVendor(t *testing.T) {
 	tests := []struct {
 		vendor string

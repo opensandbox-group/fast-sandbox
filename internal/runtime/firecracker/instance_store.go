@@ -529,7 +529,7 @@ func readStateLocked(directory, sandboxUID string) (*SandboxState, error) {
 }
 
 func shouldSyncRecord(record directvm.InstanceRecord) bool {
-	if record.ResourcesReleased {
+	if record.ResourcesReleased || record.RWORecoveryAll || len(record.RWORecoveryClaims) > 0 {
 		return true
 	}
 	switch record.Phase {
@@ -588,6 +588,8 @@ func recordToSandboxState(record directvm.InstanceRecord, existing *SandboxState
 			PausedForCheckpoint:        record.PausedForCheckpoint,
 			PausedVolumes:              clonePausedVolumeHandles(record.PausedVolumes),
 			RollbackCheckpointVolumes:  record.RollbackCheckpointVolumes,
+			RWORecoveryAll:             record.RWORecoveryAll,
+			RWORecoveryClaims:          slices.Clone(record.RWORecoveryClaims),
 			ResourcesReleased:          record.ResourcesReleased,
 		},
 	}
@@ -679,6 +681,8 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 		PausedForCheckpoint:        env.PausedForCheckpoint,
 		PausedVolumes:              clonePausedVolumeHandles(env.PausedVolumes),
 		RollbackCheckpointVolumes:  env.RollbackCheckpointVolumes,
+		RWORecoveryAll:             env.RWORecoveryAll,
+		RWORecoveryClaims:          slices.Clone(env.RWORecoveryClaims),
 		FailureMessage:             state.FailureMessage,
 		ResourcesReleased:          env.ResourcesReleased,
 	}, nil

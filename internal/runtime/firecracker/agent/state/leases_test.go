@@ -370,6 +370,35 @@ func TestRecoverTruncatesPartialTail(t *testing.T) {
 	require.Equal(t, complete, string(payload))
 }
 
+// A crash during the very first append leaves only a partial line. It is
+// truncated like any other torn tail, so later entries start on a clean line
+// and the journal still replays after the next restart.
+func TestRecoverTruncatesPartialFirstLine(t *testing.T) {
+	root := t.TempDir()
+	state, err := New(root)
+	require.NoError(t, err)
+	journalPath := filepath.Join(root, "agent", JournalFileName)
+	partial := `{"requestId":"req-1","op":"pin-image","podUid":"pod-1","args":{"image":"img-`
+	require.NoError(t, os.WriteFile(journalPath, []byte(partial), 0o640))
+	require.NoError(t, state.Close())
+
+	recovered, err := New(root)
+	require.NoError(t, err)
+	payload, err := os.ReadFile(journalPath)
+	require.NoError(t, err)
+	require.Empty(t, payload)
+	_, err = recovered.PinImage(identity("req-2", "pod-1"), "img-a", func() (string, error) {
+		return pinDigest("img-a"), nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, recovered.Close())
+
+	restarted, err := New(root)
+	require.NoError(t, err)
+	defer restarted.Close()
+	require.Equal(t, 1, restarted.Snapshot().PinCount)
+}
+
 func TestRecoverFailsOnMidFileCorruption(t *testing.T) {
 	root := t.TempDir()
 	state, err := New(root)

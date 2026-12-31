@@ -1095,6 +1095,86 @@ func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
+func TestRecoverPublishingTaskPreservesOptimizeOnReplay(t *testing.T) {
+	optTrue := true
+	base := newSnapshotRuntime()
+	rec := &stubPublishRecovererRuntime{
+		snapshotRuntime: base,
+		resumeCh:        make(chan string, 2),
+		resumeBlock:     make(chan struct{}),
+		recovered: []RecoveredPublishingTask{
+			{
+				Identity:        snapshotIdentityFor("uid-opt-true"),
+				SnapshotID:      "snap-opt-true",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				Optimize:        &optTrue,
+				LocalConsumable: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-opt-true",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					ArtifactDigest: "1111111111111111111111111111111111111111111111111111111111111111",
+					SizeBytes:      4096,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+			{
+				Identity:        snapshotIdentityFor("uid-opt-legacy"),
+				SnapshotID:      "snap-opt-legacy",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				Optimize:        nil, // legacy .publish-task.json without persisted Optimize
+				LocalConsumable: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-opt-legacy",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+					ArtifactDigest: "2222222222222222222222222222222222222222222222222222222222222222",
+					SizeBytes:      4096,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+		},
+	}
+	t.Cleanup(func() { close(rec.resumeBlock) })
+
+	manager, err := newTestSandboxManagerWithConfig(rec, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, manager.Recover(t.Context()))
+
+	// Replay with Optimize=true adopts the recovered Publishing task instead of failing with ErrorConflict.
+	replayTrue := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-true",
+		Identity:  snapshotIdentityFor("uid-opt-true"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: true},
+	}
+	resp, err := manager.CreateSnapshot(t.Context(), replayTrue)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionExisting, resp.Disposition)
+	require.Equal(t, "snap-opt-true", resp.Snapshot.SnapshotID)
+
+	// Replay with mismatched Optimize=false still conflicts when persisted Optimize is known.
+	replayMismatch := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-mismatch",
+		Identity:  snapshotIdentityFor("uid-opt-true"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: false},
+	}
+	_, err = manager.CreateSnapshot(t.Context(), replayMismatch)
+	requireFastletCode(t, err, fastletapi.ErrorConflict)
+
+	// Legacy recovered task (Optimize==nil) remains compatible with an Optimize=true replay.
+	replayLegacy := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-legacy",
+		Identity:  snapshotIdentityFor("uid-opt-legacy"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: true},
+	}
+	legacyResp, err := manager.CreateSnapshot(t.Context(), replayLegacy)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionExisting, legacyResp.Disposition)
+	require.Equal(t, "snap-opt-legacy", legacyResp.Snapshot.SnapshotID)
+}
+
 type pinObserverStubRuntime struct {
 	*stubPublishRecovererRuntime
 	mu       sync.Mutex
@@ -1626,6 +1706,45 @@ func TestCreateSnapshotSetsKeepPausedOnlyForCheckpoints(t *testing.T) {
 		require.NotNil(t, runtime.lastInput)
 		require.False(t, runtime.lastInput.KeepPaused)
 		runtime.mu.Unlock()
+	})
+
+	t.Run("checkpoint_forwards_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-true")
+		req.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		runtime.mu.Lock()
+		require.NotNil(t, runtime.lastInput)
+		require.True(t, runtime.lastInput.Optimize)
+		runtime.mu.Unlock()
+	})
+
+	t.Run("checkpoint_replay_rejects_mismatched_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-replay")
+		req.Snapshot.Optimize = false
+		first, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+
+		sameReplay, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, sameReplay.Disposition)
+
+		mismatch := checkpointRequest("ckpt-optimize-replay")
+		mismatch.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), mismatch)
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorConflict, failure.Code)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
 	})
 }
 

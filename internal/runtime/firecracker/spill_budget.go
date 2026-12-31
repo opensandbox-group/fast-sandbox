@@ -2,6 +2,8 @@ package firecracker
 
 import (
 	"context"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -50,6 +52,7 @@ type spillReservationEntry struct {
 type spillAcquireResult struct {
 	reservation    *spillReservation
 	spilled        bool
+	reservedBytes  int64
 	waitDuration   time.Duration
 	inflightCount  int
 	inflightBytes  int64
@@ -131,6 +134,44 @@ func stagingTotal(root string) int64 {
 
 func spillNeedBytes(memBytes int64) int64 {
 	return memBytes + memBytes/8 + (64 << 20)
+}
+
+// diffSpillNeedBytes sizes the /spill reservation for an eligible Diff memory
+// dump from observed live VM memory (VMM RSS or cgroup memory.current) plus
+// safety headroom, capped at spillNeedBytes(memBytes). When live memory cannot
+// be observed (liveBytes <= 0), it falls back conservatively to the full limit.
+func diffSpillNeedBytes(memBytes, liveBytes int64) int64 {
+	fullNeed := spillNeedBytes(memBytes)
+	if liveBytes <= 0 || liveBytes >= memBytes {
+		return fullNeed
+	}
+	return spillNeedBytes(liveBytes)
+}
+
+func readCgroupMemoryCurrentBytes(cgroupPath string) (int64, error) {
+	raw, err := os.ReadFile(filepath.Join(cgroupPath, "memory.current"))
+	if err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if value > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(value), nil
+}
+
+func isSpillENOSPCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no space left on device") || strings.Contains(msg, "enospc") || strings.Contains(msg, "os error 28")
 }
 
 // potentialCapacity reports the maximum spill headroom root can provide once
@@ -299,6 +340,7 @@ func (b *spillBudget) acquire(
 			return spillAcquireResult{
 				reservation:   res,
 				spilled:       true,
+				reservedBytes: need,
 				waitDuration:  time.Since(started),
 				inflightCount: inflightCount + 1,
 				inflightBytes: inflightBytes + need,

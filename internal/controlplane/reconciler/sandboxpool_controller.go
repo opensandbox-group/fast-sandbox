@@ -2869,7 +2869,8 @@ func summarizePoolFastlets(
 	}
 	for index := range pods {
 		pod := &pods[index]
-		if placement.PodDrainRequested(pod) {
+		draining := placement.PodDrainRequested(pod)
+		if draining {
 			fastlets.Draining++
 		}
 		capacity, err := fastletsettings.DecodeCommitmentCapacity(pod.Annotations[fastletsettings.CommitmentCapacityAnnotation])
@@ -2881,7 +2882,7 @@ func summarizePoolFastlets(
 			continue
 		}
 		addDemand(&resources.Committed, info.ResourceCommitted)
-		if _, blocked := blockedNodes[info.NodeName]; blocked {
+		if _, blocked := blockedNodes[info.NodeName]; draining || blocked {
 			continue
 		}
 		view := placement.ResourceSchedulability(info, now, placement.DefaultObservationStaleAfter)

@@ -19,8 +19,9 @@ import (
 const maxClaimLockRetries = 8
 
 var (
-	errClaimLockStale = errors.New("claim directory replaced while acquiring lock")
-	errStoreClosed    = errors.New("volume store is closed")
+	errClaimLockStale     = errors.New("claim directory replaced while acquiring lock")
+	errROPrepareNeedsExcl = errors.New("read-only prepare requires exclusive control lock")
+	errStoreClosed        = errors.New("volume store is closed")
 )
 
 // StoreConfig configures a reusable file-backed VolumeDriver engine.
@@ -110,10 +111,11 @@ func leaseRecordFor(owner fastletapi.SandboxIdentity, node, cacheType string, st
 }
 
 type activeHandle struct {
-	lock      LockHandle
-	readOnly  bool
-	cacheType string
-	fence     sandboxFence
+	lock          LockHandle
+	readOnly      bool
+	cacheType     string
+	needsRecovery bool
+	fence         sandboxFence
 }
 
 // Store implements the shared fsimage VolumeDriver lifecycle (seed cloning,
@@ -160,6 +162,11 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	syncPath := forceSyncPath
+	if cfg.DriverKind == "posix" {
+		// Local kernel VFS mounts have no remote server attribute/dentry cache.
+		syncPath = nil
+	}
 	return &Store{
 		kind:                   cfg.DriverKind,
 		layout:                 Layout{Root: cfg.MountPath},
@@ -171,7 +178,7 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 		onLeaseConflict:        cfg.OnLeaseConflict,
 		foreignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
 		now:                    nowFn,
-		syncPath:               forceSyncPath,
+		syncPath:               syncPath,
 		handles:                make(map[handleKey]*activeHandle),
 	}, nil
 }
@@ -241,11 +248,29 @@ func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentit
 		return prepared, false, err
 	}
 
-	if err := s.preflightPrepareExistence(owner.Namespace, req); err != nil {
+	alreadyProvisioned, err := s.preflightPrepareExistence(owner.Namespace, req)
+	if err != nil {
 		return volumecontract.PreparedVolume{}, false, err
 	}
 
-	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists)
+	if req.ReadOnly && alreadyProvisioned {
+		prepared, leaseConflict, prepErr := s.prepareWithControlLock(ctx, key, owner, req, cacheType, LockShared)
+		if !errors.Is(prepErr, errROPrepareNeedsExcl) {
+			return prepared, leaseConflict, prepErr
+		}
+	}
+	return s.prepareWithControlLock(ctx, key, owner, req, cacheType, LockExclusive)
+}
+
+func (s *Store) prepareWithControlLock(
+	ctx context.Context,
+	key handleKey,
+	owner fastletapi.SandboxIdentity,
+	req volumecontract.VolumeRequest,
+	cacheType string,
+	ctlMode LockMode,
+) (volumecontract.PreparedVolume, bool, error) {
+	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists, ctlMode)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, false, err
 	}
@@ -270,26 +295,28 @@ func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentit
 	}
 
 	now := s.now().UTC()
-	meta, existed, err := s.ensureClaimProvisioned(ctx, owner, req, now)
-	if err != nil {
-		cleanupOrphanDir = !existed
-		return volumecontract.PreparedVolume{}, false, err
-	}
-	meta, err = s.admitPrepareLease(owner, req, cacheType, meta, existed, now)
-	if err != nil {
-		if !existed {
-			err = errors.Join(err, s.discardUnleasedClaim(owner.Namespace, req.ClaimName))
-			cleanupOrphanDir = true
+	var meta ClaimMeta
+	if ctlMode == LockShared {
+		var sharedErr error
+		meta, cleanupOrphanDir, sharedErr = s.prepareExistingReadOnlyUnderSharedCtl(owner, req, cacheType, now)
+		if sharedErr != nil {
+			leaseConflict := errors.Is(sharedErr, volumecontract.ErrVolumeInUse) && !errors.Is(sharedErr, volumecontract.ErrVolumeRecoveryRequired)
+			return volumecontract.PreparedVolume{}, leaseConflict, sharedErr
 		}
-		leaseConflict := errors.Is(err, volumecontract.ErrVolumeInUse) && !errors.Is(err, volumecontract.ErrVolumeRecoveryRequired)
-		return volumecontract.PreparedVolume{}, leaseConflict, err
+	} else {
+		var exclConflict bool
+		meta, cleanupOrphanDir, exclConflict, err = s.prepareExclusiveUnderControlLock(ctx, owner, req, cacheType, now)
+		if err != nil {
+			return volumecontract.PreparedVolume{}, exclConflict, err
+		}
 	}
 
 	newHandle := &activeHandle{
-		lock:      claimLock,
-		readOnly:  req.ReadOnly,
-		cacheType: cacheType,
-		fence:     fenceFromIdentity(owner),
+		lock:          claimLock,
+		readOnly:      req.ReadOnly,
+		cacheType:     cacheType,
+		needsRecovery: !req.ReadOnly && meta.NeedsRecovery,
+		fence:         fenceFromIdentity(owner),
 	}
 	prev, installed, err := s.installHandle(key, newHandle)
 	if err != nil {
@@ -310,26 +337,65 @@ func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentit
 	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), false, nil
 }
 
-func (s *Store) preflightPrepareExistence(namespace string, req volumecontract.VolumeRequest) error {
+func (s *Store) prepareExistingReadOnlyUnderSharedCtl(
+	owner fastletapi.SandboxIdentity,
+	req volumecontract.VolumeRequest,
+	cacheType string,
+	now time.Time,
+) (ClaimMeta, bool, error) {
+	diskExists, err := s.regularFileExists(s.layout.ClaimDiskPath(owner.Namespace, req.ClaimName))
+	if err != nil {
+		return ClaimMeta{}, false, err
+	}
+	metaPath := s.layout.ClaimMetaPath(owner.Namespace, req.ClaimName)
+	metaExists, err := s.regularFileExists(metaPath)
+	if err != nil {
+		return ClaimMeta{}, false, err
+	}
+	if !diskExists || !metaExists {
+		if !diskExists && !metaExists && !req.CreateIfNotExists {
+			return ClaimMeta{}, true, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, req.ClaimName)
+		}
+		return ClaimMeta{}, false, errROPrepareNeedsExcl
+	}
+	meta, err := s.readMeta(metaPath)
+	if err != nil {
+		return ClaimMeta{}, false, err
+	}
+	if req.CreateIfNotExists && req.SizeBytes > 0 && req.SizeBytes > meta.SizeBytes {
+		return ClaimMeta{}, false, fmt.Errorf("%w: requested %d bytes exceeds existing %d bytes for claim %s/%s", volumecontract.ErrVolumeCapacityMismatch, req.SizeBytes, meta.SizeBytes, owner.Namespace, req.ClaimName)
+	}
+	meta, err = s.admitPrepareROLeaseShared(owner, req, cacheType, meta, now)
+	return meta, false, err
+}
+
+func (s *Store) preflightPrepareExistence(namespace string, req volumecontract.VolumeRequest) (bool, error) {
 	diskPath := s.layout.ClaimDiskPath(namespace, req.ClaimName)
-	_, err := s.statPath(diskPath)
-	if err == nil {
-		return nil
+	diskInfo, err := s.statPath(diskPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("stat claim disk %q: %w", diskPath, err)
+		}
+		if !req.CreateIfNotExists {
+			return false, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, namespace, req.ClaimName)
+		}
+		metaExists, metaErr := s.regularFileExists(s.layout.ClaimMetaPath(namespace, req.ClaimName))
+		if metaErr != nil {
+			return false, fmt.Errorf("stat claim meta for %s/%s: %w", namespace, req.ClaimName, metaErr)
+		}
+		if !metaExists && req.SizeBytes <= 0 {
+			return false, fmt.Errorf("%w: createIfNotExists requires positive sizeBytes for claim %q", volumecontract.ErrInvalidVolumeRequest, req.ClaimName)
+		}
+		return false, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat claim disk %q: %w", diskPath, err)
-	}
-	if !req.CreateIfNotExists {
-		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, namespace, req.ClaimName)
+	if !req.ReadOnly {
+		return diskInfo.Mode().IsRegular(), nil
 	}
 	metaExists, metaErr := s.regularFileExists(s.layout.ClaimMetaPath(namespace, req.ClaimName))
 	if metaErr != nil {
-		return fmt.Errorf("stat claim meta for %s/%s: %w", namespace, req.ClaimName, metaErr)
+		return false, fmt.Errorf("stat claim meta for %s/%s: %w", namespace, req.ClaimName, metaErr)
 	}
-	if !metaExists && req.SizeBytes <= 0 {
-		return fmt.Errorf("%w: createIfNotExists requires positive sizeBytes for claim %q", volumecontract.ErrInvalidVolumeRequest, req.ClaimName)
-	}
-	return nil
+	return diskInfo.Mode().IsRegular() && metaExists, nil
 }
 
 func (s *Store) prepareAlreadyHeld(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, existing *activeHandle, cacheType string) (volumecontract.PreparedVolume, error) {
@@ -354,7 +420,7 @@ func (s *Store) prepareAlreadyHeld(owner fastletapi.SandboxIdentity, req volumec
 // If a concurrent Release autoDelete renamed claimDir in between, both locks
 // are released, any recreated empty directory is cleaned up, and the sequence
 // retries cleanly.
-func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, claimName string, readOnly, allowCreate bool) (LockHandle, LockHandle, error) {
+func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, claimName string, readOnly, allowCreate bool, ctlMode LockMode) (LockHandle, LockHandle, error) {
 	lockPath := s.layout.ClaimLockPath(namespace, claimName)
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(namespace, claimName)
 	diskPath := s.layout.ClaimDiskPath(namespace, claimName)
@@ -373,7 +439,7 @@ func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, clai
 			return nil, nil, err
 		}
 
-		ctlLock, err := s.lockControlForClaim(ctx, claimLock, lockPath, ctlLockPath)
+		ctlLock, err := s.lockControlForClaim(ctx, claimLock, lockPath, ctlLockPath, ctlMode)
 		if err == nil {
 			return claimLock, ctlLock, nil
 		}
@@ -387,29 +453,31 @@ func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, clai
 	return nil, nil, fmt.Errorf("%w: claim %s/%s changed concurrently during lock acquisition", volumecontract.ErrVolumeInUse, namespace, claimName)
 }
 
-func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, lockPath, ctlLockPath string) (LockHandle, error) {
+func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, lockPath, ctlLockPath string, ctlMode LockMode) (LockHandle, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	same, err := claimLock.SameFile(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	if !same {
+		return nil, errClaimLockStale
 	}
 	backoff := 2 * time.Millisecond
 	const maxBackoff = 50 * time.Millisecond
 	for {
-		same, err := s.sameLockFile(claimLock, lockPath)
-		if err != nil {
-			return nil, err
-		}
-		if !same {
-			return nil, errClaimLockStale
-		}
-
-		ctlLock, err := s.locker.TryLock(ctlLockPath, LockExclusive)
+		ctlLock, err := s.locker.TryLock(ctlLockPath, ctlMode)
 		if err == nil {
-			sameAfter, checkErr := s.sameLockFile(claimLock, lockPath)
+			// Single top-down ancestor revalidation to ctlLockPath covers both
+			// lockPath (claims/<ns>/<claim>) and ctlLockPath (.../leases).
+			revalidateAncestors(s.layout.ClaimsDir(), ctlLockPath, s.syncPath)
+			sameAfter, checkErr := claimLock.SameFile(lockPath)
 			if checkErr != nil {
 				_ = ctlLock.Unlock()
 				return nil, checkErr
 			}
-			ctlSame, ctlErr := s.sameLockFile(ctlLock, ctlLockPath)
+			ctlSame, ctlErr := ctlLock.SameFile(ctlLockPath)
 			if ctlErr != nil {
 				_ = ctlLock.Unlock()
 				return nil, ctlErr
@@ -523,65 +591,83 @@ func (s *Store) checkLockMatchesOrAbsent(handle LockHandle, path string) (bool, 
 	return false, err
 }
 
-func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, now time.Time) (ClaimMeta, bool, error) {
+func (s *Store) prepareExclusiveUnderControlLock(
+	ctx context.Context,
+	owner fastletapi.SandboxIdentity,
+	req volumecontract.VolumeRequest,
+	cacheType string,
+	now time.Time,
+) (meta ClaimMeta, cleanupOrphanDir bool, leaseConflict bool, err error) {
 	diskPath := s.layout.ClaimDiskPath(owner.Namespace, req.ClaimName)
 	metaPath := s.layout.ClaimMetaPath(owner.Namespace, req.ClaimName)
-	claimDir := s.layout.ClaimDir(owner.Namespace, req.ClaimName)
-	tmpDisk := diskPath + ".tmp"
 
 	diskExists, err := s.regularFileExists(diskPath)
 	if err != nil {
-		return ClaimMeta{}, false, err
+		return ClaimMeta{}, false, false, err
 	}
 	metaExists, err := s.regularFileExists(metaPath)
 	if err != nil {
-		return ClaimMeta{}, false, err
+		return ClaimMeta{}, false, false, err
 	}
 
+	existed := false
 	if diskExists && metaExists {
-		meta, err := s.readMeta(metaPath)
+		meta, err = s.readMeta(metaPath)
 		if err != nil {
-			return ClaimMeta{}, true, err
+			return ClaimMeta{}, false, false, err
 		}
 		if req.CreateIfNotExists && req.SizeBytes > 0 && req.SizeBytes > meta.SizeBytes {
-			return ClaimMeta{}, true, fmt.Errorf("%w: requested %d bytes exceeds existing %d bytes for claim %s/%s", volumecontract.ErrVolumeCapacityMismatch, req.SizeBytes, meta.SizeBytes, owner.Namespace, req.ClaimName)
+			return ClaimMeta{}, false, false, fmt.Errorf("%w: requested %d bytes exceeds existing %d bytes for claim %s/%s", volumecontract.ErrVolumeCapacityMismatch, req.SizeBytes, meta.SizeBytes, owner.Namespace, req.ClaimName)
 		}
-		return meta, true, nil
-	}
-
-	if diskExists != metaExists {
+		existed = true
+	} else if diskExists != metaExists {
 		recoveredMeta, recovered, recErr := s.recoverInterruptedCreation(owner.Namespace, req, diskExists, metaExists)
 		if recErr != nil {
-			return ClaimMeta{}, true, recErr
+			return ClaimMeta{}, false, false, recErr
 		}
 		if recovered {
-			return recoveredMeta, true, nil
+			meta = recoveredMeta
+			existed = true
 		}
+	}
+
+	if existed {
+		meta, err = s.admitPrepareLease(owner, req, cacheType, meta, true, now)
+		if err != nil {
+			conflict := errors.Is(err, volumecontract.ErrVolumeInUse) && !errors.Is(err, volumecontract.ErrVolumeRecoveryRequired)
+			return ClaimMeta{}, false, conflict, err
+		}
+		return meta, false, false, nil
 	}
 
 	if !req.CreateIfNotExists {
-		return ClaimMeta{}, false, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, req.ClaimName)
+		return ClaimMeta{}, true, false, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, req.ClaimName)
 	}
 	if req.SizeBytes <= 0 {
-		return ClaimMeta{}, false, fmt.Errorf("%w: createIfNotExists requires positive sizeBytes for claim %q", volumecontract.ErrInvalidVolumeRequest, req.ClaimName)
+		return ClaimMeta{}, true, false, fmt.Errorf("%w: createIfNotExists requires positive sizeBytes for claim %q", volumecontract.ErrInvalidVolumeRequest, req.ClaimName)
 	}
+	if err := s.checkPrepareLeaseConflicts(owner, req, ClaimMeta{}); err != nil {
+		conflict := errors.Is(err, volumecontract.ErrVolumeInUse) && !errors.Is(err, volumecontract.ErrVolumeRecoveryRequired)
+		return ClaimMeta{}, true, conflict, err
+	}
+
+	meta, err = s.provisionAndCommitColdClaim(ctx, owner, req, cacheType, diskPath, metaPath, now)
+	if err != nil {
+		return ClaimMeta{}, true, false, err
+	}
+	return meta, false, false, nil
+}
+
+func (s *Store) provisionAndCommitColdClaim(
+	ctx context.Context,
+	owner fastletapi.SandboxIdentity,
+	req volumecontract.VolumeRequest,
+	cacheType, diskPath, metaPath string,
+	now time.Time,
+) (ClaimMeta, error) {
 	fsUUID := req.DefaultFSUUID
 	if fsUUID == "" {
 		fsUUID = uuid.NewString()
-	}
-	if _, err := ProvisionDisk(ctx, s.layout, tmpDisk, req.SizeBytes, fsUUID, s.provision); err != nil {
-		return ClaimMeta{}, false, err
-	}
-	// Commit disk.ext4 before meta.json so meta.json serves as the atomic commit
-	// marker: an interrupted creation before WriteMeta leaves an uncommitted
-	// disk.ext4 with no leases that retries can cleanly recover.
-	if err := os.Rename(tmpDisk, diskPath); err != nil {
-		_ = os.Remove(tmpDisk)
-		return ClaimMeta{}, false, fmt.Errorf("commit disk image %q: %w", diskPath, err)
-	}
-	if err := syncDir(claimDir); err != nil {
-		_ = removeIfExists(diskPath)
-		return ClaimMeta{}, false, err
 	}
 	meta := ClaimMeta{
 		SchemaVersion:       MetaSchemaVersion,
@@ -593,11 +679,116 @@ func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.San
 		AutoDelete:          req.DeleteOnTermination,
 		NeedsRecovery:       false,
 	}
-	if err := WriteMeta(metaPath, meta); err != nil {
-		_ = removeIfExists(diskPath)
-		return ClaimMeta{}, false, err
+	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
+	leasePath := s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName)
+	if req.ReadOnly {
+		leasePath = s.layout.ClaimROLeasePath(owner.Namespace, req.ClaimName, owner.SandboxUID)
 	}
-	return meta, false, nil
+
+	metaBytes, err := marshalMeta(meta)
+	if err != nil {
+		return ClaimMeta{}, err
+	}
+	leaseBytes, err := marshalLease(rec)
+	if err != nil {
+		return ClaimMeta{}, err
+	}
+
+	claimDir := s.layout.ClaimDir(owner.Namespace, req.ClaimName)
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName)
+	tmpDisk := diskPath + ".tmp"
+
+	// Stage and fdatasync disk.ext4.tmp, meta.json.tmp, and the lease temp file
+	// concurrently so object-store-backed filesystems overlap all three slice
+	// uploads into one network RTT before committing ordered atomic renames.
+	var (
+		wg                    sync.WaitGroup
+		diskErr, mErr, lErr   error
+		metaTmpPath, leaseTmp string
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, diskErr = ProvisionDisk(ctx, s.layout, tmpDisk, req.SizeBytes, fsUUID, s.provision)
+	}()
+	go func() {
+		defer wg.Done()
+		metaTmpPath, mErr = stageAtomicFile(metaPath, metaBytes, filePerm)
+	}()
+	go func() {
+		defer wg.Done()
+		leaseTmp, lErr = stageAtomicFile(leasePath, leaseBytes, filePerm)
+	}()
+	wg.Wait()
+
+	if stageErr := errors.Join(diskErr, mErr, lErr); stageErr != nil {
+		_ = removeIfExists(tmpDisk)
+		if metaTmpPath != "" {
+			_ = removeIfExists(metaTmpPath)
+		}
+		if leaseTmp != "" {
+			_ = removeIfExists(leaseTmp)
+		}
+		return ClaimMeta{}, stageErr
+	}
+
+	// Commit disk.ext4 before meta.json, and meta.json before the lease file,
+	// preserving the exact two-phase crash-recovery invariants.
+	if err := os.Rename(tmpDisk, diskPath); err != nil {
+		_ = removeIfExists(tmpDisk)
+		_ = removeIfExists(metaTmpPath)
+		_ = removeIfExists(leaseTmp)
+		return ClaimMeta{}, fmt.Errorf("commit disk image %q: %w", diskPath, err)
+	}
+	if err := os.Rename(metaTmpPath, metaPath); err != nil {
+		_ = removeIfExists(metaTmpPath)
+		_ = removeIfExists(leaseTmp)
+		_ = removeIfExists(diskPath)
+		return ClaimMeta{}, fmt.Errorf("commit claim meta %q: %w", metaPath, err)
+	}
+	if err := syncDir(claimDir); err != nil {
+		_ = removeIfExists(leaseTmp)
+		_ = removeIfExists(metaPath)
+		_ = removeIfExists(diskPath)
+		return ClaimMeta{}, err
+	}
+	if err := os.Rename(leaseTmp, leasePath); err != nil {
+		_ = removeIfExists(leaseTmp)
+		return ClaimMeta{}, errors.Join(err, s.discardUnleasedClaim(owner.Namespace, req.ClaimName))
+	}
+	if err := syncDir(leasesDir); err != nil {
+		return ClaimMeta{}, errors.Join(err, s.discardUnleasedClaim(owner.Namespace, req.ClaimName))
+	}
+	return meta, nil
+}
+
+func (s *Store) checkPrepareLeaseConflicts(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, meta ClaimMeta) error {
+	if req.ReadOnly {
+		_, _, err := s.checkPrepareROConflicts(owner, req.ClaimName, meta)
+		return err
+	}
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName)
+	s.refreshDir(leasesDir)
+	roCount, err := countROLeaseFiles(leasesDir, "")
+	if err != nil {
+		return err
+	}
+	if roCount > 0 {
+		return fmt.Errorf("%w: claim %s/%s has %d active/paused ROX lease(s)", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, roCount)
+	}
+	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName))
+	if err != nil {
+		return err
+	}
+	if hasRW {
+		if rwRec.SandboxUID != owner.SandboxUID {
+			return fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, rwRec.SandboxUID)
+		}
+		if fenceFromLease(rwRec) != fenceFromIdentity(owner) {
+			return fmt.Errorf("%w: claim %s/%s RWO lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, req.ClaimName)
+		}
+	}
+	return nil
 }
 
 // discardUnleasedClaim removes a claim that the current Prepare created but
@@ -682,22 +873,51 @@ func stagedDiskMatchesUUID(path, wantUUID string) bool {
 	return err == nil && gotUUID == wantUUID
 }
 
-func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, cacheType string, meta ClaimMeta, existed bool, now time.Time) (ClaimMeta, error) {
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName))
+func (s *Store) checkPrepareROConflicts(owner fastletapi.SandboxIdentity, claimName string, meta ClaimMeta) (LeaseRecord, bool, error) {
+	if meta.NeedsRecovery {
+		return LeaseRecord{}, false, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
+	}
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
+	s.refreshDir(leasesDir)
+	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+	if err != nil {
+		return LeaseRecord{}, false, err
+	}
+	if hasRW {
+		return LeaseRecord{}, false, fmt.Errorf("%w: claim %s/%s has active/paused RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, rwRec.SandboxUID)
+	}
+	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+	if err != nil {
+		return LeaseRecord{}, false, err
+	}
+	if hasRO && fenceFromLease(roRec) != fenceFromIdentity(owner) {
+		return LeaseRecord{}, false, fmt.Errorf("%w: claim %s/%s ROX lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+	}
+	return roRec, hasRO, nil
+}
+
+func (s *Store) admitPrepareROLeaseShared(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, cacheType string, meta ClaimMeta, now time.Time) (ClaimMeta, error) {
+	_, hasRO, err := s.checkPrepareROConflicts(owner, req.ClaimName, meta)
 	if err != nil {
 		return ClaimMeta{}, err
 	}
-	ownerFence := fenceFromIdentity(owner)
+	if hasRO {
+		return ClaimMeta{}, errROPrepareNeedsExcl
+	}
+	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
+	if err := WriteLeaseExclusive(s.layout.ClaimROLeasePath(owner.Namespace, req.ClaimName, owner.SandboxUID), rec); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return ClaimMeta{}, errROPrepareNeedsExcl
+		}
+		return ClaimMeta{}, err
+	}
+	return meta, nil
+}
 
+func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, cacheType string, meta ClaimMeta, existed bool, now time.Time) (ClaimMeta, error) {
 	if req.ReadOnly {
-		if meta.NeedsRecovery {
-			return ClaimMeta{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
-		}
-		if inv.RW != nil {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has active/paused RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, inv.RW.SandboxUID)
-		}
-		if existingRO, ok := inv.RO[owner.SandboxUID]; ok && fenceFromLease(existingRO) != ownerFence {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s ROX lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, req.ClaimName)
+		if _, _, err := s.checkPrepareROConflicts(owner, req.ClaimName, meta); err != nil {
+			return ClaimMeta{}, err
 		}
 		rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
 		if err := WriteLease(s.layout.ClaimROLeasePath(owner.Namespace, req.ClaimName, owner.SandboxUID), rec); err != nil {
@@ -706,28 +926,95 @@ func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumeco
 		return meta, nil
 	}
 
-	if len(inv.RO) > 0 {
-		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has %d active/paused ROX lease(s)", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, len(inv.RO))
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, req.ClaimName)
+	s.refreshDir(leasesDir)
+	roCount, err := countROLeaseFiles(leasesDir, "")
+	if err != nil {
+		return ClaimMeta{}, err
 	}
-	if inv.RW != nil {
-		if inv.RW.SandboxUID != owner.SandboxUID {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, inv.RW.SandboxUID)
+	if roCount > 0 {
+		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has %d active/paused ROX lease(s)", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, roCount)
+	}
+	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName))
+	if err != nil {
+		return ClaimMeta{}, err
+	}
+	ownerFence := fenceFromIdentity(owner)
+	if hasRW {
+		if rwRec.SandboxUID != owner.SandboxUID {
+			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, req.ClaimName, rwRec.SandboxUID)
 		}
-		if fenceFromLease(*inv.RW) != ownerFence {
+		if fenceFromLease(rwRec) != ownerFence {
 			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s RWO lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, req.ClaimName)
 		}
 	}
-	if existed && (inv.RW == nil || inv.RW.State != LeaseStateRunning) {
+	if existed && (!hasRW || rwRec.State != LeaseStateRunning) {
 		meta.VolumeEpoch++
-		if err := WriteMeta(s.layout.ClaimMetaPath(owner.Namespace, req.ClaimName), meta); err != nil {
+		rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
+		if err := s.writeMetaAndLeaseConcurrently(
+			s.layout.ClaimMetaPath(owner.Namespace, req.ClaimName),
+			meta,
+			s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName),
+			rec,
+		); err != nil {
 			return ClaimMeta{}, err
 		}
+		return meta, nil
 	}
 	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, now)
 	if err := WriteLease(s.layout.ClaimRWLeasePath(owner.Namespace, req.ClaimName), rec); err != nil {
 		return ClaimMeta{}, err
 	}
 	return meta, nil
+}
+
+func (s *Store) writeMetaAndLeaseConcurrently(metaPath string, meta ClaimMeta, leasePath string, rec LeaseRecord) error {
+	metaBytes, err := marshalMeta(meta)
+	if err != nil {
+		return err
+	}
+	leaseBytes, err := marshalLease(rec)
+	if err != nil {
+		return err
+	}
+	var (
+		wg                sync.WaitGroup
+		mErr, lErr        error
+		metaTmp, leaseTmp string
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		metaTmp, mErr = stageAtomicFile(metaPath, metaBytes, filePerm)
+	}()
+	go func() {
+		defer wg.Done()
+		leaseTmp, lErr = stageAtomicFile(leasePath, leaseBytes, filePerm)
+	}()
+	wg.Wait()
+	if stageErr := errors.Join(mErr, lErr); stageErr != nil {
+		if metaTmp != "" {
+			_ = removeIfExists(metaTmp)
+		}
+		if leaseTmp != "" {
+			_ = removeIfExists(leaseTmp)
+		}
+		return stageErr
+	}
+	if err := os.Rename(metaTmp, metaPath); err != nil {
+		_ = removeIfExists(metaTmp)
+		_ = removeIfExists(leaseTmp)
+		return err
+	}
+	if err := syncDir(filepath.Dir(metaPath)); err != nil {
+		_ = removeIfExists(leaseTmp)
+		return err
+	}
+	if err := os.Rename(leaseTmp, leasePath); err != nil {
+		_ = removeIfExists(leaseTmp)
+		return err
+	}
+	return syncDir(filepath.Dir(leasePath))
 }
 
 func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) error {
@@ -746,9 +1033,19 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	if active.fence != ownerFence {
 		return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
+	// ROX mounts use ext4 ro,noload and never replay the journal, and clean RWO
+	// attachments prepared with NeedsRecovery=false have nothing to clear in
+	// meta.json; the live data-plane handle already proves active ownership.
+	if active.readOnly || !active.needsRecovery {
+		return nil
+	}
 
+	ctlMode := LockExclusive
+	if active.readOnly {
+		ctlMode = LockShared
+	}
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
-	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, LockExclusive)
+	ctlLock, err := s.pollLockExisting(ctx, ctlLockPath, ctlMode)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
@@ -777,13 +1074,17 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 		return err
 	}
 	// ROX mounts use ext4 ro,noload and never replay the journal, so only a
-	// successful RWO mount may clear needsRecovery.
+	// successful RWO mount may clear needsRecovery (which always holds LockExclusive).
 	if !current.readOnly && meta.NeedsRecovery {
+		if ctlMode != LockExclusive {
+			return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeInUse, owner.Namespace, claimName)
+		}
 		meta.NeedsRecovery = false
 		if err := WriteMeta(metaPath, meta); err != nil {
 			return err
 		}
 	}
+	s.clearHandleNeedsRecovery(key, ownerFence)
 	return nil
 }
 
@@ -885,7 +1186,13 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 }
 
 func (s *Store) reconstructCompletedPauseUnderCtlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (volumecontract.PausedVolumeHandle, error) {
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
+	s.refreshDir(leasesDir)
+	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+	if err != nil {
+		return volumecontract.PausedVolumeHandle{}, err
+	}
+	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 	if err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
@@ -900,11 +1207,11 @@ func (s *Store) reconstructCompletedPauseUnderCtlLock(owner fastletapi.SandboxId
 	var rec LeaseRecord
 	var readOnly bool
 	switch {
-	case inv.RW != nil && inv.RW.SandboxUID == owner.SandboxUID:
-		rec = *inv.RW
+	case hasRW && rwRec.SandboxUID == owner.SandboxUID:
+		rec = rwRec
 		readOnly = false
-	case func() bool { _, ok := inv.RO[owner.SandboxUID]; return ok }():
-		rec = inv.RO[owner.SandboxUID]
+	case hasRO:
+		rec = roRec
 		readOnly = true
 	default:
 		return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
@@ -937,22 +1244,26 @@ func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletap
 	if current.fence != ownerFence {
 		return nil, false, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
-	if err != nil {
-		return nil, false, err
-	}
+	s.refreshDir(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
 	var rec LeaseRecord
 	if current.readOnly {
-		roRec, exists := inv.RO[owner.SandboxUID]
+		roRec, exists, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
+		if err != nil {
+			return nil, false, err
+		}
 		if !exists {
 			return nil, false, fmt.Errorf("%w: ROX lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 		}
 		rec = roRec
 	} else {
-		if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
+		rwRec, exists, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
+		if err != nil {
+			return nil, false, err
+		}
+		if !exists || rwRec.SandboxUID != owner.SandboxUID {
 			return nil, false, fmt.Errorf("%w: RWO lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 		}
-		rec = *inv.RW
+		rec = rwRec
 	}
 	if fenceFromLease(rec) != ownerFence {
 		return nil, false, fmt.Errorf("%w: claim %s/%s lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
@@ -1009,7 +1320,7 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 		}
 	}
 
-	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false)
+	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false, LockExclusive)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
@@ -1039,10 +1350,11 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 	}
 
 	newHandle := &activeHandle{
-		lock:      claimLock,
-		readOnly:  readOnly,
-		cacheType: cacheType,
-		fence:     fenceFromIdentity(owner),
+		lock:          claimLock,
+		readOnly:      readOnly,
+		cacheType:     cacheType,
+		needsRecovery: !readOnly && meta.NeedsRecovery,
+		fence:         fenceFromIdentity(owner),
 	}
 	prev, installed, err := s.installHandle(key, newHandle)
 	if err != nil {
@@ -1112,13 +1424,14 @@ func (s *Store) reattachAlreadyHeldUnderCtlLock(owner fastletapi.SandboxIdentity
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
 	}
 
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
-	if err != nil {
-		return volumecontract.PreparedVolume{}, err
-	}
+	s.refreshDir(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
 	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, s.now().UTC())
 	if readOnly {
-		existingRO, ok := inv.RO[owner.SandboxUID]
+		roPath := s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
+		existingRO, ok, err := readOptionalLeaseFile(roPath)
+		if err != nil {
+			return volumecontract.PreparedVolume{}, err
+		}
 		if !ok {
 			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: missing ROX lease for sandbox %q on claim %s/%s", volumecontract.ErrVolumeNotPrepared, owner.SandboxUID, owner.Namespace, claimName)
 		}
@@ -1126,19 +1439,24 @@ func (s *Store) reattachAlreadyHeldUnderCtlLock(owner fastletapi.SandboxIdentity
 			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s ROX lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
 		}
 		if existingRO.State != LeaseStateRunning {
-			if err := WriteLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID), rec); err != nil {
+			if err := WriteLease(roPath, rec); err != nil {
 				return volumecontract.PreparedVolume{}, err
 			}
 		}
 	} else {
-		if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
+		rwPath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
+		existingRW, ok, err := readOptionalLeaseFile(rwPath)
+		if err != nil {
+			return volumecontract.PreparedVolume{}, err
+		}
+		if !ok || existingRW.SandboxUID != owner.SandboxUID {
 			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: RWO lease on claim %s/%s is not owned by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, owner.SandboxUID)
 		}
-		if fenceFromLease(*inv.RW) != ownerFence {
+		if fenceFromLease(existingRW) != ownerFence {
 			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s RWO lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
 		}
-		if inv.RW.State != LeaseStateRunning {
-			if err := WriteLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName), rec); err != nil {
+		if existingRW.State != LeaseStateRunning {
+			if err := WriteLease(rwPath, rec); err != nil {
 				return volumecontract.PreparedVolume{}, err
 			}
 		}
@@ -1164,7 +1482,10 @@ func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName s
 		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
 	}
 
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
+	s.refreshDir(leasesDir)
+	rwPath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
+	rwRec, hasRW, err := readOptionalLeaseFile(rwPath)
 	if err != nil {
 		return ClaimMeta{}, err
 	}
@@ -1172,32 +1493,40 @@ func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName s
 	ownerFence := fenceFromIdentity(owner)
 	rec := leaseRecordFor(owner, s.nodeName, cacheType, LeaseStateRunning, meta.VolumeEpoch, s.now().UTC())
 	if readOnly {
-		if inv.RW != nil {
-			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, inv.RW.SandboxUID)
+		if hasRW {
+			return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has RWO lease held by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, rwRec.SandboxUID)
 		}
-		existingRO, ok := inv.RO[owner.SandboxUID]
+		roPath := s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
+		existingRO, ok, err := readOptionalLeaseFile(roPath)
+		if err != nil {
+			return ClaimMeta{}, err
+		}
 		if !ok {
 			return ClaimMeta{}, fmt.Errorf("%w: missing ROX lease for sandbox %q on claim %s/%s", volumecontract.ErrVolumeNotPrepared, owner.SandboxUID, owner.Namespace, claimName)
 		}
 		if err := validateReattachFence(existingRO, ownerFence, allowFenceAdvance, owner.Namespace, claimName); err != nil {
 			return ClaimMeta{}, err
 		}
-		if err := WriteLease(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID), rec); err != nil {
+		if err := WriteLease(roPath, rec); err != nil {
 			return ClaimMeta{}, err
 		}
 		return meta, nil
 	}
 
-	if len(inv.RO) > 0 {
-		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has active ROX leases", volumecontract.ErrVolumeInUse, owner.Namespace, claimName)
-	}
-	if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
-		return ClaimMeta{}, fmt.Errorf("%w: RWO lease on claim %s/%s is not owned by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, owner.SandboxUID)
-	}
-	if err := validateReattachFence(*inv.RW, ownerFence, allowFenceAdvance, owner.Namespace, claimName); err != nil {
+	roCount, err := countROLeaseFiles(leasesDir, "")
+	if err != nil {
 		return ClaimMeta{}, err
 	}
-	if err := WriteLease(s.layout.ClaimRWLeasePath(owner.Namespace, claimName), rec); err != nil {
+	if roCount > 0 {
+		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has active ROX leases", volumecontract.ErrVolumeInUse, owner.Namespace, claimName)
+	}
+	if !hasRW || rwRec.SandboxUID != owner.SandboxUID {
+		return ClaimMeta{}, fmt.Errorf("%w: RWO lease on claim %s/%s is not owned by %q", volumecontract.ErrVolumeInUse, owner.Namespace, claimName, owner.SandboxUID)
+	}
+	if err := validateReattachFence(rwRec, ownerFence, allowFenceAdvance, owner.Namespace, claimName); err != nil {
+		return ClaimMeta{}, err
+	}
+	if err := WriteLease(rwPath, rec); err != nil {
 		return ClaimMeta{}, err
 	}
 	return meta, nil
@@ -1295,7 +1624,7 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	}
 
 	activeRWO := hadActive && !active.readOnly
-	deletingDir, err := s.releaseUnderControlLock(owner, ownerFence, claimName, hadActive, activeRWO, opts)
+	deletingDir, evictRODisk, sweepStaged, err := s.releaseUnderControlLock(owner, ownerFence, claimName, hadActive, activeRWO, opts)
 	if err != nil {
 		return err
 	}
@@ -1305,12 +1634,22 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	// safely retryable.
 	handleErr := releaseLocalHandle()
 	ctlErr := unlockCtl()
+	var evictErr error
+	if evictRODisk {
+		diskPath := s.layout.ClaimDiskPath(owner.Namespace, claimName)
+		if err := FlushAndEvict(diskPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+			evictErr = err
+		}
+	}
 	var rmErr error
 	if deletingDir != "" {
 		rmErr = os.RemoveAll(deletingDir)
 	}
-	sweepErr := s.cleanupStagedDeletingDirs(owner.Namespace, claimName, owner.SandboxUID)
-	return errors.Join(ctlErr, handleErr, rmErr, sweepErr)
+	var sweepErr error
+	if sweepStaged || rmErr != nil {
+		sweepErr = s.cleanupStagedDeletingDirs(owner.Namespace, claimName, owner.SandboxUID)
+	}
+	return errors.Join(ctlErr, handleErr, evictErr, rmErr, sweepErr)
 }
 
 // cleanupStagedDeletingDirs sweeps any leftover staged .deleting-* directories
@@ -1342,94 +1681,107 @@ func (s *Store) cleanupStagedDeletingDirs(namespace, claimName, sandboxUID strin
 	return errors.Join(errs...)
 }
 
-func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string, hadActive, activeRWO bool, opts volumecontract.ReleaseOptions) (string, error) {
-	inv, err := s.readLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string, hadActive, activeRWO bool, opts volumecontract.ReleaseOptions) (string, bool, bool, error) {
+	leasesDir := s.layout.ClaimLeasesDir(owner.Namespace, claimName)
+	s.refreshDir(leasesDir)
+	rwRec, hasRW, err := readOptionalLeaseFile(s.layout.ClaimRWLeasePath(owner.Namespace, claimName))
 	if err != nil {
-		return "", err
+		return "", false, false, err
 	}
-	ownedRW, ownedRO, err := checkReleaseLeaseOwnership(inv, owner, ownerFence, claimName)
+	roRec, hasRO, err := readOptionalLeaseFile(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID))
 	if err != nil {
-		return "", err
+		return "", false, false, err
+	}
+	ownedRW, ownedRO, err := checkReleaseLeaseOwnership(rwRec, hasRW, roRec, hasRO, owner, ownerFence, claimName)
+	if err != nil {
+		return "", false, false, err
 	}
 
 	// Idempotent no-op when this incarnation holds neither an active handle nor
 	// an on-disk lease (prevents a late Release after a newer generation released
-	// from mutating NeedsRecovery or triggering autoDelete).
+	// from mutating NeedsRecovery or triggering autoDelete). Sweep any staged
+	// .deleting-* directories left by a prior attempt of this same sandboxUID.
 	if !hadActive && !ownedRW && !ownedRO {
-		return "", nil
-	}
-
-	isRWO := ownedRW || activeRWO
-	diskPath := s.layout.ClaimDiskPath(owner.Namespace, claimName)
-	exists, err := s.regularFileExists(diskPath)
-	if err != nil {
-		return "", fmt.Errorf("stat disk image %q before flush: %w", diskPath, err)
-	}
-	if exists {
-		if err := FlushAndEvict(diskPath, isRWO); err != nil {
-			return "", err
-		}
+		return "", false, true, nil
 	}
 
 	metaPath := s.layout.ClaimMetaPath(owner.Namespace, claimName)
 	meta, metaErr := s.readMeta(metaPath)
 	metaExists := metaErr == nil
 	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
-		return "", metaErr
+		return "", false, false, metaErr
+	}
+
+	autoDelete, err := shouldAutoDeleteOnRelease(leasesDir, meta, metaExists, hasRW, ownedRW, owner.SandboxUID, opts)
+	if err != nil {
+		return "", false, false, err
+	}
+	if autoDelete {
+		claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
+		deletingDir := s.layout.ClaimDeletingDir(owner.Namespace, claimName, owner.SandboxUID)
+		// Stage the atomic auto-delete rename before unlinking the lease and
+		// without flushing dirty disk.ext4 blocks or rewriting meta.json onto an
+		// object-store-backed share that is about to be removed immediately.
+		if err := os.Rename(claimDir, deletingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false, false, fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, deletingDir, err)
+		}
+		return deletingDir, false, false, nil
+	}
+
+	isRWO := ownedRW || activeRWO
+	diskPath := s.layout.ClaimDiskPath(owner.Namespace, claimName)
+	exists, err := s.regularFileExists(diskPath)
+	if err != nil {
+		return "", false, false, fmt.Errorf("stat disk image %q before flush: %w", diskPath, err)
+	}
+	if exists && isRWO {
+		if err := FlushAndEvict(diskPath, true); err != nil {
+			return "", false, false, err
+		}
 	}
 
 	if isRWO && opts.NeedsRecovery && metaExists && !meta.NeedsRecovery {
 		meta.NeedsRecovery = true
 		if err := WriteMeta(metaPath, meta); err != nil {
-			return "", err
+			return "", false, false, err
 		}
-	}
-
-	if shouldAutoDeleteOnRelease(meta, metaExists, inv, owner.SandboxUID, ownedRW, ownedRO, opts) {
-		claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
-		deletingDir := s.layout.ClaimDeletingDir(owner.Namespace, claimName, owner.SandboxUID)
-		// Stage the atomic auto-delete rename before unlinking the lease so a
-		// failed rename or crash leaves the fenced lease intact for retry.
-		if err := os.Rename(claimDir, deletingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, deletingDir, err)
-		}
-		return deletingDir, nil
 	}
 
 	if ownedRW {
 		if err := removeIfExists(s.layout.ClaimRWLeasePath(owner.Namespace, claimName)); err != nil {
-			return "", err
+			return "", false, false, err
 		}
 	}
 	if ownedRO {
 		if err := removeIfExists(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)); err != nil {
-			return "", err
+			return "", false, false, err
 		}
 	}
-	return "", nil
+	return "", exists && !isRWO, false, nil
 }
 
-func shouldAutoDeleteOnRelease(meta ClaimMeta, metaExists bool, inv LeaseInventory, sandboxUID string, ownedRW, ownedRO bool, opts volumecontract.ReleaseOptions) bool {
+func shouldAutoDeleteOnRelease(leasesDir string, meta ClaimMeta, metaExists, hasRW, ownedRW bool, sandboxUID string, opts volumecontract.ReleaseOptions) (bool, error) {
 	if !metaExists || (!opts.DeleteOnTermination && !meta.AutoDelete) || meta.CreatedBySandboxUID != sandboxUID {
-		return false
+		return false, nil
 	}
-	if ownedRW && len(inv.RO) > 0 {
-		return false
+	if hasRW && !ownedRW {
+		return false, nil
 	}
-	if ownedRO && (inv.RW != nil || len(inv.RO) > 1) {
-		return false
+	otherROCount, err := countROLeaseFiles(leasesDir, sandboxUID)
+	if err != nil {
+		return false, err
 	}
-	return ownedRW || ownedRO || inv.Empty()
+	return otherROCount == 0, nil
 }
 
-func checkReleaseLeaseOwnership(inv LeaseInventory, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (ownedRW, ownedRO bool, err error) {
-	if inv.RW != nil && inv.RW.SandboxUID == owner.SandboxUID {
-		if fenceFromLease(*inv.RW) != ownerFence {
+func checkReleaseLeaseOwnership(rwRec LeaseRecord, hasRW bool, roRec LeaseRecord, hasRO bool, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (ownedRW, ownedRO bool, err error) {
+	if hasRW && rwRec.SandboxUID == owner.SandboxUID {
+		if fenceFromLease(rwRec) != ownerFence {
 			return false, false, fmt.Errorf("%w: claim %s/%s RWO lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
 		}
 		ownedRW = true
 	}
-	if roRec, ok := inv.RO[owner.SandboxUID]; ok {
+	if hasRO {
 		if fenceFromLease(roRec) != ownerFence {
 			return false, false, fmt.Errorf("%w: claim %s/%s ROX lease belongs to a different instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
 		}
@@ -1506,7 +1858,19 @@ func (s *Store) getHandle(key handleKey) (*activeHandle, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h, ok := s.handles[key]
-	return h, ok
+	if !ok {
+		return nil, false
+	}
+	copied := *h
+	return &copied, true
+}
+
+func (s *Store) clearHandleNeedsRecovery(key handleKey, fence sandboxFence) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h, ok := s.handles[key]; ok && h.fence == fence {
+		h.needsRecovery = false
+	}
 }
 
 func (s *Store) installHandle(key handleKey, h *activeHandle) (existing *activeHandle, installed bool, err error) {

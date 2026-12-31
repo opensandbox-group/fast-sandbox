@@ -864,3 +864,8 @@ func TestInjectionPreservesGuestHostsAndConfinesSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}

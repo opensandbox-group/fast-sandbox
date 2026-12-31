@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -79,6 +80,7 @@ func newVolHarness(t *testing.T) *volHarness {
 	env.selfPID = 99999
 	env.pollTimeout = 60 * time.Millisecond
 	env.pollInterval = 5 * time.Millisecond
+	env.unmountBusyRetryTimeout = 0
 	env.mount = func(src, target, fstype string, flags uintptr, data string) error {
 		h.mu.Lock()
 		h.mounts = append(h.mounts, fmt.Sprintf("%s:%s:%x:%s", fstype, target, flags, data))
@@ -673,7 +675,8 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		}
 		return nil
 	}
-	if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" {
+	out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+	if out.Error != "" {
 		t.Fatalf("unmount failed: %s", out.Error)
 	}
 	wantUnmounts := []string{
@@ -682,8 +685,15 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		fmt.Sprintf("%s:%d", busyPath, unix.MNT_DETACH),
 		hostPathUnderRoot(h.env.guestRoot, "/mnt/ro") + ":0",
 	}
-	if !slices.Equal(h.syncs, []int{rwFD}) || !slices.Equal(h.freezes, []int{rwFD}) || !slices.Equal(h.unmounts, wantUnmounts) || len(h.openFDs) != 0 {
-		t.Fatalf("unmount mismatch: syncs=%v freezes=%v unmounts=%v open=%v", h.syncs, h.freezes, h.unmounts, h.openFDs)
+	if !slices.Equal(h.syncs, []int{rwFD}) || !slices.Equal(h.freezes, []int{rwFD}) || !slices.Equal(h.unmounts, wantUnmounts) ||
+		!slices.Equal(out.NeedsRecoveryVolumes, []string{uuidRW}) || out.VolumeRecoveryRequired ||
+		len(h.openFDs) != 1 || h.openFDs[rwFD] == "" || !h.service.volumes.fds[uuidRW].frozen {
+		t.Fatalf("unmount mismatch: syncs=%v freezes=%v unmounts=%v recovery=%v/%t open=%v fds=%+v",
+			h.syncs, h.freezes, h.unmounts, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired, h.openFDs, h.service.volumes.fds)
+	}
+	h.service.Close()
+	if len(h.openFDs) != 0 {
+		t.Fatalf("Service.Close leaked retained frozen volume fd: %v", h.openFDs)
 	}
 }
 
@@ -1187,11 +1197,15 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 			}
 			return nil
 		}
-		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" {
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
 			t.Fatalf("rehydrated unmount failed: %s", out.Error)
 		}
-		if !closedBeforeClean || len(h.thaws) != 1 || len(h.syncs) != 1 || len(h.freezes) != 1 || len(h.openFDs) != 0 {
-			t.Fatalf("rehydration mismatch: closedBeforeClean=%t thaws=%v syncs=%v freezes=%v open=%v", closedBeforeClean, h.thaws, h.syncs, h.freezes, h.openFDs)
+		if !closedBeforeClean || len(h.thaws) != 1 || len(h.syncs) != 1 || len(h.freezes) != 1 ||
+			!slices.Equal(out.NeedsRecoveryVolumes, []string{uuid1}) || out.VolumeRecoveryRequired ||
+			len(h.openFDs) != 1 || !h.service.volumes.fds[uuid1].frozen {
+			t.Fatalf("rehydration mismatch: closedBeforeClean=%t thaws=%v syncs=%v freezes=%v recovery=%v/%t open=%v",
+				closedBeforeClean, h.thaws, h.syncs, h.freezes, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired, h.openFDs)
 		}
 	})
 
@@ -1274,8 +1288,93 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 			fmt.Sprintf("%s:%d", subHost, unix.MNT_DETACH),
 			fmt.Sprintf("%s:%d", rootHost, unix.MNT_DETACH),
 		}
-		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" || len(h.freezes) != 1 || !slices.Equal(h.unmounts, wantUnmounts) {
-			t.Fatalf("sibling detach mismatch: err=%q freezes=%v unmounts=%v want=%v", out.Error, h.freezes, h.unmounts, wantUnmounts)
+		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" || len(h.freezes) != 1 || !slices.Equal(h.unmounts, wantUnmounts) ||
+			!slices.Equal(out.NeedsRecoveryVolumes, []string{uuid1}) || out.VolumeRecoveryRequired {
+			t.Fatalf("sibling detach mismatch: err=%q freezes=%v unmounts=%v want=%v recovery=%v/%t",
+				out.Error, h.freezes, h.unmounts, wantUnmounts, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired)
+		}
+	})
+
+	t.Run("unmount_ebusy_per_volume_recovery_rox_and_unattributed_fallback", func(t *testing.T) {
+		const uuid3 = "77777777-7777-5777-8777-777777777777"
+
+		// 1. Clean RWO (/dev/vdb) + busy RWO (/dev/vdc) + busy ROX (/dev/vdd):
+		// only the busy RWO fsUuid is flagged for recovery and keeps its frozen sbFD.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.addDevice(t, "vdd", ext4SuperMagic, uuid3)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/clean"}}},
+			{FSUUID: uuid2, Mounts: []VolumeMountTarget{{MountPath: "/mnt/busy"}}},
+			{FSUUID: uuid3, ReadOnly: true, Mounts: []VolumeMountTarget{{MountPath: "/mnt/ro", ReadOnly: true}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount multi-volume fixture: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/clean rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:32 / /mnt/busy rw - ext4 /dev/vdc rw,commit=30",
+			"22 10 254:48 / /mnt/ro ro - ext4 /dev/vdd ro,noload",
+		)
+		busyRW := hostPathUnderRoot(h.env.guestRoot, "/mnt/busy")
+		busyRO := hostPathUnderRoot(h.env.guestRoot, "/mnt/ro")
+		h.unmounts, h.freezes, h.syncs = nil, nil, nil
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			h.mu.Unlock()
+			if (target == busyRW || target == busyRO) && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("multi-volume unmount failed: %s", out.Error)
+		}
+		if !slices.Equal(out.NeedsRecoveryVolumes, []string{uuid2}) || out.VolumeRecoveryRequired {
+			t.Fatalf("expected only busy RWO %s in NeedsRecoveryVolumes, got %v (allRequired=%t)",
+				uuid2, out.NeedsRecoveryVolumes, out.VolumeRecoveryRequired)
+		}
+		if len(h.freezes) != 1 || len(h.openFDs) != 1 || len(h.service.volumes.fds) != 1 || !h.service.volumes.fds[uuid2].frozen || !h.service.volumes.fds[uuid2].busyDetached {
+			t.Fatalf("expected only busy RWO fd retained frozen+busyDetached, freezes=%v open=%v fds=%+v",
+				h.freezes, h.openFDs, h.service.volumes.fds)
+		}
+
+		// Retry after VMM.Stop failure when all Tier-2 mounts are already absent from
+		// mountinfo: the busy-detached handle must stay frozen (never thawed) and keep
+		// reporting uuid2 for recovery.
+		h.setMountInfo(t, "10 1 254:0 / / rw - ext4 /dev/vda rw")
+		h.thaws, h.syncs, h.freezes, h.unmounts = nil, nil, nil, nil
+		retryOut := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if retryOut.Error != "" || !slices.Equal(retryOut.NeedsRecoveryVolumes, []string{uuid2}) || retryOut.VolumeRecoveryRequired {
+			t.Fatalf("unmount retry lost dirty UUID after MNT_DETACH: %+v", retryOut)
+		}
+		if len(h.thaws) != 0 || len(h.syncs) != 0 || len(h.openFDs) != 1 || !h.service.volumes.fds[uuid2].frozen {
+			t.Fatalf("unmount retry must not thaw or close lazy-detached handle: thaws=%v syncs=%v open=%v",
+				h.thaws, h.syncs, h.openFDs)
+		}
+
+		// 2. Rehydrated busy RWO mount whose fsUuid cannot be resolved falls back to VolumeRecoveryRequired=true across retries.
+		hNoUUID := newVolHarness(t)
+		hNoUUID.env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
+		hNoUUID.setMountInfo(t, "20 10 254:16 / /mnt/unidentified rw - ext4 /dev/vdb rw,commit=30")
+		unidHost := hostPathUnderRoot(hNoUUID.env.guestRoot, "/mnt/unidentified")
+		hNoUUID.env.unmount = func(target string, flags int) error {
+			if target == unidHost && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		outNoUUID := hNoUUID.callQuiesce(VolumeQuiesceUnmount, 0)
+		if outNoUUID.Error != "" || len(outNoUUID.NeedsRecoveryVolumes) != 0 || !outNoUUID.VolumeRecoveryRequired {
+			t.Fatalf("expected VolumeRecoveryRequired fallback when fsUuid is unavailable, got %+v", outNoUUID)
+		}
+		hNoUUID.setMountInfo(t, "10 1 254:0 / / rw - ext4 /dev/vda rw")
+		hNoUUID.thaws = nil
+		retryNoUUID := hNoUUID.callQuiesce(VolumeQuiesceUnmount, 0)
+		if retryNoUUID.Error != "" || len(retryNoUUID.NeedsRecoveryVolumes) != 0 || !retryNoUUID.VolumeRecoveryRequired || len(hNoUUID.thaws) != 0 {
+			t.Fatalf("unmount retry lost VolumeRecoveryRequired fallback or thawed frozen mount: out=%+v thaws=%v", retryNoUUID, hNoUUID.thaws)
 		}
 	})
 
@@ -1550,5 +1649,264 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		if resp := <-mountDone; resp.Error != "" {
 			t.Fatalf("slow mount failed: %s", resp.Error)
 		}
+	})
+}
+
+func TestUnmountVolumesBusyRetryAndHolderDiagnostics(t *testing.T) {
+	const uuidRW = "77777777-7777-5777-8777-777777777777"
+
+	defEnv := defaultVolumeEnv()
+	if defEnv.unmountBusyRetryTimeout != defaultUnmountBusyRetryTimeout || defEnv.unmountBusyRetryInterval != defaultUnmountBusyRetryInterval {
+		t.Fatalf("default busy retry config = (%v, %v), want (%v, %v)",
+			defEnv.unmountBusyRetryTimeout, defEnv.unmountBusyRetryInterval,
+			defaultUnmountBusyRetryTimeout, defaultUnmountBusyRetryInterval)
+	}
+
+	t.Run("transient_ebusy_clears_without_recovery_flag", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 200 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/bench"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/bench rw - ext4 /dev/vdb rw,commit=30",
+		)
+		h.unmounts, h.freezes = nil, nil
+		targetPath := hostPathUnderRoot(h.env.guestRoot, "/mnt/bench")
+		attempts := 0
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			attempts++
+			n := attempts
+			h.mu.Unlock()
+			if target == targetPath && flags == 0 && n <= 2 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		if attempts != 3 || len(h.freezes) != 0 || len(out.NeedsRecoveryVolumes) != 0 || out.VolumeRecoveryRequired || len(out.BusyMountDiagnostics) != 0 || len(h.openFDs) != 0 {
+			t.Fatalf("unexpected transient EBUSY result: attempts=%d freezes=%v out=%+v openFDs=%v",
+				attempts, h.freezes, out, h.openFDs)
+		}
+	})
+
+	t.Run("persistent_ebusy_reports_proc_holder_and_falls_back", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 25 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/bench"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/bench rw - ext4 /dev/vdb rw,commit=30",
+		)
+		pidDir := filepath.Join(h.env.procRoot, "4242")
+		if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("python3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/mnt/bench/files/f-00001.bin", filepath.Join(pidDir, "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+		h.unmounts, h.freezes = nil, nil
+		targetPath := hostPathUnderRoot(h.env.guestRoot, "/mnt/bench")
+		busyAttempts := 0
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			if target == targetPath && flags == 0 {
+				busyAttempts++
+				h.mu.Unlock()
+				return unix.EBUSY
+			}
+			h.mu.Unlock()
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		wantDiag := []string{"/mnt/bench:pid=4242(python3):fd/3:/mnt/bench/files/f-00001.bin"}
+		if busyAttempts < 2 || len(h.freezes) != 1 || !slices.Equal(out.NeedsRecoveryVolumes, []string{uuidRW}) ||
+			!slices.Equal(out.BusyMountDiagnostics, wantDiag) {
+			t.Fatalf("unexpected persistent EBUSY result: busyAttempts=%d freezes=%v out=%+v",
+				busyAttempts, h.freezes, out)
+		}
+		h.service.Close()
+	})
+
+	t.Run("persistent_ebusy_without_proc_holder_reports_no_holder", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 15 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/bench"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/bench rw - ext4 /dev/vdb rw,commit=30",
+		)
+		targetPath := hostPathUnderRoot(h.env.guestRoot, "/mnt/bench")
+		h.env.unmount = func(target string, flags int) error {
+			if target == targetPath && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		wantDiag := []string{"/mnt/bench:no_proc_holder_found"}
+		if !slices.Equal(out.NeedsRecoveryVolumes, []string{uuidRW}) || !slices.Equal(out.BusyMountDiagnostics, wantDiag) {
+			t.Fatalf("unexpected no-holder diagnostics: %+v", out)
+		}
+		h.service.Close()
+	})
+
+	t.Run("long_paths_and_escaping_stay_within_response_budget", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 10 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/bench"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/bench rw - ext4 /dev/vdb rw,commit=30",
+		)
+		// Build 10 processes whose open fd targets are ~2.4 KiB each and include
+		// characters that expand under encoding/json (<, >, &, quotes, control bytes).
+		longTail := strings.Repeat("/seg<>&\"中文", 200)
+		for i := range 10 {
+			pidDir := filepath.Join(h.env.procRoot, strconv.Itoa(5000+i))
+			if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("worker\t<1>\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/mnt/bench"+longTail, filepath.Join(pidDir, "fd", "7")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetPath := hostPathUnderRoot(h.env.guestRoot, "/mnt/bench")
+		h.env.unmount = func(target string, flags int) error {
+			if target == targetPath && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		if len(out.BusyMountDiagnostics) != maxBusyMountDiagnostics {
+			t.Fatalf("len(BusyMountDiagnostics) = %d, want %d", len(out.BusyMountDiagnostics), maxBusyMountDiagnostics)
+		}
+		for i, entry := range out.BusyMountDiagnostics {
+			if !strings.HasSuffix(entry, busyDiagnosticEllipsis) {
+				t.Fatalf("entry[%d] not truncated: %q", i, entry)
+			}
+			if strings.ContainsAny(entry, "\t\r\n") {
+				t.Fatalf("entry[%d] contains unsanitized control char: %q", i, entry)
+			}
+			encodedEntry, err := json.Marshal(entry)
+			if err != nil {
+				t.Fatalf("marshal entry[%d]: %v", i, err)
+			}
+			if len(encodedEntry) > maxBusyMountDiagnosticEntryBytes {
+				t.Fatalf("entry[%d] JSON len = %d > %d", i, len(encodedEntry), maxBusyMountDiagnosticEntryBytes)
+			}
+		}
+		encodedList, err := json.Marshal(out.BusyMountDiagnostics)
+		if err != nil {
+			t.Fatalf("marshal BusyMountDiagnostics: %v", err)
+		}
+		if len(encodedList) > maxBusyMountDiagnosticTotalBytes+2 {
+			t.Fatalf("BusyMountDiagnostics JSON len = %d > %d", len(encodedList), maxBusyMountDiagnosticTotalBytes+2)
+		}
+		encodedResp, err := json.Marshal(out)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if len(encodedResp)+1 > MaxRequestBytes {
+			t.Fatalf("response JSON len = %d exceeds MaxRequestBytes (%d)", len(encodedResp)+1, MaxRequestBytes)
+		}
+		h.service.Close()
+	})
+
+	t.Run("scan_budget_caps_proc_work_and_still_freezes_and_detaches", func(t *testing.T) {
+		const uuidRW2 = "88888888-8888-5888-8888-888888888888"
+		h := newVolHarness(t)
+		h.env.unmountBusyRetryTimeout = 10 * time.Millisecond
+		h.env.unmountBusyRetryInterval = 5 * time.Millisecond
+		h.env.busyDiagScanSteps = 6
+		h.env.busyDiagScanTimeout = time.Second
+		h.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuidRW2)
+		if out := h.callMount([]VolumeSpec{
+			{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/one"}}},
+			{FSUUID: uuidRW2, Mounts: []VolumeMountTarget{{MountPath: "/mnt/two"}}},
+		}, false); out.Error != "" {
+			t.Fatalf("mount failed: %s", out.Error)
+		}
+		h.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/one rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:32 / /mnt/two rw - ext4 /dev/vdc rw,commit=30",
+		)
+		// Populate a process with many unrelated fds so the shared step cap is
+		// exhausted without scanning all descriptors or re-scanning on mount 2.
+		pidDir := filepath.Join(h.env.procRoot, "6001")
+		if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for fd := range 32 {
+			if err := os.Symlink("/dev/null", filepath.Join(pidDir, "fd", strconv.Itoa(fd))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.freezes = nil
+		h.env.unmount = func(_ string, flags int) error {
+			if flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		out := h.callQuiesce(VolumeQuiesceUnmount, 0)
+		if out.Error != "" {
+			t.Fatalf("unmount failed: %s", out.Error)
+		}
+		wantDiag := []string{
+			"/mnt/two:proc_scan_budget_exceeded",
+			"/mnt/one:proc_scan_budget_exceeded",
+		}
+		if len(h.freezes) != 2 || !slices.Equal(out.BusyMountDiagnostics, wantDiag) {
+			t.Fatalf("unexpected budget-exceeded result: freezes=%v diag=%v out=%+v", h.freezes, out.BusyMountDiagnostics, out)
+		}
+		h.service.Close()
 	})
 }

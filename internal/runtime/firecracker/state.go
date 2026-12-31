@@ -109,6 +109,8 @@ type directInstanceEnvelope struct {
 	PausedForCheckpoint        string                              `json:"pausedForCheckpoint,omitempty"`
 	PausedVolumes              []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
 	RollbackCheckpointVolumes  bool                                `json:"rollbackCheckpointVolumes,omitempty"`
+	RWORecoveryAll             bool                                `json:"rwoRecoveryAll,omitempty"`
+	RWORecoveryClaims          []string                            `json:"rwoRecoveryClaims,omitempty"`
 	ResourcesReleased          bool                                `json:"resourcesReleased,omitempty"`
 }
 

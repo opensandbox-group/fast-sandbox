@@ -37,6 +37,7 @@ type fakeCaller struct {
 	vaultTransfer       bool
 	policyTransfer      bool
 	templateStateExport bool
+	scopedStateTransfer bool
 	statusErr           error
 	requests            []recordedRequest
 	fail                map[actionapi.Operation]int
@@ -59,6 +60,7 @@ func (f *fakeCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus
 		VaultTransfer:       f.vaultTransfer,
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
+		ScopedStateTransfer: f.scopedStateTransfer,
 	}, nil
 }
 

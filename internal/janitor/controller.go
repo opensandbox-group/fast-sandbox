@@ -34,6 +34,38 @@ func NewJanitor(kubeClient kubernetes.Interface, ctrdClient *containerd.Client, 
 func (j *Janitor) Run(ctx context.Context) error {
 	klog.InfoS("starting Node Janitor", "node", j.nodeName)
 
+	var workerWG sync.WaitGroup
+	defer workerWG.Wait()
+	defer j.queue.ShutDown()
+
+	var scanWG sync.WaitGroup
+	defer scanWG.Wait()
+
+	var volumeSweepWG sync.WaitGroup
+	defer volumeSweepWG.Wait()
+
+	startEventScan := func() {
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			j.Scan(ctx)
+		}()
+	}
+	startDelayedScan := func(delay time.Duration) {
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				j.Scan(ctx)
+			}
+		}()
+	}
+
 	factory := informers.NewSharedInformerFactoryWithOptions(j.kubeClient, time.Hour,
 		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
 			opts.FieldSelector = "spec.nodeName=" + j.nodeName
@@ -53,17 +85,21 @@ func (j *Janitor) Run(ctx context.Context) error {
 					return
 				}
 			}
-			j.handlePodDeletion(ctx, pod)
+			j.handlePodDeletion(pod, startEventScan, startDelayedScan)
 		},
 	})
 
 	factory.Start(ctx.Done())
+	defer factory.Shutdown()
 	if !cache.WaitForCacheSync(ctx.Done(), podInformer.Informer().HasSynced) {
 		return fmt.Errorf("failed to sync informer cache")
 	}
-	defer j.queue.ShutDown()
 
-	go wait.UntilWithContext(ctx, j.runWorker, time.Second)
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		wait.UntilWithContext(ctx, j.runWorker, time.Second)
+	}()
 
 	if j.ScanInterval <= 0 {
 		j.ScanInterval = 2 * time.Minute
@@ -71,9 +107,6 @@ func (j *Janitor) Run(ctx context.Context) error {
 	ticker := time.NewTicker(j.ScanInterval)
 	defer ticker.Stop()
 
-	var volumeTickerC <-chan time.Time
-	var volumeSweepWG sync.WaitGroup
-	defer volumeSweepWG.Wait()
 	startVolumeSweep := func() {
 		volumeSweepWG.Add(1)
 		go func() {
@@ -81,28 +114,45 @@ func (j *Janitor) Run(ctx context.Context) error {
 			j.runVolumeSweep(ctx)
 		}()
 	}
+	// Run the volume sweep ticker in its own goroutine so slow node-resource
+	// scans can never delay or contend with periodic volume orphan reclamation.
 	if j.VolumeReconciler != nil {
 		interval := j.VolumeSweepInterval
 		if interval <= 0 {
 			interval = DefaultVolumeSweepInterval
 		}
-		volumeTicker := time.NewTicker(interval)
-		defer volumeTicker.Stop()
-		volumeTickerC = volumeTicker.C
 		startVolumeSweep()
+		volumeSweepWG.Add(1)
+		go func() {
+			defer volumeSweepWG.Done()
+			volumeTicker := time.NewTicker(interval)
+			defer volumeTicker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-volumeTicker.C:
+					startVolumeSweep()
+				}
+			}
+		}()
 	}
 
-	// Scan once at startup instead of waiting a full interval.
-	j.Scan(ctx)
+	startPeriodicScan := func() {
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			j.runPeriodicScan(ctx)
+		}()
+	}
+	startPeriodicScan()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			j.Scan(ctx)
-		case <-volumeTickerC:
-			startVolumeSweep()
+			startPeriodicScan()
 		}
 	}
 }
@@ -122,25 +172,20 @@ func (j *Janitor) runVolumeSweep(ctx context.Context) {
 	}
 }
 
-func (j *Janitor) handlePodDeletion(ctx context.Context, pod *corev1.Pod) {
+func (j *Janitor) handlePodDeletion(
+	pod *corev1.Pod,
+	startImmediate func(),
+	startDelayed func(time.Duration),
+) {
 	// Only Fastlet Pods carry the pool label; other Pod deletions never
 	// own node-local runtime resources.
 	if pool, ok := pod.Labels["fast-sandbox.io/pool"]; ok {
 		klog.InfoS("detected Fastlet Pod deletion, scanning node resources", "pod", pod.Name, "podUID", pod.UID, "pool", pool)
-		go j.Scan(ctx)
+		startImmediate()
 		// The first scan can race the Sandbox reconciler's durable FastletPodLost
 		// observation. Retry after the orphan grace period instead of leaving the
 		// resource until the much slower periodic scan.
-		go func() {
-			timer := time.NewTimer(j.orphanTimeout())
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				j.Scan(ctx)
-			}
-		}()
+		startDelayed(j.orphanTimeout())
 	}
 }
 

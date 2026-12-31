@@ -229,6 +229,15 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 		}
 	}
 
+	// A new generation supersedes any in-flight build: delete stale Pods of
+	// earlier generations immediately (running or not) so a tenant churning
+	// generations cannot stack up concurrent privileged builds. This runs
+	// before any check that can fail the generation, so a superseded builder
+	// never outlives a terminal Failed template.
+	if err := r.cleanupStalePods(ctx, &template); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Resolve the effective publish target before any build state is
 	// touched: the platform artifact store is the single source of truth,
 	// so a template that omits output.publish inherits the platform value,
@@ -264,17 +273,10 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// A new generation supersedes any in-flight build: delete stale Pods of
-	// earlier generations immediately (running or not) so a tenant churning
-	// generations cannot stack up concurrent privileged builds.
-	if err := r.cleanupStalePods(ctx, &template); err != nil {
-		return ctrl.Result{}, err
-	}
 
 	// A MITM certificate selector with an empty Secret name would only fail
 	// later at Pod admission with an opaque apiserver error; surface it as a
-	// terminal build failure instead. This runs after cleanupStalePods so a
-	// superseded build Pod never outlives a terminal Failed template.
+	// terminal build failure instead.
 	if cert := template.Spec.EgressMITMCertificate; cert != nil && cert.SecretRef.Name == "" {
 		err := fmt.Errorf("spec.egressMitmCertificate.secretRef.name is required")
 		if failErr := r.failBuild(ctx, &template, "InvalidMITMCertificate", err); failErr != nil {

@@ -6,59 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
-
-func stubDeviceRelease(t *testing.T, open func(string) (int, error), timeout time.Duration) {
-	t.Helper()
-	origOpen, origTimeout, origPoll := openDeviceExclusive, deviceReleaseTimeout, deviceReleasePoll
-	openDeviceExclusive, deviceReleaseTimeout, deviceReleasePoll = open, timeout, time.Millisecond
-	t.Cleanup(func() {
-		openDeviceExclusive, deviceReleaseTimeout, deviceReleasePoll = origOpen, origTimeout, origPoll
-	})
-}
-
-func openTempFD(t *testing.T) int {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "dev")
-	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	fd, err := unix.Open(path, unix.O_RDONLY, 0)
-	require.NoError(t, err)
-	return fd
-}
-
-func TestWaitBlockDeviceReleasedRetriesWhileBusy(t *testing.T) {
-	calls := 0
-	stubDeviceRelease(t, func(string) (int, error) {
-		calls++
-		if calls < 3 {
-			return -1, unix.EBUSY
-		}
-		return openTempFD(t), nil
-	}, time.Minute)
-	require.NoError(t, waitBlockDeviceReleased(context.Background(), "/dev/ublkb7"))
-	require.Equal(t, 3, calls)
-}
-
-func TestWaitBlockDeviceReleasedFailsClosed(t *testing.T) {
-	stubDeviceRelease(t, func(string) (int, error) { return -1, unix.EBUSY }, 5*time.Millisecond)
-	require.ErrorContains(t, waitBlockDeviceReleased(context.Background(), "/dev/ublkb7"), "still in use after unmount")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	stubDeviceRelease(t, func(string) (int, error) { return -1, unix.EBUSY }, time.Minute)
-	require.ErrorIs(t, waitBlockDeviceReleased(ctx, "/dev/ublkb7"), context.Canceled)
-
-	stubDeviceRelease(t, func(string) (int, error) { return -1, unix.EACCES }, time.Minute)
-	require.ErrorIs(t, waitBlockDeviceReleased(context.Background(), "/dev/ublkb7"), unix.EACCES)
-}
-
-func TestWaitBlockDeviceReleasedMissingDevice(t *testing.T) {
-	require.NoError(t, waitBlockDeviceReleased(context.Background(), filepath.Join(t.TempDir(), "missing")))
-}
 
 // stubMountTools fakes mount/umount on PATH; umount records that it ran.
 func stubMountTools(t *testing.T) (dir, umounted string) {

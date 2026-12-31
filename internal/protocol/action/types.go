@@ -79,6 +79,13 @@ type LifecycleHookPayload struct {
 	Sequence int64         `json:"sequence"`
 }
 
+// SnapshotTransfer scopes (OSEP-0040): distinguish pause checkpoints
+// (bound to sandbox.uid) from reusable templates (pool-keyring scoped).
+const (
+	SnapshotScopeCheckpoint = "checkpoint"
+	SnapshotScopeTemplate   = "template"
+)
+
 // SnapshotTransfer names the driver-provided staging file for one subject's
 // state snapshot: the export target inside the snapshot bundle, or the
 // bundle source at restore. One file per invocation; the path is Pod-local
@@ -96,6 +103,9 @@ type SnapshotTransfer struct {
 	// template-carry capability ignore the field and always seal — callers
 	// gate seal=false on the HandlerStatus.TemplateStateExport flag.
 	Seal *bool `json:"seal,omitempty"`
+	// Scope explicitly declares the transfer security domain ("checkpoint"
+	// or "template") when the Handler advertises ScopedStateTransfer=true.
+	Scope string `json:"scope,omitempty"`
 }
 
 type Request struct {
@@ -138,4 +148,19 @@ type HandlerStatus struct {
 	// false: template snapshots export nothing and clones carry no
 	// template-borne state.
 	TemplateStateExport bool `json:"templateStateExport,omitempty"`
+	// ScopedStateTransfer reports that the Handler understands
+	// SnapshotTransfer.Scope ("checkpoint" | "template") on state transfer
+	// envelopes (OSEP-0040). Absent decodes as false: Fastlet omits Scope to
+	// stay wire-compatible with older Handlers.
+	ScopedStateTransfer bool `json:"scopedStateTransfer,omitempty"`
+	// VaultSealed reports that the Handler seals persisted and exported vault
+	// artifacts at rest under an active keyring (OSEP-0040).
+	VaultSealed bool `json:"vaultSealed,omitempty"`
+	// VaultActiveKid is the non-sensitive active KEK identifier for new seals.
+	VaultActiveKid string `json:"vaultActiveKid,omitempty"`
+	// VaultKeyIDs lists loaded non-sensitive decrypt KEK identifiers.
+	VaultKeyIDs []string `json:"vaultKeyIds,omitempty"`
+	// VaultKeyringReloadError surfaces a live keyring Secret hot-reload error
+	// while the last-known-good keyring stays active.
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 }

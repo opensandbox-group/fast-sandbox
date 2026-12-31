@@ -554,6 +554,7 @@ func TestVMMEngineQuiesceVolumesForStop(t *testing.T) {
 	var gotAction guestcontrol.VolumeQuiesceAction
 	var gotLease time.Duration
 	var hasDeadline bool
+	var nextResult guestcontrol.VolumeQuiesceResult
 	quiesceCalls := 0
 
 	engine := NewVMMEngine(VMMEngineConfig{
@@ -562,12 +563,12 @@ func TestVMMEngineQuiesceVolumesForStop(t *testing.T) {
 			StateRoot:  stateRoot,
 		},
 		NewClient: func(string) *Client { return NewClient(srv.socket) },
-		QuiesceGuestVolumes: func(ctx context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+		QuiesceGuestVolumes: func(ctx context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 			quiesceCalls++
 			gotAction = action
 			gotLease = lease
 			_, hasDeadline = ctx.Deadline()
-			return nil
+			return nextResult, nil
 		},
 	})
 
@@ -576,19 +577,29 @@ func TestVMMEngineQuiesceVolumesForStop(t *testing.T) {
 	engine.trackVM(id.SandboxUID, &trackedVM{pid: 5555, apiAddress: srv.socket})
 
 	// ROX-only volumes must skip guest quiesce.
-	require.NoError(t, engine.QuiesceVolumesForStop(context.Background(), vm, directvm.BootParameters{}, []volumecontract.PersistedVolumeAttachment{
+	res, err := engine.QuiesceVolumesForStop(context.Background(), vm, directvm.BootParameters{}, []volumecontract.PersistedVolumeAttachment{
 		{ClaimName: "ws-ro", ReadOnly: true},
-	}))
+	})
+	require.NoError(t, err)
+	assert.Empty(t, res.NeedsRecoveryFSUUIDs)
+	assert.False(t, res.AllRWONeedRecovery)
 	assert.Zero(t, quiesceCalls)
 
-	// RWO volume invokes QuiesceGuestVolumes(unmount, lease=0) with a bounded deadline.
-	require.NoError(t, engine.QuiesceVolumesForStop(context.Background(), vm, directvm.BootParameters{}, []volumecontract.PersistedVolumeAttachment{
-		{ClaimName: "ws-rw", ReadOnly: false},
-	}))
+	// RWO volume invokes QuiesceGuestVolumes(unmount, lease=0) with a bounded deadline and propagates structured recovery signals.
+	nextResult = guestcontrol.VolumeQuiesceResult{
+		NeedsRecoveryVolumes:   []string{"76cd4c8d-e059-57bd-b87a-57a81705bdbc"},
+		VolumeRecoveryRequired: true,
+	}
+	res, err = engine.QuiesceVolumesForStop(context.Background(), vm, directvm.BootParameters{}, []volumecontract.PersistedVolumeAttachment{
+		{ClaimName: "ws-rw", FSUUID: "76cd4c8d-e059-57bd-b87a-57a81705bdbc", ReadOnly: false},
+	})
+	require.NoError(t, err)
 	assert.Equal(t, 1, quiesceCalls)
 	assert.Equal(t, guestcontrol.VolumeQuiesceUnmount, gotAction)
 	assert.Zero(t, gotLease)
 	assert.True(t, hasDeadline)
+	assert.Equal(t, []string{"76cd4c8d-e059-57bd-b87a-57a81705bdbc"}, res.NeedsRecoveryFSUUIDs)
+	assert.True(t, res.AllRWONeedRecovery)
 }
 
 func TestFileInstanceStorePersistsVolumeAttachments(t *testing.T) {
@@ -707,14 +718,14 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:       testVMMConfig(stateRoot),
 			SnapshotFree: func(string) int64 { return 10 << 30 },
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				recordEvent("quiesce:" + string(action))
 				if action == guestcontrol.VolumeQuiesceFreeze {
 					freezeLease = lease
 					// Assert VMM has not been paused yet when freeze runs.
 					assert.Equal(t, vmRunning, server.currentState(), "freeze must run before PATCH /vm (Paused)")
 				}
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 
@@ -752,12 +763,12 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:       testVMMConfig(stateRoot),
 			SnapshotFree: func(string) int64 { return 10 << 30 },
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				actions = append(actions, action)
 				if action == guestcontrol.VolumeQuiesceFreeze {
-					return errors.New("FIFREEZE EBUSY")
+					return guestcontrol.VolumeQuiesceResult{}, errors.New("FIFREEZE EBUSY")
 				}
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 
@@ -782,9 +793,9 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:       testVMMConfig(stateRoot),
 			SnapshotFree: func(string) int64 { return 10 << 30 },
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				actions = append(actions, action)
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 
@@ -811,14 +822,14 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:       testVMMConfig(stateRoot),
 			SnapshotFree: func(string) int64 { return 10 << 30 },
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				actions = append(actions, action)
 				if action == guestcontrol.VolumeQuiesceFreeze {
 					// Spend longer than volumeQuiesceFreezeLease so the lease has
 					// already expired before PATCH /vm (Paused) can complete.
 					time.Sleep(40 * time.Millisecond)
 				}
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 
@@ -854,9 +865,9 @@ func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) 
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:       testVMMConfig(stateRoot),
 			SnapshotFree: func(string) int64 { return 10 << 30 },
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				actions = append(actions, action)
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 
@@ -904,11 +915,11 @@ func TestVMMEngineCheckpointResumeOrderingAndThawRollback(t *testing.T) {
 				srv.addEvent("MountGuestVolumes")
 				return nil
 			},
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				srv.addEvent("QuiesceGuestVolumes:" + string(action))
 				assert.Equal(t, guestcontrol.VolumeQuiesceThaw, action)
 				assert.Zero(t, lease)
-				return thawErr
+				return guestcontrol.VolumeQuiesceResult{}, thawErr
 			},
 		})
 
@@ -1073,11 +1084,11 @@ func TestVMMEngineCheckpointResumeOrderingAndThawRollback(t *testing.T) {
 				srv.addEvent("SyncGuestClock")
 				return nil
 			},
-			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error) {
 				srv.addEvent("QuiesceGuestVolumes:" + string(action))
 				assert.Equal(t, guestcontrol.VolumeQuiesceThaw, action)
 				assert.Zero(t, lease)
-				return nil
+				return guestcontrol.VolumeQuiesceResult{}, nil
 			},
 		})
 

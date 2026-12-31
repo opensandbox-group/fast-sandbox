@@ -268,6 +268,7 @@ type nodeRuntimeFence struct {
 type InMemoryRegistry struct {
 	mu                 sync.RWMutex
 	fastlets           map[FastletID]*fastletSlot
+	fastletsByNode     map[string]map[*fastletSlot]struct{}
 	nodeRuntimeBlocked map[nodeRuntimeKey]nodeRuntimeFence
 	nodeRuntimeFenceCh chan struct{}
 	staleAfter         atomic.Int64
@@ -278,6 +279,7 @@ type InMemoryRegistry struct {
 func NewInMemoryRegistry() *InMemoryRegistry {
 	registry := &InMemoryRegistry{
 		fastlets:           make(map[FastletID]*fastletSlot),
+		fastletsByNode:     make(map[string]map[*fastletSlot]struct{}),
 		nodeRuntimeBlocked: make(map[nodeRuntimeKey]nodeRuntimeFence),
 		nodeRuntimeFenceCh: make(chan struct{}, 1),
 		clock:              time.Now,
@@ -367,10 +369,22 @@ func (r *InMemoryRegistry) UpsertPod(info FastletInfo) {
 		slot = &fastletSlot{}
 		r.fastlets[info.ID] = slot
 	}
-	r.mu.Unlock()
-
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
+	if oldNode := slot.info.NodeName; oldNode != info.NodeName {
+		r.removeNodeSlotLocked(oldNode, slot)
+		if info.NodeName != "" {
+			nodeSlots := r.fastletsByNode[info.NodeName]
+			if nodeSlots == nil {
+				nodeSlots = make(map[*fastletSlot]struct{})
+				r.fastletsByNode[info.NodeName] = nodeSlots
+			}
+			nodeSlots[slot] = struct{}{}
+		}
+	}
+	// Keep the slot locked until its Pod state matches the published node membership.
+	r.mu.Unlock()
+
 	if slot.info.PodUID != "" && slot.info.PodUID == info.PodUID {
 		preserveHeartbeat(&info, slot.info)
 	}
@@ -807,8 +821,9 @@ func requiredAffinityCapacityRejection(info FastletInfo, request CandidateReques
 
 func (r *InMemoryRegistry) hasFreshHostMemoryPressureOnNode(nodeName string, now time.Time, staleAfter time.Duration) bool {
 	r.mu.RLock()
-	slots := make([]*fastletSlot, 0, len(r.fastlets))
-	for _, slot := range r.fastlets {
+	nodeSlots := r.fastletsByNode[nodeName]
+	slots := make([]*fastletSlot, 0, len(nodeSlots))
+	for slot := range nodeSlots {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
@@ -1212,10 +1227,18 @@ func (r *InMemoryRegistry) RemoveIfPodUID(id FastletID, podUID string) {
 		return
 	}
 	slot.mu.RLock()
-	matches := slot.info.PodUID == podUID
-	slot.mu.RUnlock()
-	if matches {
+	defer slot.mu.RUnlock()
+	if slot.info.PodUID == podUID {
 		delete(r.fastlets, id)
+		r.removeNodeSlotLocked(slot.info.NodeName, slot)
+	}
+}
+
+func (r *InMemoryRegistry) removeNodeSlotLocked(nodeName string, slot *fastletSlot) {
+	nodeSlots := r.fastletsByNode[nodeName]
+	delete(nodeSlots, slot)
+	if len(nodeSlots) == 0 {
+		delete(r.fastletsByNode, nodeName)
 	}
 }
 

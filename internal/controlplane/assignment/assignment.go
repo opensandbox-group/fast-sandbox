@@ -68,6 +68,15 @@ func ProjectAssignmentToStatus(
 	return result, err
 }
 
+func StatusMatchesEnvelope(sandbox *apiv1alpha2.Sandbox, envelope AssignmentEnvelope) bool {
+	if sandbox == nil {
+		return false
+	}
+	return placementsEqual(sandbox.Status.Placement, envelope.StatusPlacement()) &&
+		sandbox.Status.Runtime.Generation == envelope.InstanceGeneration &&
+		sandbox.Status.DataPlane.RouteGeneration == envelope.RouteGeneration
+}
+
 func placementsEqual(a, b apiv1alpha2.PlacementStatus) bool {
 	return a.FastletName == b.FastletName &&
 		a.FastletPodUID == b.FastletPodUID &&

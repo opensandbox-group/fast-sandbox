@@ -150,9 +150,16 @@ type AssembledVolumeBackend struct {
 // active or resumable volume lease. Implementations must execute a direct
 // uncached Kubernetes API GET and return (false, nil) only when the Sandbox
 // returns 404 NotFound, has a different UID, or is an unassigned deleting
-// Paused CR. Any API or transport error must return a non-nil error so callers
-// fail closed.
+// Sandbox with no in-flight expiration cleanup. Any API or transport error
+// must return a non-nil error so callers fail closed.
 type SandboxLivenessFunc = func(ctx context.Context, ns, name, uid string) (bool, error)
+
+// FastletPodLivenessFunc reports whether the Fastlet Pod with fastletPodUID in
+// ns may still hold an active runtime or volume handle. Implementations must
+// return (false, nil) only when the exact Pod UID is confirmed absent or in a
+// terminal phase (PodSucceeded or PodFailed), and return a non-nil error on
+// API or transport failures so callers fail closed.
+type FastletPodLivenessFunc = func(ctx context.Context, ns, fastletPodUID string) (bool, error)
 
 // VolumeClaimReconcileRequest scopes an on-demand dead-lease verification
 // request to one (Namespace, ClaimName), optionally targeting one expected
@@ -173,8 +180,8 @@ type VolumeClaimReconcileResult struct {
 // VolumeOrphanReconciler is an optional extension implemented by drivers that
 // support fenced orphan lease reclamation (consumed by NodeJanitor).
 type VolumeOrphanReconciler interface {
-	ReconcileClaim(ctx context.Context, req VolumeClaimReconcileRequest, isSandboxAlive SandboxLivenessFunc) (VolumeClaimReconcileResult, error)
-	ReconcileOrphans(ctx context.Context, isSandboxAlive SandboxLivenessFunc) error
+	ReconcileClaim(ctx context.Context, req VolumeClaimReconcileRequest, isSandboxAlive SandboxLivenessFunc, isFastletPodAlive FastletPodLivenessFunc) (VolumeClaimReconcileResult, error)
+	ReconcileOrphans(ctx context.Context, isSandboxAlive SandboxLivenessFunc, isFastletPodAlive FastletPodLivenessFunc) error
 }
 
 // VolumeCloner is an optional Phase 2 extension for O(1) volume forking.

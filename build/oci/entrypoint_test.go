@@ -95,7 +95,13 @@ func TestEntrypointSupervisesBothChildrenAndSignals(t *testing.T) {
 				"mkdir":           "#!/bin/sh\nexit 0\n",
 				"curl":            "#!/bin/sh\ntest -f \"$TEST_OCI_DIR/ready\"\n",
 				"overlaybd-ublkd": "#!/bin/sh\necho $$ > \"$TEST_OCI_DIR/daemon.pid\"\ntouch \"$TEST_OCI_DIR/ready\"\nexec sleep 60\n",
-				"component":       "#!/bin/sh\necho $$ > \"$TEST_OCI_DIR/component.pid\"\nif [ \"$TEST_OCI_MODE\" = component-exit ]; then exit 23; fi\nexec sleep 60\n",
+				"component": `#!/bin/sh
+set -e
+echo $$ > "$TEST_OCI_DIR/component.pid.tmp"
+mv "$TEST_OCI_DIR/component.pid.tmp" "$TEST_OCI_DIR/component.pid"
+if [ "$TEST_OCI_MODE" = component-exit ]; then exit 23; fi
+exec sleep 60
+`,
 			} {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(script), 0755))
 			}
