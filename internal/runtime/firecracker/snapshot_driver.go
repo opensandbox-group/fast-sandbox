@@ -208,6 +208,16 @@ func stageSnapshotCacheFiles(staging, tmpDir string, mappings []snapshotCacheMap
 		}
 		dst := filepath.Join(tmpDir, mapping.to)
 		linked, err := linkOrCopyFile(src, dst)
+		if err == nil {
+			// The staged files were written by the dump and the spill copy
+			// without an fsync; persist them before the cache names commit
+			// them, so a power loss never leaves a committed manifest over
+			// zero-length or torn files. A hardlink shares the staged
+			// inode; a copy fallback is a new file that needs it as well.
+			if syncErr := syncSnapshotCacheFile(dst); syncErr != nil {
+				err = fmt.Errorf("sync: %w", syncErr)
+			}
+		}
 		if err != nil {
 			for _, entry := range trackedOpen {
 				_ = entry.file.Close()
@@ -275,6 +285,9 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 			_ = entry.file.Close()
 		}
 	}()
+	if err := syncSnapshotCacheDir(tmpDir); err != nil {
+		return false, fmt.Errorf("sync snapshot cache staging: %w", err)
+	}
 	cacheDir := filepath.Join(imagesRoot, imageKey(reference))
 	if err := os.Rename(tmpDir, cacheDir); err != nil {
 		// A concurrent commit won the rename; if it committed the identical
@@ -290,12 +303,25 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		return false, fmt.Errorf("commit snapshot cache entry: %w", err)
 	}
 	cleanupTmp = false
+	// Persist the entry's name in the images root. The entry is already
+	// complete and readable, so a failure is logged, not returned: at worst
+	// a power loss drops the entry and a later restore pulls from the store.
+	if err := syncSnapshotCacheDir(imagesRoot); err != nil {
+		klog.ErrorS(err, "sync snapshot cache root failed; the entry may not survive a power loss", "reference", reference)
+	}
 	for to, entry := range trackedOpen {
 		agentpull.RecordVerifiedCacheFile(filepath.Join(cacheDir, to), entry.file, entry.proof.SHA256())
 	}
 	touch(reference)
 	return pinned, nil
 }
+
+// syncSnapshotCacheFile and syncSnapshotCacheDir make a same-node cache
+// commit durable; tests replace them to observe what a commit syncs.
+var (
+	syncSnapshotCacheFile = agentpull.SyncCacheFile
+	syncSnapshotCacheDir  = agentpull.SyncCacheDir
+)
 
 // acquireSnapshotCacheStaging creates a lock-owned temporary directory under
 // imagesRoot so crash recovery and image GC can distinguish active writers

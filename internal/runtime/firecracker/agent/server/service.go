@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -59,6 +61,9 @@ type Service struct {
 	// hostReady reports the node-readiness check outcome (ready flag +
 	// summary); nil when the hostready manager is not running.
 	hostReady func() (bool, string)
+	// ensures single-flights concurrent ensures of one cache entry, so a
+	// Pin racing a Lease of the same image runs one pull (see ensureOnce).
+	ensures singleflight.Group
 }
 
 // NewService assembles the stage-1 backend. When the pull client also
@@ -288,6 +293,47 @@ func (s *Service) manifestDigestFor(image string) string {
 // verified open file descriptor, so the post-pull ImageReady check verifies
 // full artifact-set presence without re-hashing unchanged multi-GiB files.
 func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
+	// One key per cache directory, whatever digest a caller pins: there is
+	// only ever one writer per directory. A caller that shared another
+	// caller's run re-checks its own condition afterwards; when that run was
+	// for another digest (it succeeded, or failed with a digest mismatch)
+	// and does not satisfy this caller, it runs its own ensure.
+	for {
+		shared, err := s.ensureOnce(ctx, "image\x00"+image, func() error { return s.ensureImageOnce(ctx, image, digest) })
+		if !shared {
+			return err
+		}
+		if err != nil && !errors.Is(err, agentpull.ErrImageDigestMismatch) {
+			return err
+		}
+		if ready, readyErr := agentpull.ImageReadyAtDigest(s.stateRoot, image, digest); readyErr == nil && ready {
+			return nil
+		}
+	}
+}
+
+// ensureOnce runs ensure once for all concurrent callers with the same key
+// and reports whether this caller shared another caller's run. Without it, a
+// Pin and a Lease of one image (or two Leases) each find the cache incomplete
+// and download the same multi-GiB set into the same cache directory at the
+// same time: twice the store traffic, and two writers racing on the same
+// temporary files and renames.
+//
+// The shared run uses the context of the caller that started it. When that
+// caller is cancelled, a waiter whose own context is still live retries
+// instead of inheriting the cancellation.
+func (s *Service) ensureOnce(ctx context.Context, key string, ensure func() error) (bool, error) {
+	for {
+		_, err, shared := s.ensures.Do(key, func() (any, error) { return nil, ensure() })
+		if shared && err != nil && ctx.Err() == nil &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			continue
+		}
+		return shared, err
+	}
+}
+
+func (s *Service) ensureImageOnce(ctx context.Context, image, digest string) error {
 	ready, err := agentpull.ImageReadyAtDigest(s.stateRoot, image, digest)
 	if err != nil {
 		return err
@@ -318,6 +364,15 @@ func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
 // already holds the complete committed non-rootfsOnly set matching
 // artifactDigest.
 func (s *Service) ensureCheckpoint(ctx context.Context, reference, manifestRef, artifactDigest string) error {
+	// The digest is part of the key: callers that disagree on the set
+	// behind a reference must not share each other's result.
+	_, err := s.ensureOnce(ctx, "checkpoint\x00"+reference+"\x00"+artifactDigest, func() error {
+		return s.ensureCheckpointOnce(ctx, reference, manifestRef, artifactDigest)
+	})
+	return err
+}
+
+func (s *Service) ensureCheckpointOnce(ctx context.Context, reference, manifestRef, artifactDigest string) error {
 	ready, err := agentpull.CheckpointReady(s.stateRoot, reference, artifactDigest)
 	if err != nil {
 		return err
