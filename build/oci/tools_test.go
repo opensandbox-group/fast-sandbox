@@ -657,3 +657,228 @@ func TestOverlayBDConfigDefaultRefillSize(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &cfg))
 	require.Equal(t, uint32(1048576), cfg.CacheConfig.RefillSize)
 }
+
+func TestNodeDaemonLogConfig(t *testing.T) {
+	raw, err := os.ReadFile("node-daemon.sh")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name          string
+		customLogFile bool
+		env           []string
+		wantPath      string
+		wantLevel     uint32
+		wantSizeMB    uint32
+		wantRotateNum int
+		wantErr       string
+	}{
+		{
+			name:          "defaults to stdout with stock rotation limits",
+			wantPath:      "/dev/stdout",
+			wantLevel:     1,
+			wantSizeMB:    10,
+			wantRotateNum: 3,
+		},
+		{
+			name:          "empty env vars fall back to defaults",
+			env:           []string{"OVERLAYBD_LOG_PATH=", "OVERLAYBD_LOG_LEVEL=", "OVERLAYBD_LOG_SIZE_MB=", "OVERLAYBD_LOG_ROTATE_NUM="},
+			wantPath:      "/dev/stdout",
+			wantLevel:     1,
+			wantSizeMB:    10,
+			wantRotateNum: 3,
+		},
+		{
+			name:          "stderr override",
+			env:           []string{"OVERLAYBD_LOG_PATH=/dev/stderr", "OVERLAYBD_LOG_LEVEL=2"},
+			wantPath:      "/dev/stderr",
+			wantLevel:     2,
+			wantSizeMB:    10,
+			wantRotateNum: 3,
+		},
+		{
+			name:          "custom file path creates parent directory and sets rotation",
+			customLogFile: true,
+			env:           []string{"OVERLAYBD_LOG_LEVEL=0", "OVERLAYBD_LOG_SIZE_MB=100", "OVERLAYBD_LOG_ROTATE_NUM=10"},
+			wantLevel:     0,
+			wantSizeMB:    100,
+			wantRotateNum: 10,
+		},
+		{
+			name:    "relative log path rejected",
+			env:     []string{"OVERLAYBD_LOG_PATH=logs/ublkd.log"},
+			wantErr: "OVERLAYBD_LOG_PATH must be an absolute file path",
+		},
+		{
+			name:    "trailing slash directory path rejected",
+			env:     []string{"OVERLAYBD_LOG_PATH=/var/log/fast-sandbox/"},
+			wantErr: "OVERLAYBD_LOG_PATH must be a clean absolute file path",
+		},
+		{
+			name:    "parent traversal segment rejected",
+			env:     []string{"OVERLAYBD_LOG_PATH=/var/log/../etc/ublkd.log"},
+			wantErr: "OVERLAYBD_LOG_PATH must be a clean absolute file path",
+		},
+		{
+			name:    "trailing parent traversal rejected",
+			env:     []string{"OVERLAYBD_LOG_PATH=/var/log/.."},
+			wantErr: "OVERLAYBD_LOG_PATH must be a clean absolute file path",
+		},
+		{
+			name:    "json quote injection rejected",
+			env:     []string{`OVERLAYBD_LOG_PATH=/tmp/a"b.log`},
+			wantErr: "OVERLAYBD_LOG_PATH must be a clean absolute file path",
+		},
+		{
+			name:    "whitespace in path rejected",
+			env:     []string{"OVERLAYBD_LOG_PATH=/tmp/ublkd log.txt"},
+			wantErr: "OVERLAYBD_LOG_PATH must be a clean absolute file path",
+		},
+		{
+			name:    "out of range log level rejected",
+			env:     []string{"OVERLAYBD_LOG_LEVEL=6"},
+			wantErr: "OVERLAYBD_LOG_LEVEL must be an integer between 0 and 5",
+		},
+		{
+			name:    "leading zero log level rejected",
+			env:     []string{"OVERLAYBD_LOG_LEVEL=01"},
+			wantErr: "OVERLAYBD_LOG_LEVEL must be an integer between 0 and 5",
+		},
+		{
+			name:    "zero log size rejected",
+			env:     []string{"OVERLAYBD_LOG_SIZE_MB=0"},
+			wantErr: "OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047",
+		},
+		{
+			name:    "overflow log size rejected",
+			env:     []string{"OVERLAYBD_LOG_SIZE_MB=2048"},
+			wantErr: "OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047",
+		},
+		{
+			name:    "leading zero log size rejected",
+			env:     []string{"OVERLAYBD_LOG_SIZE_MB=010"},
+			wantErr: "OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047",
+		},
+		{
+			name:    "zero rotate num rejected",
+			env:     []string{"OVERLAYBD_LOG_ROTATE_NUM=0"},
+			wantErr: "OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100",
+		},
+		{
+			name:    "above max rotate num rejected",
+			env:     []string{"OVERLAYBD_LOG_ROTATE_NUM=101"},
+			wantErr: "OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100",
+		},
+		{
+			name:    "non numeric rotate num rejected",
+			env:     []string{"OVERLAYBD_LOG_ROTATE_NUM=three"},
+			wantErr: "OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			socketDir, err := os.MkdirTemp("/tmp", "fsb-oci-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			require.NoError(t, os.Chmod(socketDir, 0700))
+			tools := filepath.Join(dir, "tools")
+			require.NoError(t, os.MkdirAll(tools, 0700))
+			script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+			launcher := filepath.Join(dir, "launcher.sh")
+			require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+
+			shims := map[string]string{
+				"overlaybd-ublkd": `#!/bin/sh
+echo $$ > "$TEST_NODE_DIR/daemon.pid"
+if [ -S "$TEST_SOCKET_DIR/ready.sock" ]; then
+  mv "$TEST_SOCKET_DIR/ready.sock" "$2"
+fi
+exec /bin/sleep 60
+`,
+				"fsb-vm": "#!/bin/sh\necho record > \"$TEST_SOCKET_DIR/ublkd.sock.qualification.json\"\n",
+				"sleep":  "#!/bin/sh\nexec /bin/sleep 0.01\n",
+			}
+			if runtime.GOOS != "linux" {
+				shims["flock"] = "#!/bin/sh\nexit 0\n"
+			}
+			for name, contents := range shims {
+				require.NoError(t, os.WriteFile(filepath.Join(tools, name), []byte(contents), 0755))
+			}
+
+			if tc.wantErr == "" {
+				listener, err := net.Listen("unix", filepath.Join(socketDir, "ready.sock"))
+				require.NoError(t, err)
+				defer listener.Close()
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, "sh", launcher)
+			env := append(os.Environ(), "TEST_NODE_DIR="+dir, "TEST_SOCKET_DIR="+socketDir, "FAST_SANDBOX_STATE_ROOT="+filepath.Join(dir, "state"), "PATH="+tools+":"+os.Getenv("PATH"))
+			wantPath := tc.wantPath
+			if tc.customLogFile {
+				wantPath = filepath.Join(dir, "nested", "logs", "overlaybd-ublkd.log")
+				env = append(env, "OVERLAYBD_LOG_PATH="+wantPath)
+			}
+			command.Env = append(env, tc.env...)
+
+			if tc.wantErr != "" {
+				out, err := command.CombinedOutput()
+				require.Error(t, err)
+				require.Contains(t, string(out), tc.wantErr)
+				require.NoFileExists(t, filepath.Join(socketDir, "service.json"))
+				require.NoFileExists(t, filepath.Join(dir, "daemon.pid"))
+				return
+			}
+
+			logPath := filepath.Join(dir, "launcher.log")
+			log, err := os.Create(logPath)
+			require.NoError(t, err)
+			defer log.Close()
+			command.Stdout, command.Stderr = log, log
+			require.NoError(t, command.Start())
+			t.Cleanup(func() {
+				if command.ProcessState != nil {
+					return
+				}
+				_ = command.Process.Kill()
+				if pidRaw, err := os.ReadFile(filepath.Join(dir, "daemon.pid")); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw))); err == nil {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+				_ = command.Wait()
+			})
+
+			record := filepath.Join(socketDir, "ublkd.sock.qualification.json")
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(record)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			if tc.customLogFile {
+				require.DirExists(t, filepath.Dir(wantPath))
+			}
+
+			serviceRaw, err := os.ReadFile(filepath.Join(socketDir, "service.json"))
+			require.NoError(t, err)
+			var cfg struct {
+				LogConfig struct {
+					LogLevel     uint32 `json:"logLevel"`
+					LogPath      string `json:"logPath"`
+					LogSizeMB    uint32 `json:"logSizeMB"`
+					LogRotateNum int    `json:"logRotateNum"`
+				} `json:"logConfig"`
+			}
+			require.NoError(t, json.Unmarshal(serviceRaw, &cfg))
+			require.Equal(t, wantPath, cfg.LogConfig.LogPath)
+			require.Equal(t, tc.wantLevel, cfg.LogConfig.LogLevel)
+			require.Equal(t, tc.wantSizeMB, cfg.LogConfig.LogSizeMB)
+			require.Equal(t, tc.wantRotateNum, cfg.LogConfig.LogRotateNum)
+
+			require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+			var exit *exec.ExitError
+			require.ErrorAs(t, command.Wait(), &exit)
+			require.Equal(t, 143, exit.ExitCode())
+		})
+	}
+}
