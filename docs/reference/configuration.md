@@ -34,7 +34,7 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 |---|---|---|
 | `--role` | `all` | `fastpath`, `controller`, or `all` |
 | `--leader-elect` | `true` (`controller`, `all`); `false` (`fastpath`) | Enable Kubernetes Lease leader election; in `--role=all`, gates both CRD reconcilers and FastPath (`fast-sandbox.io/leader=true`). Set `false` for out-of-cluster `--role=all` dev runs; rejected with `--role=fastpath` |
-| `--leader-elect-lease-duration` | `15s` | Duration non-leader candidates wait before forcing leadership acquisition |
+| `--leader-elect-lease-duration` | `15s` | Whole-second duration (`>= 1s`) non-leader candidates wait before forcing leadership acquisition |
 | `--leader-elect-renew-deadline` | `10s` | Duration the acting leader retries refreshing leadership before stepping down |
 | `--leader-elect-retry-period` | `2s` | Interval between leader-elector action retries |
 | `--metrics-bind-address` | `:9091` | Prometheus endpoint |

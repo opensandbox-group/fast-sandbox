@@ -168,15 +168,17 @@ func TestLeaderPodLabelerFencesStaleLeaderAgainstLiveLease(t *testing.T) {
 }
 
 // inMemoryKubeAPIServer backs two real controller-runtime Managers (Lease + Pod
-// + Event endpoints) and injects slow/failing Lease operations exclusively on
-// replica A to reproduce the ReleaseOnCancel takeover race.
+// + Event endpoints) and injects configurable Lease read/write delays and write
+// failures exclusively on replica A to reproduce ReleaseOnCancel takeover races.
 type inMemoryKubeAPIServer struct {
-	mu      sync.Mutex
-	rev     int64
-	leases  map[types.NamespacedName]*coordinationv1.Lease
-	pods    map[types.NamespacedName]*corev1.Pod
-	degrade atomic.Bool
-	delayA  time.Duration
+	mu              sync.Mutex
+	rev             int64
+	leases          map[types.NamespacedName]*coordinationv1.Lease
+	pods            map[types.NamespacedName]*corev1.Pod
+	degrade         atomic.Bool
+	failAWrites     atomic.Bool
+	delayAGetNano   atomic.Int64
+	delayAWriteNano atomic.Int64
 }
 
 func newInMemoryKubeAPIServer(delayA time.Duration, initialPods ...*corev1.Pod) *inMemoryKubeAPIServer {
@@ -184,8 +186,10 @@ func newInMemoryKubeAPIServer(delayA time.Duration, initialPods ...*corev1.Pod) 
 		rev:    1,
 		leases: make(map[types.NamespacedName]*coordinationv1.Lease),
 		pods:   make(map[types.NamespacedName]*corev1.Pod),
-		delayA: delayA,
 	}
+	srv.delayAGetNano.Store(delayA.Nanoseconds())
+	srv.delayAWriteNano.Store(delayA.Nanoseconds())
+	srv.failAWrites.Store(true)
 	for _, p := range initialPods {
 		cp := p.DeepCopy()
 		cp.ResourceVersion = srv.nextRevLocked()
@@ -248,12 +252,18 @@ func (s *inMemoryKubeAPIServer) serveLeases(w http.ResponseWriter, r *http.Reque
 	// degraded once flipped; Pod API calls and B's Lease calls remain fast.
 	isLeaderElectClient := strings.Contains(r.UserAgent(), "leader-election")
 	if replica == "A" && isLeaderElectClient && s.degrade.Load() {
-		select {
-		case <-time.After(s.delayA):
-		case <-r.Context().Done():
-			return
+		delay := time.Duration(s.delayAWriteNano.Load())
+		if r.Method == http.MethodGet {
+			delay = time.Duration(s.delayAGetNano.Load())
 		}
-		if r.Method != http.MethodGet {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if r.Method != http.MethodGet && s.failAWrites.Load() {
 			writeStatusError(w, http.StatusInternalServerError, apierrors.NewInternalError(errors.New("injected lease write failure")))
 			return
 		}
@@ -950,4 +960,431 @@ func TestTwoManagersPlannedHandoffRejectsReusedAndFreshCallsWhileDrainingSlowWeb
 
 	cancelB()
 	require.NoError(t, <-mgrDoneB)
+}
+
+type persistedCreateRecord struct {
+	replica   string
+	requestID string
+}
+
+type recordingCreateService struct {
+	fastpathv2.UnimplementedFastPathServiceServer
+	replica string
+	mu      *sync.Mutex
+	records *[]persistedCreateRecord
+}
+
+func (r *recordingCreateService) CreateSandbox(_ context.Context, req *fastpathv2.CreateSandboxRequest) (*fastpathv2.CreateSandboxResponse, error) {
+	r.mu.Lock()
+	*r.records = append(*r.records, persistedCreateRecord{
+		replica:   r.replica,
+		requestID: req.GetRequestId(),
+	})
+	r.mu.Unlock()
+	return &fastpathv2.CreateSandboxResponse{
+		Sandbox: &fastpathv2.SandboxInfo{
+			Identity: &fastpathv2.SandboxIdentity{Name: req.GetRequestId(), Uid: r.replica + "-" + req.GetRequestId()},
+		},
+	}, nil
+}
+
+func (r *recordingCreateService) GetPool(_ context.Context, req *fastpathv2.GetPoolRequest) (*fastpathv2.PoolInfo, error) {
+	return &fastpathv2.PoolInfo{Name: req.GetPoolName()}, nil
+}
+
+func TestTwoManagersFractionalDurationEncodedBoundAllowsOnlySuccessorWritesAfterTakeover(t *testing.T) {
+	// Even if a caller bypasses CLI validation and passes fractional 1900ms /
+	// 1650ms / 100ms (which client-go encodes as leaseDurationSeconds=1),
+	// leadershipTracker must clamp its local bound to the encoded 1s duration so
+	// only successor B can commit CreateSandbox writes after takeover.
+	const (
+		ns            = "fast-sandbox-system"
+		leaseDuration = 1900 * time.Millisecond
+		renewDeadline = 1650 * time.Millisecond
+		retryPeriod   = 100 * time.Millisecond
+		delayA        = 800 * time.Millisecond
+		syncInterval  = 150 * time.Millisecond
+	)
+
+	apiBackend := newInMemoryKubeAPIServer(delayA,
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-a", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-b", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+	)
+	httpSrv := httptest.NewServer(apiBackend)
+	t.Cleanup(httpSrv.Close)
+
+	testScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	require.NoError(t, coordinationv1.AddToScheme(testScheme))
+
+	var storeMu sync.Mutex
+	var persisted []persistedCreateRecord
+
+	type writeReplica struct {
+		mgr     ctrl.Manager
+		tracker *leadershipTracker
+		addr    atomic.Value
+	}
+
+	build := func(tag, podName string) *writeReplica {
+		t.Helper()
+		cfg := &rest.Config{
+			Host:          httpSrv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeJSON},
+			WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+				return replicaHeaderTransport{base: rt, replica: tag}
+			},
+		}
+		podKey := types.NamespacedName{Namespace: ns, Name: podName}
+		tracker, err := newTrackedLeaseResourceLock(cfg, ns, leaderElectionLeaseName, podName, leaseDuration, renewDeadline, retryPeriod)
+		require.NoError(t, err)
+		t.Cleanup(tracker.Close)
+
+		ld, rd, rp := leaseDuration, renewDeadline, retryPeriod
+		grace := 5 * time.Second
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                              testScheme,
+			MapperProvider:                      func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return staticTestRESTMapper(), nil },
+			Metrics:                             metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress:              "0",
+			PprofBindAddress:                    "0",
+			GracefulShutdownTimeout:             &grace,
+			LeaderElection:                      true,
+			LeaderElectionID:                    leaderElectionLeaseName,
+			LeaderElectionNamespace:             ns,
+			LeaderElectionReleaseOnCancel:       true,
+			LeaseDuration:                       &ld,
+			RenewDeadline:                       &rd,
+			RetryPeriod:                         &rp,
+			LeaderElectionResourceLockInterface: tracker,
+		})
+		require.NoError(t, err)
+
+		durableClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: testScheme, Mapper: staticTestRESTMapper()})
+		require.NoError(t, err)
+
+		var serverAdmitting atomic.Bool
+		admitRPC := func() bool { return serverAdmitting.Load() && tracker.AdmitRPC() }
+		grpcSrv := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(grpcSrv, &recordingCreateService{
+			replica: tag,
+			mu:      &storeMu,
+			records: &persisted,
+		})
+
+		rep := &writeReplica{mgr: mgr, tracker: tracker}
+		labeler := &leaderPodLabeler{
+			client:       durableClient,
+			self:         podKey,
+			syncInterval: syncInterval,
+			leaseKey:     types.NamespacedName{Namespace: ns, Name: leaderElectionLeaseName},
+			tracker:      tracker,
+		}
+		fp := &fastPathServer{
+			address:        "127.0.0.1:0",
+			leaderElection: true,
+			leadershipLost: tracker.Lost(),
+			grpcServer:     grpcSrv,
+			listenGRPC: func(ctx context.Context) (net.Listener, error) {
+				lis, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+				if listenErr == nil {
+					rep.addr.Store(lis.Addr().String())
+				}
+				return lis, listenErr
+			},
+			beforeServe: func(context.Context) error {
+				serverAdmitting.Store(true)
+				tracker.SetServing(true)
+				return nil
+			},
+			onServing: func(ctx context.Context) error {
+				if claimErr := labeler.Claim(ctx); claimErr != nil {
+					serverAdmitting.Store(false)
+					tracker.SetServing(false)
+					return claimErr
+				}
+				return nil
+			},
+			maintainWhileServing: labeler.Maintain,
+			beforeShutdown: func(shutdownCtx context.Context) error {
+				serverAdmitting.Store(false)
+				tracker.SetServing(false)
+				return labeler.Release(shutdownCtx)
+			},
+			fastDrainBudget:     25 * time.Millisecond,
+			gracefulStopTimeout: 500 * time.Millisecond,
+		}
+		require.NoError(t, mgr.Add(fp))
+		return rep
+	}
+
+	repA := build("A", "fast-sandbox-controller-a")
+	repB := build("B", "fast-sandbox-controller-b")
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	errChA := make(chan error, 1)
+	go func() { errChA <- repA.mgr.Start(ctxA) }()
+
+	require.Eventually(t, func() bool {
+		return repA.addr.Load() != nil && apiBackend.getPodLabel(ns, "fast-sandbox-controller-a") == leaderPodLabelValue
+	}, 3*time.Second, 20*time.Millisecond)
+
+	addrA := repA.addr.Load().(string)
+	existingConnA, err := grpc.NewClient(addrA, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer existingConnA.Close()
+	_, err = fastpathv2.NewFastPathServiceClient(existingConnA).CreateSandbox(t.Context(), &fastpathv2.CreateSandboxRequest{RequestId: "pre-takeover"})
+	require.NoError(t, err)
+
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	errChB := make(chan error, 1)
+	go func() { errChB <- repB.mgr.Start(ctxB) }()
+
+	apiBackend.degrade.Store(true)
+
+	require.Eventually(t, func() bool {
+		return apiBackend.getLeaseHolder(ns, leaderElectionLeaseName) == repB.tracker.Identity() &&
+			repB.addr.Load() != nil &&
+			apiBackend.getPodLabel(ns, "fast-sandbox-controller-b") == leaderPodLabelValue
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Record post-takeover write attempts across A (existing + fresh) and B.
+	storeMu.Lock()
+	persisted = nil
+	storeMu.Unlock()
+
+	callCtx1, cancelCall1 := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	_, err = fastpathv2.NewFastPathServiceClient(existingConnA).CreateSandbox(callCtx1, &fastpathv2.CreateSandboxRequest{RequestId: "from-a-existing"})
+	cancelCall1()
+	require.Error(t, err)
+
+	freshConnA, err := grpc.NewClient(addrA, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer freshConnA.Close()
+	callCtx2, cancelCall2 := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	_, err = fastpathv2.NewFastPathServiceClient(freshConnA).CreateSandbox(callCtx2, &fastpathv2.CreateSandboxRequest{RequestId: "from-a-fresh"})
+	cancelCall2()
+	require.Error(t, err)
+
+	connB, err := grpc.NewClient(repB.addr.Load().(string), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer connB.Close()
+	_, err = fastpathv2.NewFastPathServiceClient(connB).CreateSandbox(t.Context(), &fastpathv2.CreateSandboxRequest{RequestId: "from-b"})
+	require.NoError(t, err)
+
+	storeMu.Lock()
+	gotRecords := append([]persistedCreateRecord(nil), persisted...)
+	storeMu.Unlock()
+	require.Equal(t, []persistedCreateRecord{{replica: "B", requestID: "from-b"}}, gotRecords, "only successor B may persist requests after takeover")
+
+	cancelB()
+	require.NoError(t, <-errChB)
+	cancelA()
+	<-errChA
+}
+
+func TestTwoManagersStaleReleaseAfterWriteRecoveryDoesNotClearSuccessorLease(t *testing.T) {
+	// Reproduces client-go release() refreshing LeaseLock's ResourceVersion with
+	// B's Lease while checking le.IsLeader() against A's stale observedRecord:
+	// restoring A's writes after B takes over must NOT clear B's Lease or cause B
+	// to step down.
+	const (
+		ns            = "fast-sandbox-system"
+		leaseDuration = 3 * time.Second
+		renewDeadline = 2700 * time.Millisecond
+		retryPeriod   = 100 * time.Millisecond
+		syncInterval  = 200 * time.Millisecond
+	)
+
+	apiBackend := newInMemoryKubeAPIServer(0,
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-a", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-b", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+	)
+	apiBackend.delayAGetNano.Store((1050 * time.Millisecond).Nanoseconds())
+	apiBackend.delayAWriteNano.Store(0)
+	apiBackend.failAWrites.Store(true)
+
+	httpSrv := httptest.NewServer(apiBackend)
+	t.Cleanup(httpSrv.Close)
+
+	testScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	require.NoError(t, coordinationv1.AddToScheme(testScheme))
+
+	type releaseReplica struct {
+		mgr     ctrl.Manager
+		tracker *leadershipTracker
+		addr    atomic.Value
+	}
+
+	build := func(tag, podName string) *releaseReplica {
+		t.Helper()
+		cfg := &rest.Config{
+			Host:          httpSrv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeJSON},
+			WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+				return replicaHeaderTransport{base: rt, replica: tag}
+			},
+		}
+		podKey := types.NamespacedName{Namespace: ns, Name: podName}
+		tracker, err := newTrackedLeaseResourceLock(cfg, ns, leaderElectionLeaseName, podName, leaseDuration, renewDeadline, retryPeriod)
+		require.NoError(t, err)
+		t.Cleanup(tracker.Close)
+
+		ld, rd, rp := leaseDuration, renewDeadline, retryPeriod
+		grace := 5 * time.Second
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                              testScheme,
+			MapperProvider:                      func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return staticTestRESTMapper(), nil },
+			Metrics:                             metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress:              "0",
+			PprofBindAddress:                    "0",
+			GracefulShutdownTimeout:             &grace,
+			LeaderElection:                      true,
+			LeaderElectionID:                    leaderElectionLeaseName,
+			LeaderElectionNamespace:             ns,
+			LeaderElectionReleaseOnCancel:       true,
+			LeaseDuration:                       &ld,
+			RenewDeadline:                       &rd,
+			RetryPeriod:                         &rp,
+			LeaderElectionResourceLockInterface: tracker,
+		})
+		require.NoError(t, err)
+
+		durableClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: testScheme, Mapper: staticTestRESTMapper()})
+		require.NoError(t, err)
+
+		var serverAdmitting atomic.Bool
+		admitRPC := func() bool { return serverAdmitting.Load() && tracker.AdmitRPC() }
+		grpcSrv := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(grpcSrv, panickingFastPathService{})
+
+		rep := &releaseReplica{mgr: mgr, tracker: tracker}
+		labeler := &leaderPodLabeler{
+			client:       durableClient,
+			self:         podKey,
+			syncInterval: syncInterval,
+			leaseKey:     types.NamespacedName{Namespace: ns, Name: leaderElectionLeaseName},
+			tracker:      tracker,
+		}
+		fp := &fastPathServer{
+			address:        "127.0.0.1:0",
+			leaderElection: true,
+			leadershipLost: tracker.Lost(),
+			grpcServer:     grpcSrv,
+			listenGRPC: func(ctx context.Context) (net.Listener, error) {
+				lis, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+				if listenErr == nil {
+					rep.addr.Store(lis.Addr().String())
+				}
+				return lis, listenErr
+			},
+			beforeServe: func(context.Context) error {
+				serverAdmitting.Store(true)
+				tracker.SetServing(true)
+				return nil
+			},
+			onServing: func(ctx context.Context) error {
+				if claimErr := labeler.Claim(ctx); claimErr != nil {
+					serverAdmitting.Store(false)
+					tracker.SetServing(false)
+					return claimErr
+				}
+				return nil
+			},
+			maintainWhileServing: labeler.Maintain,
+			beforeShutdown: func(shutdownCtx context.Context) error {
+				serverAdmitting.Store(false)
+				tracker.SetServing(false)
+				return labeler.Release(shutdownCtx)
+			},
+			fastDrainBudget:     25 * time.Millisecond,
+			gracefulStopTimeout: 500 * time.Millisecond,
+		}
+		require.NoError(t, mgr.Add(fp))
+		return rep
+	}
+
+	repA := build("A", "fast-sandbox-controller-a")
+	repB := build("B", "fast-sandbox-controller-b")
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	errChA := make(chan error, 1)
+	go func() { errChA <- repA.mgr.Start(ctxA) }()
+
+	require.Eventually(t, func() bool {
+		return repA.addr.Load() != nil && apiBackend.getPodLabel(ns, "fast-sandbox-controller-a") == leaderPodLabelValue
+	}, 3*time.Second, 20*time.Millisecond)
+
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	errChB := make(chan error, 1)
+	go func() { errChB <- repB.mgr.Start(ctxB) }()
+
+	// Degrade A (1.05s GET delay, failing PUTs) until B takes over, then restore
+	// A's writes while A's release() GET is in flight / completing.
+	apiBackend.degrade.Store(true)
+
+	require.Eventually(t, func() bool {
+		return apiBackend.getLeaseHolder(ns, leaderElectionLeaseName) == repB.tracker.Identity() &&
+			repB.addr.Load() != nil &&
+			apiBackend.getPodLabel(ns, "fast-sandbox-controller-b") == leaderPodLabelValue
+	}, 6*time.Second, 15*time.Millisecond)
+
+	// Restore A's write path right after B takes over so an unfenced empty-holder
+	// release PUT from A would succeed with B's newly fetched ResourceVersion.
+	apiBackend.failAWrites.Store(false)
+	apiBackend.delayAGetNano.Store(0)
+
+	connB, err := grpc.NewClient(repB.addr.Load().(string), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer connB.Close()
+	clientB := fastpathv2.NewFastPathServiceClient(connB)
+
+	resp, err := clientB.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "at-takeover"})
+	require.NoError(t, err)
+	require.Equal(t, "at-takeover", resp.GetName())
+
+	// Wait for A to finish its release attempt and exit.
+	select {
+	case mgrAErr := <-errChA:
+		require.Error(t, mgrAErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for former leader A to exit")
+	}
+
+	// Run across multiple B renewal intervals after A's exit: B's Lease must
+	// never be cleared, B must not step down, and B must keep serving RPCs.
+	checkUntil := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(checkUntil) {
+		require.Equal(t, repB.tracker.Identity(), apiBackend.getLeaseHolder(ns, leaderElectionLeaseName), "stale release from A must not clear B's Lease")
+		require.Equal(t, leaderPodLabelValue, apiBackend.getPodLabel(ns, "fast-sandbox-controller-b"))
+		select {
+		case unexpectedErr := <-errChB:
+			t.Fatalf("successor B stepped down unexpectedly after A's release: %v", unexpectedErr)
+		default:
+		}
+		checkResp, checkErr := clientB.GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "steady"})
+		require.NoError(t, checkErr)
+		require.Equal(t, "steady", checkResp.GetName())
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	cancelB()
+	require.NoError(t, <-errChB)
 }

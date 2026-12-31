@@ -35,18 +35,21 @@ type leadershipTracker struct {
 	admitting    atomic.Bool
 	deadlineNano atomic.Int64
 
-	mu              sync.Mutex
-	leading         bool
-	lost            bool
-	watchdogStarted bool
-	transitions     int
-	lastAckStart    time.Time
-	lastAckEnd      time.Time
-	cycleStart      time.Time
-	lostCh          chan struct{}
-	wakeCh          chan struct{}
-	stopCh          chan struct{}
-	stopOnce        sync.Once
+	mu                 sync.Mutex
+	leading            bool
+	lost               bool
+	watchdogStarted    bool
+	transitions        int
+	hasObservedRead    bool
+	lastObservedHolder string
+	lastObservedTerm   int
+	lastAckStart       time.Time
+	lastAckEnd         time.Time
+	cycleStart         time.Time
+	lostCh             chan struct{}
+	wakeCh             chan struct{}
+	stopCh             chan struct{}
+	stopOnce           sync.Once
 }
 
 func newTrackedLeaseResourceLock(
@@ -92,7 +95,7 @@ func newLeadershipTracker(
 ) *leadershipTracker {
 	return &leadershipTracker{
 		inner:         inner,
-		leaseDuration: leaseDuration,
+		leaseDuration: encodedLeaseDuration(leaseDuration),
 		renewDeadline: renewDeadline,
 		retryPeriod:   retryPeriod,
 		baseTime:      time.Now(),
@@ -183,6 +186,13 @@ func (t *leadershipTracker) Get(ctx context.Context) (*resourcelock.LeaderElecti
 	now := time.Now()
 
 	t.mu.Lock()
+	if err == nil && record != nil {
+		t.hasObservedRead = true
+		t.lastObservedHolder = record.HolderIdentity
+		t.lastObservedTerm = record.LeaderTransitions
+	} else {
+		t.hasObservedRead = false
+	}
 	if t.leading && !t.lost {
 		switch {
 		case err == nil && record != nil && record.HolderIdentity != t.inner.Identity():
@@ -209,7 +219,27 @@ func (t *leadershipTracker) Create(ctx context.Context, ler resourcelock.LeaderE
 
 func (t *leadershipTracker) Update(ctx context.Context, ler resourcelock.LeaderElectionRecord) error {
 	if ler.HolderIdentity != t.inner.Identity() {
-		t.Lose("releasing leader lease")
+		// client-go's release() refreshes LeaseLock's cached ResourceVersion via Get
+		// and then checks le.IsLeader() against its stale observedRecord rather than
+		// the newly fetched record. Refuse to forward an empty-holder release unless
+		// the latest read still matches our own identity and leadership term.
+		t.mu.Lock()
+		canRelease := t.leading &&
+			t.hasObservedRead &&
+			t.lastObservedHolder == t.inner.Identity() &&
+			t.lastObservedTerm == t.transitions &&
+			ler.LeaderTransitions == t.transitions
+		observedHolder := t.lastObservedHolder
+		observedTerm := t.lastObservedTerm
+		ownedTerm := t.transitions
+		if t.leading && !t.lost {
+			t.markLostLocked("releasing leader lease")
+		}
+		t.mu.Unlock()
+		if !canRelease {
+			return fmt.Errorf("refuse stale leader lease release by %q: latest observed holder=%q (term=%d, ownedTerm=%d)",
+				t.inner.Identity(), observedHolder, observedTerm, ownedTerm)
+		}
 		return t.inner.Update(ctx, ler)
 	}
 
@@ -233,6 +263,7 @@ func (t *leadershipTracker) Update(ctx context.Context, ler resourcelock.LeaderE
 	now := time.Now()
 	if err != nil {
 		t.mu.Lock()
+		t.hasObservedRead = false
 		if t.leading && !t.lost && !t.isActiveLocked(now) {
 			t.markLostLocked("lease renewal failed past deadline")
 		}
@@ -276,6 +307,9 @@ func (t *leadershipTracker) recordWriteSuccess(attemptStart, attemptEnd time.Tim
 	}
 	t.leading = true
 	t.transitions = transitions
+	t.hasObservedRead = true
+	t.lastObservedHolder = t.inner.Identity()
+	t.lastObservedTerm = transitions
 	t.lastAckStart = attemptStart
 	t.lastAckEnd = attemptEnd
 	t.cycleStart = time.Time{}

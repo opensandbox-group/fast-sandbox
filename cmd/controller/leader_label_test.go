@@ -70,6 +70,8 @@ func TestValidateLeaderElectionTimings(t *testing.T) {
 		defaultLeaderElectRetryPeriod,
 	))
 	require.ErrorContains(t, validateLeaderElectionTimings(0, 10*time.Second, 2*time.Second), "must be positive")
+	require.ErrorContains(t, validateLeaderElectionTimings(500*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond), "whole number of seconds")
+	require.ErrorContains(t, validateLeaderElectionTimings(1900*time.Millisecond, 1650*time.Millisecond, 100*time.Millisecond), "whole number of seconds")
 	require.ErrorContains(t, validateLeaderElectionTimings(10*time.Second, 10*time.Second, 2*time.Second), "must be greater than --leader-elect-renew-deadline")
 	require.ErrorContains(t, validateLeaderElectionTimings(15*time.Second, 2*time.Second, 2*time.Second), "must be greater than --leader-elect-retry-period")
 }

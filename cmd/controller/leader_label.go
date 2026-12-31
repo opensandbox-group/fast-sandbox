@@ -73,12 +73,25 @@ func resolveLeaderElection(role controlplane.Role, override optionalBoolFlag) (b
 	return enabled, nil
 }
 
+// encodedLeaseDuration returns the whole-second duration that client-go writes
+// to coordinationv1.Lease.Spec.LeaseDurationSeconds (int(d / time.Second)).
+func encodedLeaseDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(int(d/time.Second)) * time.Second
+}
+
 func validateLeaderElectionTimings(leaseDuration, renewDeadline, retryPeriod time.Duration) error {
 	if leaseDuration <= 0 || renewDeadline <= 0 || retryPeriod <= 0 {
 		return errors.New("leader election lease-duration, renew-deadline, and retry-period must be positive")
 	}
-	if leaseDuration <= renewDeadline {
-		return fmt.Errorf("--leader-elect-lease-duration (%s) must be greater than --leader-elect-renew-deadline (%s)", leaseDuration, renewDeadline)
+	if leaseDuration < time.Second || leaseDuration%time.Second != 0 {
+		return fmt.Errorf("--leader-elect-lease-duration (%s) must be a positive whole number of seconds because Kubernetes Lease objects encode leaseDurationSeconds as an integer", leaseDuration)
+	}
+	encoded := encodedLeaseDuration(leaseDuration)
+	if encoded <= renewDeadline {
+		return fmt.Errorf("--leader-elect-lease-duration (%s) must be greater than --leader-elect-renew-deadline (%s)", encoded, renewDeadline)
 	}
 	if renewDeadline <= retryPeriod {
 		return fmt.Errorf("--leader-elect-renew-deadline (%s) must be greater than --leader-elect-retry-period (%s)", renewDeadline, retryPeriod)
