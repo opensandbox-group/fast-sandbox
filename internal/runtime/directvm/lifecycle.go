@@ -8,11 +8,13 @@ import (
 	"sort"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	volumecontract "fast-sandbox/internal/volume/contract"
@@ -91,7 +93,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	// Step 1: Side-effect-free source resolution.
 	source, err := c.artifacts.ResolveBoot(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 2: Persist durable Preparing ownership before any side effects.
@@ -104,55 +106,63 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		CreatedAt: c.now().Unix(),
 	}
 	if err := c.store.Commit(ctx, record); err != nil {
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 3: Prepare verified local boot inputs (and any joint root disk).
 	prepared, err := c.artifacts.PrepareBoot(ctx, vmRef, source, cfg)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 	record.Prepared = &prepared
 
 	if err := c.validatePreparedBoot(prepared, cfg); err != nil {
 		c.rollbackPreLaunch(ctx, record, preparedResources{})
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 4: Prepare shared resources (disk, network slot, cgroup, Infra).
 	res, err := c.prepareResourcesLocked(ctx, &record, prepared)
 	if err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
-	// Step 5: Persist Starting (and any pending platform-state import) before
-	// offline guest Infra delivery and VMM launch.
+	// Step 4.5: Import carried platform state (vault / policy) while Phase on
+	// disk is still InstancePhasePreparing—before committing Starting or
+	// launching/thawing the VMM. prepareNetworkLocked already skips early
+	// SET_BINDING whenever carried state is present (land-for-next-registration),
+	// so VAULT_IMPORT does not require a running VMM. Running it before Starting
+	// ensures both direct failures (rollbackPreLaunch) and a Fastlet crash
+	// mid-RPC (recoverPreparingLocked) cleanly re-pause checkpoint volume
+	// handles (including RWO volumes) without ever thawing guest vCPUs or
+	// triggering NeedsRecovery (OSEP-0040).
+	if len(carriedPlatformState(&prepared)) > 0 {
+		record.PendingPlatformStateImport = true
+		if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
+			c.rollbackPreLaunch(ctx, record, res)
+			return nil, wrapPreLaunchCheckpointErr(cfg, err)
+		}
+	}
+
+	// Step 5: Persist Starting before offline guest Infra delivery and VMM launch.
 	record.Phase = InstancePhaseStarting
-	record.PendingPlatformStateImport = len(carriedPlatformState(&prepared)) > 0
 	if err := c.store.Commit(ctx, record); err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
-		return nil, err
+		return nil, wrapPreLaunchCheckpointErr(cfg, err)
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
 	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res, expectEntrypointRestart)
 	if err != nil {
+		if cfg.Desired.Restore != nil && errors.Is(err, ErrRestoreBeforeVMResume) {
+			return nil, fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
+		}
 		return nil, err
 	}
 
-	// Step 8: Complete carried platform-state import before committing Running
-	// and before data-plane readiness reconciliation. StateKindVault failures
-	// fail closed via rollbackPostLaunch so one-shot checkpoints are preserved;
-	// StateKindPolicy retains degrade-to-CRD-binding posture (OSEP-0040).
-	if err := c.completePendingPlatformStateImport(ctx, &record); err != nil {
-		preservePausedAfterLaunch := prepared.Boot.Kind == BootKindCheckpoint && len(res.volumes) > 0 && !hasRWOVolume(record.Volumes)
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
-		return nil, err
-	}
-
-	// Step 9: Commit Running after verification and platform-state import.
+	// Step 8: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
 	record.PID = obs.PID
 	record.UserProcessStartedAt = c.now()
@@ -162,6 +172,13 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	return projectSandbox(record, runtimeObservationFromVM(record, obs, nil), false), nil
+}
+
+func wrapPreLaunchCheckpointErr(cfg fastletapi.RuntimeSandboxConfig, err error) error {
+	if err == nil || cfg.Desired.Restore == nil || errors.Is(err, runtimecontract.ErrCheckpointPreserved) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", runtimecontract.ErrCheckpointPreserved, err)
 }
 
 func (c *Coordinator) prepareResourcesLocked(
@@ -246,11 +263,18 @@ func (c *Coordinator) prepareVolumesLocked(
 	record *InstanceRecord,
 	prepared PreparedBoot,
 	res *preparedResources,
-) error {
+) (retErr error) {
 	if prepared.Boot.Kind == BootKindCheckpoint {
 		if len(prepared.PausedVolumes) == 0 {
 			return nil
 		}
+		ctx, span := observability.Start(
+			ctx,
+			"fastlet.volume.prepare",
+			attribute.Int("fast_sandbox.volume_count", len(prepared.PausedVolumes)),
+			attribute.Bool("fast_sandbox.checkpoint_resume", true),
+		)
+		defer func() { observability.End(span, retErr) }()
 		if c.volumeDriver == nil {
 			return fmt.Errorf("%w: checkpoint resume with volumes requires a configured VolumeDriver", runtimecontract.ErrRuntimeCapabilityUnavailable)
 		}
@@ -289,6 +313,13 @@ func (c *Coordinator) prepareVolumesLocked(
 	if len(record.Config.Desired.Volumes) == 0 {
 		return nil
 	}
+	ctx, span := observability.Start(
+		ctx,
+		"fastlet.volume.prepare",
+		attribute.Int("fast_sandbox.volume_count", len(record.Config.Desired.Volumes)),
+		attribute.Bool("fast_sandbox.checkpoint_resume", false),
+	)
+	defer func() { observability.End(span, retErr) }()
 	if c.volumeDriver == nil {
 		return fmt.Errorf("%w: sandbox requests volumes without a configured VolumeDriver", runtimecontract.ErrRuntimeCapabilityUnavailable)
 	}
@@ -424,13 +455,32 @@ func (c *Coordinator) launchAndVerifyLocked(
 		return VMObservation{}, fmt.Errorf("sandbox %s boot not verified (state=%s, verified=%t): %s",
 			record.Config.Identity.SandboxUID, obs.State, obs.BootVerified, obs.Message)
 	}
-	if c.volumeDriver != nil {
+	if c.volumeDriver != nil && len(res.volumes) > 0 {
+		anyNeedsRecovery := false
 		for _, vol := range res.volumes {
-			if err := c.volumeDriver.MarkMounted(ctx, record.Config.Identity, vol.Prepared.ClaimName); err != nil {
-				c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
-				return VMObservation{}, fmt.Errorf("mark volume %q mounted for sandbox %s: %w",
-					vol.Prepared.ClaimName, record.Config.Identity.SandboxUID, err)
+			if vol.Prepared.NeedsRecovery {
+				anyNeedsRecovery = true
+				break
 			}
+		}
+		markCtx, markSpan := observability.Start(
+			ctx,
+			"fastlet.volume.mark_mounted",
+			attribute.Int("fast_sandbox.volume_count", len(res.volumes)),
+			attribute.Bool("fast_sandbox.needs_recovery", anyNeedsRecovery),
+		)
+		var markErr error
+		for _, vol := range res.volumes {
+			if err := c.volumeDriver.MarkMounted(markCtx, record.Config.Identity, vol.Prepared.ClaimName); err != nil {
+				markErr = fmt.Errorf("mark volume %q mounted for sandbox %s: %w",
+					vol.Prepared.ClaimName, record.Config.Identity.SandboxUID, err)
+				break
+			}
+		}
+		observability.End(markSpan, markErr)
+		if markErr != nil {
+			c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
+			return VMObservation{}, markErr
 		}
 	}
 	return obs, nil
@@ -1032,7 +1082,7 @@ func (c *Coordinator) releaseVolumes(
 	record InstanceRecord,
 	rwoRecovery rwoRecoveryDisposition,
 	extraSpecs []fastletapi.SandboxVolumeSpec,
-) error {
+) (retErr error) {
 	deleteOnTerm := make(map[string]bool, len(record.Config.Desired.Volumes))
 	desiredReadOnly := make(map[string]bool, len(record.Config.Desired.Volumes))
 	for _, spec := range record.Config.Desired.Volumes {
@@ -1071,6 +1121,12 @@ func (c *Coordinator) releaseVolumes(
 	if len(targets) == 0 {
 		return nil
 	}
+	ctx, span := observability.Start(
+		ctx,
+		"fastlet.volume.release",
+		attribute.Int("fast_sandbox.volume_count", len(targets)),
+	)
+	defer func() { observability.End(span, retErr) }()
 	if c.volumeDriver == nil {
 		return fmt.Errorf("%w: sandbox %s has %d owned volume claim(s) but no VolumeDriver is configured",
 			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID, len(targets))
@@ -1128,7 +1184,7 @@ func resolveQuiesceRecoveryDisposition(
 ) rwoRecoveryDisposition {
 	if res.AllRWONeedRecovery {
 		klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unattributed busy RWO mount; flagging all RWO volumes for recovery",
-			"sandboxUID", sandboxUID)
+			"sandboxUID", sandboxUID, "busyMounts", res.BusyMountDiagnostics)
 		return rwoRecoveryDisposition{all: true}
 	}
 	if len(res.NeedsRecoveryFSUUIDs) == 0 {
@@ -1149,7 +1205,7 @@ func resolveQuiesceRecoveryDisposition(
 		claims := rwoClaimsByUUID[uuid]
 		if uuid == "" || len(claims) == 0 {
 			klog.FromContext(ctx).Info("pre-stop guest volume quiesce reported unmatched busy RWO fsUuid; flagging all RWO volumes for recovery",
-				"sandboxUID", sandboxUID, "fsUuid", rawUUID)
+				"sandboxUID", sandboxUID, "fsUuid", rawUUID, "busyMounts", res.BusyMountDiagnostics)
 			return rwoRecoveryDisposition{all: true}
 		}
 		for _, claim := range claims {
@@ -1162,7 +1218,7 @@ func resolveQuiesceRecoveryDisposition(
 	}
 	sort.Strings(claimList)
 	klog.FromContext(ctx).Info("pre-stop guest volume quiesce lazy-detached busy RWO volume(s); flagging for recovery",
-		"sandboxUID", sandboxUID, "claims", claimList)
+		"sandboxUID", sandboxUID, "claims", claimList, "busyMounts", res.BusyMountDiagnostics)
 	return rwoRecoveryDisposition{claims: dirtyClaims}
 }
 

@@ -35,7 +35,15 @@ var ext4CRC32CTable = crc32.MakeTable(crc32.Castagnoli)
 // so block-group descriptor checksums stay anchored to s_checksum_seed rather
 // than s_uuid.
 func StampUUID(f *os.File, rawUUID string) error {
-	if f == nil {
+	return StampUUIDFromReader(f, f, rawUUID)
+}
+
+// StampUUIDFromReader reads and validates the primary ext4 superblock from src,
+// writes the updated s_uuid (+0x68) and s_checksum (+0x3FC) into dst, and
+// fdatasyncs dst. Passing the read-only seed file as src avoids a read round
+// trip against a freshly cloned remote/FUSE temp file.
+func StampUUIDFromReader(src io.ReaderAt, dst *os.File, rawUUID string) error {
+	if src == nil || dst == nil {
 		return fmt.Errorf("ext4 file handle is nil")
 	}
 	parsed, err := uuid.Parse(rawUUID)
@@ -44,7 +52,7 @@ func StampUUID(f *os.File, rawUUID string) error {
 	}
 
 	var sb [Ext4SuperblockSize]byte
-	if _, err := f.ReadAt(sb[:], Ext4SuperblockOffset); err != nil {
+	if _, err := src.ReadAt(sb[:], Ext4SuperblockOffset); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return fmt.Errorf("ext4 image too small for primary superblock: %w", err)
 		}
@@ -60,10 +68,10 @@ func StampUUID(f *os.File, rawUUID string) error {
 	csum := ^crc32.Checksum(sb[:ext4ChecksumOffset], ext4CRC32CTable)
 	binary.LittleEndian.PutUint32(sb[ext4ChecksumOffset:ext4ChecksumOffset+4], csum)
 
-	if _, err := f.WriteAt(sb[:], Ext4SuperblockOffset); err != nil {
+	if _, err := dst.WriteAt(sb[:], Ext4SuperblockOffset); err != nil {
 		return fmt.Errorf("write ext4 primary superblock: %w", err)
 	}
-	if err := Fdatasync(f); err != nil {
+	if err := Fdatasync(dst); err != nil {
 		return fmt.Errorf("fdatasync ext4 primary superblock: %w", err)
 	}
 	return nil

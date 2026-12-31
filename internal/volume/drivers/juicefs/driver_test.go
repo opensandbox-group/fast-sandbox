@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,5 +187,42 @@ func TestJuiceFSProbeAndConfigValidation(t *testing.T) {
 			DeliveryMode: volumecatalog.DeliveryModeCSIPVC,
 		})
 		require.ErrorIs(t, err, volumecontract.ErrUnsupportedDriver)
+	})
+
+	t.Run("mount guard caches valid config within TTL while probe stays uncached", func(t *testing.T) {
+		mountPath := t.TempDir()
+		writeJuiceFSConfig(t, mountPath, ".config", `{"Chunk":{"Writeback":false},"Meta":{"OpenCache":0}}`)
+		now := time.Unix(1_700_000_000, 0)
+		backend, err := Open(ctx, Config{
+			MountPath:          mountPath,
+			NodeName:           "node-a",
+			DeliveryMode:       volumecatalog.DeliveryModeHostPath,
+			Now:                func() time.Time { return now },
+			StatFS:             func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil },
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, backend.Close()) }()
+
+		guard := buildMountReadyGuard(Config{
+			MountPath:          mountPath,
+			DeliveryMode:       volumecatalog.DeliveryModeHostPath,
+			Now:                func() time.Time { return now },
+			StatFS:             func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil },
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+		})
+		require.NoError(t, guard())
+
+		// Mutate .config: NewProbe must observe it immediately, while the hot-path guard reuses the 5s cache on the same st_dev.
+		writeJuiceFSConfig(t, mountPath, ".config", `{"Chunk":{"Writeback":true}}`)
+		report := backend.Probe(ctx)
+		assert.False(t, report.Ready())
+		assert.Equal(t, "JuiceFSWritebackEnabled", report.Reason)
+
+		now = now.Add(2 * time.Second)
+		require.NoError(t, guard())
+
+		now = now.Add(4 * time.Second)
+		require.ErrorIs(t, guard(), volumecontract.ErrVolumeCapabilityUnavailable)
 	})
 }

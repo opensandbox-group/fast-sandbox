@@ -25,8 +25,9 @@ import (
 
 const (
 	// Snapshot create/load of multi-GiB memory images can take minutes.
-	apiTimeout         = 5 * time.Minute
-	snapshotReportName = "snapshot-phases.json"
+	apiTimeout          = 5 * time.Minute
+	snapshotReportName  = "snapshot-phases.json"
+	consoleLogTailBytes = 4096
 )
 
 var errInstanceStart = errors.New("instance start failed")
@@ -48,7 +49,7 @@ type snapshotStageInputs struct {
 	spec                                     apiv1alpha2.SandboxTemplateSpec
 }
 
-func stageBootAndSnapshot(spec apiv1alpha2.SandboxTemplateSpec, workdir, kernel, rootfs string) (string, string, snapshotPhaseTimings, error) {
+func stageBootAndSnapshot(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, workdir, kernel, rootfs string) (string, string, snapshotPhaseTimings, error) {
 	vmstate := filepath.Join(workdir, vmstateFileName)
 	memory := filepath.Join(workdir, memoryFileName)
 	specJSON, err := json.Marshal(spec)
@@ -59,7 +60,7 @@ func stageBootAndSnapshot(spec apiv1alpha2.SandboxTemplateSpec, workdir, kernel,
 	if err != nil {
 		return "", "", snapshotPhaseTimings{}, err
 	}
-	command := exec.Command(executable, "snapshot-stage", kernel, rootfs, vmstate, memory)
+	command := exec.CommandContext(ctx, executable, "snapshot-stage", kernel, rootfs, vmstate, memory)
 	command.Env = append(os.Environ(), specEnv+"="+string(specJSON), "FAST_SANDBOX_SELECTED_FIRECRACKER="+firecrackerBin)
 	var output bytes.Buffer
 	command.Stdout = io.MultiWriter(os.Stdout, &output)
@@ -99,26 +100,26 @@ func loadSnapshotStageInputs(args []string) (snapshotStageInputs, error) {
 	}, nil
 }
 
-func runSnapshotStage(args []string) error {
-	if err := selectBuildVMM(context.Background()); err != nil {
+func runSnapshotStage(ctx context.Context, args []string) error {
+	if err := selectBuildVMM(ctx); err != nil {
 		return err
 	}
 	in, err := loadSnapshotStageInputs(args)
 	if err != nil {
 		return err
 	}
-	if err := ensureBuildTap(); err != nil {
+	if err := ensureBuildTapContext(ctx); err != nil {
 		return err
 	}
 	defer deleteBuildTap()
 
-	cleanupDrive, err := prepareSnapshotDrive(in)
+	cleanupDrive, err := prepareSnapshotDrive(ctx, in)
 	if err != nil {
 		return err
 	}
 	defer cleanupDrive()
 
-	vm, phases, err := runPreparationBoot(in)
+	vm, phases, err := runPreparationBoot(ctx, in)
 	if err != nil {
 		return err
 	}
@@ -126,7 +127,7 @@ func runSnapshotStage(args []string) error {
 		vm.stop()
 		return writeSnapshotReport(in.workdir, in.spec, phases)
 	}
-	if err := captureAndValidateSnapshot(in, vm, &phases); err != nil {
+	if err := captureAndValidateSnapshot(ctx, in, vm, &phases); err != nil {
 		return err
 	}
 	return writeSnapshotReport(in.workdir, in.spec, phases)
@@ -134,12 +135,12 @@ func runSnapshotStage(args []string) error {
 
 // Stage the root drive under the relative snapshotDriveName ("rootfs.img") in
 // workdir so vmstate records the same relative path consumers restore against.
-func prepareSnapshotDrive(in snapshotStageInputs) (func(), error) {
+func prepareSnapshotDrive(ctx context.Context, in snapshotStageInputs) (func(), error) {
 	driveLink := filepath.Join(in.workdir, snapshotDriveName)
 	_ = os.Remove(driveLink)
 	if in.spec.Output.Mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
 		// Boot a private sparse copy so the published rootfs stays untouched.
-		if err := copyVerificationDisk(in.rootfs, driveLink); err != nil {
+		if err := copyVerificationDisk(ctx, in.rootfs, driveLink); err != nil {
 			return nil, err
 		}
 		return func() { _ = os.Remove(driveLink) }, nil
@@ -150,7 +151,7 @@ func prepareSnapshotDrive(in snapshotStageInputs) (func(), error) {
 	return func() {}, nil
 }
 
-func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, error) {
+func runPreparationBoot(ctx context.Context, in snapshotStageInputs) (*vmm, snapshotPhaseTimings, error) {
 	bootLog := filepath.Join(in.workdir, "boot.console.log")
 	bootSocket := filepath.Join(in.workdir, "boot.sock")
 	phaseStarted := time.Now()
@@ -168,12 +169,12 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	}
 	defer os.Remove(pinnedKernel)
 
-	vm, cpuTemplate, err := bootPreparationVM(bootSocket, bootLog, in.workdir, pinnedKernel, bootArgs, in.spec, pciEnabled)
+	vm, cpuTemplate, err := bootPreparationVM(ctx, bootSocket, bootLog, in.workdir, pinnedKernel, bootArgs, in.spec, pciEnabled)
 	if err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "boot", "durationMs", time.Since(phaseStarted).Milliseconds())
 		return nil, snapshotPhaseTimings{}, err
 	}
-	marker, err := waitForAnyMarker(bootLog, readinessTimeout(in.spec), readyMarker, startupFailedMarker)
+	marker, err := waitForAnyMarker(ctx, bootLog, readinessTimeout(in.spec), readyMarker, startupFailedMarker)
 	if err != nil {
 		vm.stop()
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "readiness", "durationMs", time.Since(phaseStarted).Milliseconds())
@@ -181,7 +182,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	}
 	if marker == startupFailedMarker {
 		vm.stop()
-		startupErr := fmt.Errorf("guest init startup failed: %s", lastMarkerLine(bootLog, startupFailedMarker))
+		startupErr := formatStartupFailureError(bootLog)
 		klog.ErrorS(startupErr, "snapshot stage phase failed", "phase", "readiness", "durationMs", time.Since(phaseStarted).Milliseconds())
 		return nil, snapshotPhaseTimings{}, startupErr
 	}
@@ -213,7 +214,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	}, nil
 }
 
-func captureAndValidateSnapshot(in snapshotStageInputs, vm *vmm, phases *snapshotPhaseTimings) error {
+func captureAndValidateSnapshot(ctx context.Context, in snapshotStageInputs, vm *vmm, phases *snapshotPhaseTimings) error {
 	snapshotStarted := time.Now()
 	if err := api(vm.socket, "PATCH", "/vm", map[string]string{"state": "Paused"}); err != nil {
 		vm.stop()
@@ -241,7 +242,7 @@ func captureAndValidateSnapshot(in snapshotStageInputs, vm *vmm, phases *snapsho
 	}
 	restoreLog := filepath.Join(in.workdir, "restore.console.log")
 	restoreSocket := filepath.Join(in.workdir, "restore.sock")
-	restored, err := startNativeVMM(restoreSocket, restoreLog, in.workdir, phases.PCIEnabled)
+	restored, err := startNativeVMM(ctx, restoreSocket, restoreLog, in.workdir, phases.PCIEnabled)
 	if err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "restore", "durationMs", time.Since(restoreStarted).Milliseconds())
 		return err
@@ -260,7 +261,7 @@ func captureAndValidateSnapshot(in snapshotStageInputs, vm *vmm, phases *snapsho
 		return err
 	}
 	// Init does not re-run after restore; verify liveness via the heartbeat loop.
-	if _, err := waitForAnyMarker(restoreLog, restoreTimeout(in.spec), heartbeatMarker); err != nil {
+	if _, err := waitForAnyMarker(ctx, restoreLog, restoreTimeout(in.spec), heartbeatMarker); err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "restore-heartbeat", "durationMs", time.Since(restoreStarted).Milliseconds())
 		return err
 	}
@@ -305,26 +306,26 @@ type vmm struct {
 	process *exec.Cmd
 }
 
-func startNativeVMM(socketPath, logPath, workdir string, pciEnabled bool) (*vmm, error) {
+func startNativeVMM(ctx context.Context, socketPath, logPath, workdir string, pciEnabled bool) (*vmm, error) {
 	_ = os.Remove(socketPath)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = logFile.Close() }()
 	args := []string{"--api-sock", socketPath}
 	if pciEnabled {
 		args = append(args, "--enable-pci")
 	}
-	command := exec.Command(firecrackerBin, args...)
+	command := exec.CommandContext(ctx, firecrackerBin, args...)
 	command.Dir = workdir
 	command.Stdout = logFile
 	command.Stderr = logFile
 	if err := command.Start(); err != nil {
-		_ = logFile.Close()
 		return nil, err
 	}
 	vm := &vmm{socket: socketPath, log: logPath, process: command}
-	if err := waitForFile(socketPath, 15*time.Second); err != nil {
+	if err := waitForFile(ctx, socketPath, 15*time.Second); err != nil {
 		vm.stop()
 		return nil, err
 	}
@@ -355,10 +356,10 @@ func cpuTemplateForVendor(vendor string) string {
 
 // Try the vendor-native static CPU template first; if InstanceStart rejects it
 // on an unlisted CPU model, retry with raw host CPUID ("").
-func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (*vmm, string, error) {
+func bootPreparationVM(ctx context.Context, socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (*vmm, string, error) {
 	cpuVendor := artifacts.HostCPUIdentity().Vendor
 	cpuTemplate := cpuTemplateForVendor(cpuVendor)
-	vm, err := bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, cpuTemplate, pciEnabled)
+	vm, err := bootVMM(ctx, socket, logPath, workdir, kernel, bootArgs, spec, cpuTemplate, pciEnabled)
 	if err == nil {
 		return vm, cpuTemplate, nil
 	}
@@ -367,15 +368,15 @@ func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec a
 	}
 	klog.InfoS("InstanceStart failed with pinned static CPU template; retrying with host CPUID",
 		"cpuTemplate", cpuTemplate, "cpuVendor", cpuVendor, "err", err)
-	vm, err = bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, "", pciEnabled)
+	vm, err = bootVMM(ctx, socket, logPath, workdir, kernel, bootArgs, spec, "", pciEnabled)
 	if err != nil {
 		return nil, "", err
 	}
 	return vm, "", nil
 }
 
-func bootVMM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, cpuTemplate string, pciEnabled bool) (*vmm, error) {
-	vm, err := startNativeVMM(socket, logPath, workdir, pciEnabled)
+func bootVMM(ctx context.Context, socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, cpuTemplate string, pciEnabled bool) (*vmm, error) {
+	vm, err := startNativeVMM(ctx, socket, logPath, workdir, pciEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -461,8 +462,10 @@ func api(socketPath, method, path string, body any) error {
 	return nil
 }
 
-func waitForFile(path string, timeout time.Duration) error {
+func waitForFile(ctx context.Context, path string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if _, err := os.Stat(path); err == nil {
 			return nil
@@ -470,11 +473,15 @@ func waitForFile(path string, timeout time.Duration) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for %s", path)
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 
-func waitForAnyMarker(logPath string, timeout time.Duration, markers ...string) (string, error) {
+func waitForAnyMarker(ctx context.Context, logPath string, timeout time.Duration, markers ...string) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var offset int64
 	var previousTail []byte
@@ -484,6 +491,8 @@ func waitForAnyMarker(logPath string, timeout time.Duration, markers ...string) 
 			overlap = len(marker)
 		}
 	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if payload, newOffset, ok := readSince(logPath, offset); ok {
 			offset = newOffset
@@ -504,16 +513,14 @@ func waitForAnyMarker(logPath string, timeout time.Duration, markers ...string) 
 			}
 		}
 		if time.Now().After(deadline) {
-			tail := ""
-			if payload, err := os.ReadFile(logPath); err == nil {
-				if len(payload) > 4096 {
-					payload = payload[len(payload)-4096:]
-				}
-				tail = string(payload)
-			}
+			tail := readConsoleLogTail(logPath, consoleLogTailBytes)
 			return "", fmt.Errorf("timed out waiting for %q in %s\n%s", strings.Join(markers, "|"), logPath, tail)
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -524,6 +531,29 @@ func matchMarker(window []byte, markers []string) string {
 		}
 	}
 	return ""
+}
+
+func formatStartupFailureError(bootLog string) error {
+	markerLine := lastMarkerLine(bootLog, startupFailedMarker)
+	tail := readConsoleLogTail(bootLog, consoleLogTailBytes)
+	if tail == "" || tail == markerLine {
+		return fmt.Errorf("guest init startup failed: %s", markerLine)
+	}
+	return fmt.Errorf("guest init startup failed: %s\nconsole tail (%s):\n%s", markerLine, bootLog, tail)
+}
+
+func readConsoleLogTail(logPath string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	payload, err := os.ReadFile(logPath)
+	if err != nil {
+		return ""
+	}
+	if len(payload) > maxBytes {
+		payload = payload[len(payload)-maxBytes:]
+	}
+	return strings.TrimSpace(string(payload))
 }
 
 func lastMarkerLine(logPath, marker string) string {
@@ -580,8 +610,8 @@ func restoreTimeout(spec apiv1alpha2.SandboxTemplateSpec) time.Duration {
 	return timeout
 }
 
-func copyVerificationDisk(rootfs, destination string) error {
-	if err := runCmd("cp", "--reflink=auto", "--sparse=always", "--", rootfs, destination); err != nil {
+func copyVerificationDisk(ctx context.Context, rootfs, destination string) error {
+	if err := runCmdContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", rootfs, destination); err != nil {
 		return fmt.Errorf("copy template disk for boot verification: %w", err)
 	}
 	return nil

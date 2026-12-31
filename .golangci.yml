@@ -78,8 +78,6 @@ linters:
     forbidigo:
       forbid:
         - pattern: ^spew\.(ConfigState\.)?Dump$
-        - pattern: ^v1.Dump$
-          pkg: ^example.com/pkg/api/v1$
     funlen:
       lines: 500
       statements: 200
@@ -230,9 +228,6 @@ linters:
       - linters:
           - depguard
         path: ^(api/v1alpha2/validation|internal/runtime/firecracker/agent/pull)\.go$
-      - linters:
-          - goconst
-        path: (.+)_test\.go
     paths:
       - .*/zz_generated.deepcopy.go
       - .*/mock/*.go
@@ -244,6 +239,7 @@ linters:
       - examples$
 formatters:
   enable:
+    - gofmt
     - gci
   settings:
     gci:

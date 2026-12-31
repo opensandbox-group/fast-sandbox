@@ -703,6 +703,11 @@ message PauseSandboxRequest {
   // expected_generation, when non-zero, must match the Sandbox
   // metadata.generation (CAS against concurrent spec updates).
   int64 expected_generation = 3;
+  // optimize requests best-effort pre-pause optimization (reclaiming clean
+  // guest page cache and reclaimable slabs via fsb-guest-control + FPR) for
+  // this single pause transition. Ignored by older Fastlets or unsupported
+  // templates.
+  bool optimize = 4;
 }
 
 message PauseSandboxResponse {

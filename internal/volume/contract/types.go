@@ -141,9 +141,10 @@ type ProbeFunc func(ctx context.Context) CapabilityReport
 // AssembledVolumeBackend holds a configured VolumeDriver together with its
 // independently wired ProbeFunc and LIFO Close callback.
 type AssembledVolumeBackend struct {
-	Driver VolumeDriver
-	Probe  ProbeFunc
-	Close  func() error
+	Driver       VolumeDriver
+	Probe        ProbeFunc
+	ProbeBounded bool
+	Close        func() error
 }
 
 // SandboxLivenessFunc reports whether the referenced Sandbox still owns an

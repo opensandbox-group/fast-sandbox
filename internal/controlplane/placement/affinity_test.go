@@ -383,6 +383,245 @@ func TestSelectCandidatesRequiredClassifiesAllRejectionReasons(t *testing.T) {
 	}
 }
 
+func TestRequiredAffinityNodeMemoryPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*FastletInfo, *FastletInfo, *CandidateRequest)
+		blocks bool
+	}{
+		{name: "host memory pressure across pools", blocks: true},
+		{name: "node memory pressure across namespaces", blocks: true, change: func(_, reporter *FastletInfo, _ *CandidateRequest) {
+			reporter.Namespace = "other-namespace"
+			reporter.ID = NewFastletID(reporter.Namespace, reporter.PodName)
+			reporter.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeMemoryPressure
+		}},
+		{name: "different node", change: func(_, reporter *FastletInfo, _ *CandidateRequest) {
+			reporter.NodeName = "node-b"
+		}},
+		{name: "unbound target", change: func(target, _ *FastletInfo, _ *CandidateRequest) {
+			target.NodeName = ""
+		}},
+		{name: "legacy slot mode", change: func(_, _ *FastletInfo, req *CandidateRequest) {
+			req.ResourceMode = apiv1alpha2.SandboxResourceModeLegacySlot
+		}},
+		{name: "no resource status", change: func(_, reporter *FastletInfo, _ *CandidateRequest) {
+			reporter.Admission.Resources = nil
+		}},
+		{name: "other admission reason", change: func(_, reporter *FastletInfo, _ *CandidateRequest) {
+			reporter.Admission.Resources.Reason = fastletapi.AdmissionReasonFastletMemoryHighWatermark
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			target, reporter, req := requiredPressureFastlets()
+			if tc.change != nil {
+				tc.change(&target, &reporter, &req)
+			}
+			seedFastlet(t, registry, target)
+			seedFastlet(t, registry, reporter)
+			assertRequiredPressureSelection(t, registry, req, tc.blocks)
+		})
+	}
+}
+
+func TestRequiredAffinityRejectsTargetBeforeCheckingNodePressure(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	target, reporter, req := requiredPressureFastlets()
+	seedFastlet(t, registry, target)
+	seedFastlet(t, registry, reporter)
+	for _, tc := range []struct {
+		change  func(*CandidateRequest)
+		reason  AffinityRejectionReason
+		message string
+	}{
+		{func(req *CandidateRequest) { req.Affinity.PodUID = "stale-uid" }, AffinityFastletGone, "PodUID mismatch"},
+		{func(req *CandidateRequest) { req.RequiredCapability = fastletapi.CapabilityRootfsBootCreate }, AffinityFastletIncompatible, "does not advertise capability"},
+		{func(req *CandidateRequest) { req.Demand.Memory = resource.MustParse("9Gi") }, AffinityFastletFull, "insufficient CPU or memory capacity"},
+	} {
+		request := req
+		tc.change(&request)
+		selected, err := registry.SelectCandidates(request, 3)
+		var rejection *AffinityRejectionError
+		require.ErrorAs(t, err, &rejection)
+		require.Equal(t, tc.reason, rejection.Reason)
+		require.ErrorContains(t, err, tc.message)
+		require.Empty(t, selected)
+	}
+}
+
+func TestRequiredAffinityNodeMemoryPressureFreshness(t *testing.T) {
+	cutoff := registryNow.Add(-DefaultObservationStaleAfter)
+	stale := cutoff.Add(-time.Nanosecond)
+	for _, tc := range []struct {
+		name              string
+		heartbeatAt       time.Time
+		resourceReceiptAt time.Time
+		blocks            bool
+	}{
+		{name: "at cutoff", heartbeatAt: cutoff, resourceReceiptAt: cutoff, blocks: true},
+		{name: "heartbeat one nanosecond stale", heartbeatAt: stale, resourceReceiptAt: cutoff},
+		{name: "resource receipt one nanosecond stale", heartbeatAt: cutoff, resourceReceiptAt: stale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			target, reporter, req := requiredPressureFastlets()
+			seedFastlet(t, registry, target)
+			reporter.LastHeartbeat = tc.heartbeatAt
+			reporter.Admission.Resources.Revision = 2
+			initial := reporter
+			initial.Admission.Resources = nil
+			seedFastlet(t, registry, initial)
+			registry.RecordFeedback(reporter.ID, LocalFeedback{
+				PodUID: reporter.PodUID, Admission: &reporter.Admission, ObservedAt: tc.resourceReceiptAt,
+			})
+			assertRequiredPressureSelection(t, registry, req, tc.blocks)
+		})
+	}
+}
+
+func TestRequiredAffinityNodeMemoryPressureTracksPodMembership(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	target, reporter, req := requiredPressureFastlets()
+	other := resourceAwareFastlet("other-target", 0, fastletapi.AdmissionStateOpen, 1)
+	other.NodeName = "node-b"
+	otherReq := req
+	otherReq.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: other.PodName, PodUID: other.PodUID}
+	seedFastlet(t, registry, target)
+	seedFastlet(t, registry, other)
+
+	pod := FastletInfo{ID: reporter.ID, PodUID: reporter.PodUID}
+	reporter.NodeName = ""
+	seedFastlet(t, registry, reporter)
+	assertRequiredPressureSelection(t, registry, req, false)
+
+	pod.NodeName = target.NodeName
+	registry.UpsertPod(pod)
+	assertRequiredPressureSelection(t, registry, req, true)
+
+	pod.NodeName = other.NodeName
+	registry.UpsertPod(pod)
+	assertRequiredPressureSelection(t, registry, req, false)
+	assertRequiredPressureSelection(t, registry, otherReq, true)
+
+	registry.RemoveIfPodUID(pod.ID, pod.PodUID)
+	assertRequiredPressureSelection(t, registry, otherReq, false)
+}
+
+func TestRequiredAffinityNodeMemoryPressureFencesReplacedPod(t *testing.T) {
+	for _, replacementNode := range []string{"node-a", "node-b"} {
+		t.Run(replacementNode, func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			target, reporter, req := requiredPressureFastlets()
+			other := resourceAwareFastlet("other-target", 0, fastletapi.AdmissionStateOpen, 1)
+			other.NodeName = "node-b"
+			otherReq := req
+			otherReq.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: other.PodName, PodUID: other.PodUID}
+			seedFastlet(t, registry, target)
+			seedFastlet(t, registry, other)
+			seedFastlet(t, registry, reporter)
+			assertRequiredPressureSelection(t, registry, req, true)
+
+			replacement := reporter
+			replacement.PodUID = "replacement-uid"
+			replacement.NodeName = replacementNode
+			registry.UpsertPod(FastletInfo{ID: replacement.ID, PodUID: replacement.PodUID, NodeName: replacement.NodeName})
+			assertRequiredPressureSelection(t, registry, req, false)
+			assertRequiredPressureSelection(t, registry, otherReq, false)
+
+			registry.RemoveIfPodUID(reporter.ID, reporter.PodUID)
+			late := requiredPressureHeartbeat(reporter)
+			late.Sequence++
+			require.ErrorIs(t, registry.ApplyHeartbeat(reporter.ID, reporter.PodUID, &late, registryNow), ErrStalePodIdentity)
+			fresh := requiredPressureHeartbeat(replacement)
+			require.NoError(t, registry.ApplyHeartbeat(replacement.ID, replacement.PodUID, &fresh, registryNow))
+			assertRequiredPressureSelection(t, registry, req, replacementNode == target.NodeName)
+			assertRequiredPressureSelection(t, registry, otherReq, replacementNode == other.NodeName)
+		})
+	}
+}
+
+func TestRequiredAffinityDuringConcurrentPressureUpdates(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	target, reporter, req := requiredPressureFastlets()
+	seedFastlet(t, registry, target)
+	seedFastlet(t, registry, reporter)
+
+	start := make(chan struct{})
+	updated := make(chan error, 1)
+	go func() {
+		<-start
+		pod := FastletInfo{ID: reporter.ID, PodUID: reporter.PodUID}
+		heartbeat := requiredPressureHeartbeat(reporter)
+		for i := range 200 {
+			pod.NodeName = target.NodeName
+			if i%2 == 0 {
+				pod.NodeName = "node-b"
+			}
+			registry.UpsertPod(pod)
+			heartbeat.Sequence++
+			if err := registry.ApplyHeartbeat(reporter.ID, reporter.PodUID, &heartbeat, registryNow); err != nil {
+				updated <- err
+				return
+			}
+		}
+		updated <- nil
+	}()
+	close(start)
+	for range 200 {
+		selected, err := registry.SelectCandidates(req, 3)
+		if err != nil {
+			var rejection *AffinityRejectionError
+			require.ErrorAs(t, err, &rejection)
+			require.Equal(t, AffinityFastletFull, rejection.Reason)
+			require.ErrorContains(t, err, "blocked by memory pressure")
+			require.Empty(t, selected)
+		} else {
+			require.Len(t, selected, 1)
+			require.Equal(t, target.PodUID, selected[0].PodUID)
+		}
+	}
+	require.NoError(t, <-updated)
+	assertRequiredPressureSelection(t, registry, req, true)
+}
+
+func requiredPressureFastlets() (FastletInfo, FastletInfo, CandidateRequest) {
+	target := resourceAwareFastlet("target", 0, fastletapi.AdmissionStateOpen, 1, "alpine:latest")
+	reporter := resourceAwareFastlet("reporter", 0, fastletapi.AdmissionStateBlocked, 1)
+	reporter.PoolName = "pool-b"
+	reporter.Admission.Resources.Reason = fastletapi.AdmissionReasonHostMemoryPressure
+	req := resourceAwareCandidate("alpine:latest")
+	req.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: target.PodName, PodUID: target.PodUID}
+	return target, reporter, req
+}
+
+func requiredPressureHeartbeat(info FastletInfo) fastletapi.HeartbeatResponse {
+	return fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID: info.PodUID, RuntimeReady: info.RuntimeReady, InfraReady: info.InfraReady,
+			RuntimeProfileHash: info.RuntimeProfileHash, ResourceProfileHash: info.ResourceProfileHash, Admission: info.Admission,
+		},
+		Sequence: info.HeartbeatSequence,
+		Cache:    fastletapi.CacheSnapshot{Epoch: info.CacheEpoch, Revision: info.CacheRevision},
+	}
+}
+
+func assertRequiredPressureSelection(tb testing.TB, registry *InMemoryRegistry, req CandidateRequest, blocked bool) {
+	tb.Helper()
+	selected, err := registry.SelectCandidates(req, 3)
+	if blocked {
+		var rejection *AffinityRejectionError
+		require.ErrorAs(tb, err, &rejection)
+		require.Equal(tb, AffinityFastletFull, rejection.Reason)
+		require.ErrorContains(tb, err, "blocked by memory pressure")
+		require.Empty(tb, selected)
+		return
+	}
+	require.NoError(tb, err)
+	require.Len(tb, selected, 1)
+	require.Equal(tb, req.Affinity.FastletName, selected[0].PodName)
+	require.Equal(tb, req.Affinity.PodUID, selected[0].PodUID)
+}
+
 func TestRequiredAffinityAllowDrainingPermitsPromisedTrafficWithCapacity(t *testing.T) {
 	registry := NewInMemoryRegistry()
 	target := readyFastlet("target", 1, 5, "alpine:latest")

@@ -9,12 +9,23 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
+	"syscall"
 	"time"
 
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/fsimage"
 )
+
+const mountReadyConfigCacheTTL = 5 * time.Second
+
+type mountConfigCache struct {
+	mu         sync.Mutex
+	dev        uint64
+	hasDev     bool
+	validUntil time.Time
+}
 
 // Config configures the built-in JuiceFS VolumeDriver.
 type Config struct {
@@ -74,8 +85,13 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 }
 
 func buildMountReadyGuard(cfg Config) func() error {
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var cache mountConfigCache
 	return func() error {
-		if _, reason, err := validateMount(cfg); err != nil {
+		if _, reason, err := validateMountWithCache(cfg, nowFn(), &cache); err != nil {
 			return fmt.Errorf("%w: %s: %w", volumecontract.ErrVolumeCapabilityUnavailable, reason, err)
 		}
 		return nil
@@ -117,6 +133,10 @@ func NewProbe(cfg Config) volumecontract.ProbeFunc {
 }
 
 func validateMount(cfg Config) (volumecontract.CapabilityState, string, error) {
+	return validateMountWithCache(cfg, time.Time{}, nil)
+}
+
+func validateMountWithCache(cfg Config, now time.Time, cache *mountConfigCache) (volumecontract.CapabilityState, string, error) {
 	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC {
 		return volumecontract.CapabilityUnsupported, "FUSEOverCSIPVCRejected", fmt.Errorf("JuiceFS/FUSE cannot use deliveryMode=%q (mount via host systemd + hostPath instead)", cfg.DeliveryMode)
 	}
@@ -153,8 +173,36 @@ func validateMount(cfg Config) (volumecontract.CapabilityState, string, error) {
 		return volumecontract.CapabilityDegraded, "MountPointNotIsolated", fmt.Errorf("volume mount path %q shares st_dev with its parent directory", cfg.MountPath)
 	}
 
+	var curDev uint64
+	var hasDev bool
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		curDev = uint64(st.Dev) //nolint:unconvert // st.Dev is int32 on darwin and uint64 on linux
+		hasDev = true
+	}
+	if cache != nil && hasDev && !now.IsZero() {
+		cache.mu.Lock()
+		cachedOK := cache.hasDev && cache.dev == curDev && now.Before(cache.validUntil)
+		cache.mu.Unlock()
+		if cachedOK {
+			return volumecontract.CapabilityReady, "", nil
+		}
+	}
+
 	if _, reason, err := InspectConfig(cfg.MountPath); err != nil {
+		if cache != nil {
+			cache.mu.Lock()
+			cache.hasDev = false
+			cache.validUntil = time.Time{}
+			cache.mu.Unlock()
+		}
 		return volumecontract.CapabilityDegraded, reason, err
+	}
+	if cache != nil && hasDev && !now.IsZero() {
+		cache.mu.Lock()
+		cache.dev = curDev
+		cache.hasDev = true
+		cache.validUntil = now.Add(mountReadyConfigCacheTTL)
+		cache.mu.Unlock()
 	}
 	return volumecontract.CapabilityReady, "", nil
 }

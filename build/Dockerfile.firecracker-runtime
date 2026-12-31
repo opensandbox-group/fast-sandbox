@@ -42,7 +42,7 @@ RUN git init /src/dart \
 # Guest kernel is bundled alongside VMM assets so firecracker-runtime
 # distributes one canonical kernel set to /opt/fast-sandbox/firecracker/kernels
 # for both sandboxtemplate-builder and fastlet.
-FROM alpine:3.19 AS fc-assets
+FROM alpine:3.22 AS fc-assets
 
 ARG KERNEL_VERSION=6.18.36
 ARG KERNEL_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36

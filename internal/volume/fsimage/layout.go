@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -166,7 +167,7 @@ func ParseTier(tier string) (int64, error) {
 		return 0, fmt.Errorf("invalid seed tier %q", tier)
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid seed tier %q", tier)
 	}
 	return n * mult, nil
@@ -189,8 +190,10 @@ func writeStagedTempFile(dir, base string, data []byte, perm os.FileMode) (strin
 	if _, err := tmp.Write(data); err != nil {
 		return cleanup(err)
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		return cleanup(err)
+	if info, statErr := tmp.Stat(); statErr != nil || info.Mode().Perm() != perm {
+		if err := tmp.Chmod(perm); err != nil {
+			return cleanup(err)
+		}
 	}
 	if err := Fdatasync(tmp); err != nil {
 		return cleanup(err)
@@ -200,6 +203,10 @@ func writeStagedTempFile(dir, base string, data []byte, perm os.FileMode) (strin
 		return "", err
 	}
 	return tmpPath, nil
+}
+
+func stageAtomicFile(path string, data []byte, perm os.FileMode) (string, error) {
+	return writeStagedTempFile(filepath.Dir(path), filepath.Base(path), data, perm)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

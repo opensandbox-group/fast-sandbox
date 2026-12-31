@@ -81,6 +81,39 @@ func NewHTTPCaller() *HTTPCaller {
 	}}
 }
 
+// HandlerHTTPError records a non-200 HTTP response from a Pod-local Action
+// Handler. 5xx, 408, and 429 responses are classified as transient so startup
+// recovery retries rather than tearing down healthy VMs; 4xx failures (e.g.,
+// 400/404/409 vault decrypt/AAD/unknown-kid errors) are deterministic.
+type HandlerHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HandlerHTTPError) Error() string {
+	return fmt.Sprintf("action Handler returned HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+func (e *HandlerHTTPError) IsTransient() bool {
+	return e.StatusCode >= http.StatusInternalServerError ||
+		e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests
+}
+
+// HandlerNotReadyError indicates the Action Handler responded to /status with
+// ready=false (e.g., still initializing during a concurrent Pod restart).
+type HandlerNotReadyError struct {
+	Message string
+}
+
+func (e *HandlerNotReadyError) Error() string {
+	return fmt.Sprintf("action Handler is not ready: %s", e.Message)
+}
+
+func (e *HandlerNotReadyError) IsTransient() bool {
+	return true
+}
+
 func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerStatus, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(port, statusPath), nil)
 	if err != nil {
@@ -96,14 +129,20 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerS
 		return actionapi.HandlerStatus{}, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return actionapi.HandlerStatus{}, fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(body)), 512))
+		return actionapi.HandlerStatus{}, &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(body)), 512),
+		}
 	}
 	var result actionapi.HandlerStatus
 	if err := json.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("decode Action Handler status: %w", err)
 	}
-	if result.APIVersion != actionapi.APIVersion || result.InstanceID == "" || !result.Ready {
-		return result, fmt.Errorf("action Handler is not ready: %s", result.Message)
+	if result.APIVersion != actionapi.APIVersion {
+		return result, fmt.Errorf("action Handler returned unsupported apiVersion %q (want %q)", result.APIVersion, actionapi.APIVersion)
+	}
+	if strings.TrimSpace(result.InstanceID) == "" || !result.Ready {
+		return result, &HandlerNotReadyError{Message: result.Message}
 	}
 	return result, nil
 }
@@ -137,7 +176,10 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 		return err
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(responseBody)), 512))
+		return &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(responseBody)), 512),
+		}
 	}
 	return nil
 }
@@ -477,7 +519,7 @@ func (m *Manager) SetExecBackoff(initial, maxWait time.Duration) {
 }
 
 // SetTerminalFailureCallback registers the SandboxManager callback invoked when
-// an exec Action Handler with failurePolicy=FailSandbox fails terminally.
+// an exec Action Handler exhausts its retries and fails terminally.
 func (m *Manager) SetTerminalFailureCallback(fn func(sandboxUID string, attachment Attachment, handlerName, message string)) {
 	m.terminalFailureMu.Lock()
 	m.onTerminalFailure = fn
@@ -592,6 +634,8 @@ func validateHandlerStatus(status actionapi.HandlerStatus) error {
 		return fmt.Errorf("Action Handler apiVersion %q does not match %q", status.APIVersion, actionapi.APIVersion)
 	case !status.Ready:
 		return errors.New("Action Handler is not ready")
+	case strings.TrimSpace(status.InstanceID) == "":
+		return errors.New("Action Handler did not report an instanceId")
 	default:
 		return nil
 	}
@@ -691,7 +735,7 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 
 	err = m.convergeLocked(ctx, state)
 	statuses, generation := m.Statuses(attachment.SandboxUID)
-	return statusesForDesired(statuses, canonical), generation, err
+	return statuses, generation, err
 }
 
 // RegisterDesired records a complete ordered Binding list without waiting for
@@ -744,7 +788,7 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 		}
 	}
 	sameAttachment := state.attachment.ID == attachment.ID
-	nextDesired := appendDesired(nil, desired)
+	nextDesired := append([]DesiredInput(nil), desired...)
 	if sameAttachment && len(state.desired) > 0 {
 		prevSensitive := make(map[string]string)
 		for _, prev := range state.desired {
@@ -875,7 +919,7 @@ const unattachedBindingMessage = "network attachment has no IP; SetBinding is de
 
 func (m *Manager) convergeLocked(ctx context.Context, state *sandboxState) error { //nolint:gocognit // pre-existing convergence loop; refactor tracked separately
 	state.mu.RLock()
-	desired := appendDesired(nil, state.desired)
+	desired := append([]DesiredInput(nil), state.desired...)
 	generation := state.desiredGeneration
 	attachment := state.attachment
 	oldOrder := append([]string(nil), state.order...)
@@ -1747,17 +1791,6 @@ func statusesLocked(state *sandboxState, desired []DesiredInput) []fastletapi.Ac
 		}
 	}
 	return result
-}
-
-func statusesForDesired(statuses []fastletapi.ActionBindingStatus, _ []DesiredInput) []fastletapi.ActionBindingStatus {
-	return statuses
-}
-
-func appendDesired(destination, source []DesiredInput) []DesiredInput {
-	for _, input := range source {
-		destination = append(destination, input)
-	}
-	return destination
 }
 
 func bindingOrder(desired []DesiredInput) []string {

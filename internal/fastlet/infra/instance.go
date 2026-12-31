@@ -88,9 +88,6 @@ func (m *Manager) PrepareInstance(ctx context.Context, config *fastletapi.Runtim
 	}
 
 	result := PreparedInstance{SandboxUID: config.Identity.SandboxUID}
-	if len(plan.Components) == 0 {
-		return result, nil
-	}
 	hasGuestComponents := false
 	for _, prepared := range plan.Components {
 		if prepared.Plan.Delivery != runtimecatalog.InfraDeliveryHostProcess {

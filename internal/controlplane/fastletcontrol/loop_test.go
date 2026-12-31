@@ -582,6 +582,7 @@ type fakePodInformer struct {
 	mu       sync.Mutex
 	handlers []clientgocache.ResourceEventHandler
 	reg      *fakeHandlerReg
+	removed  int
 }
 
 func (f *fakePodInformer) AddEventHandler(handler clientgocache.ResourceEventHandler) (clientgocache.ResourceEventHandlerRegistration, error) {
@@ -592,6 +593,14 @@ func (f *fakePodInformer) AddEventHandler(handler clientgocache.ResourceEventHan
 		f.reg = &fakeHandlerReg{}
 	}
 	return f.reg, nil
+}
+
+func (f *fakePodInformer) RemoveEventHandler(_ clientgocache.ResourceEventHandlerRegistration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed++
+	f.handlers = nil
+	return nil
 }
 
 func (f *fakePodInformer) deliverInitialPods(pods ...*corev1.Pod) {
@@ -1024,4 +1033,52 @@ func TestLoopDynamicWatchEventsProbeAfterInitialSync(t *testing.T) {
 
 	cancel()
 	require.NoError(t, <-done)
+	podCache.informer.mu.Lock()
+	removed := podCache.informer.removed
+	podCache.informer.mu.Unlock()
+	require.Equal(t, 1, removed)
+}
+
+func TestLoopStartWaitsForInFlightProbeAsyncAndRemovesHandlerOnExit(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	var probeExited atomic.Bool
+
+	client := funcHeartbeatClient{fn: func(ctx context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		if ip == "10.0.0.50" {
+			close(probeEntered)
+			<-probeRelease
+			probeExited.Store(true)
+			return nil, ctx.Err()
+		}
+		return heartbeatFor("uid-init", "boot", 1, 1, true), nil
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods()
+	close(podCache.synced)
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+
+	podCache.informer.deliverAdd(readyFastletPod("fastlet-async", "uid-async", "10.0.0.50", true))
+	<-probeEntered
+
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("Start returned before probeAsync exited: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(probeRelease)
+	require.NoError(t, <-done)
+	require.True(t, probeExited.Load())
 }

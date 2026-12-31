@@ -10,10 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
@@ -287,10 +289,12 @@ func (e *VMMEngine) mountStartedVolumes(
 	guestControl *artifacts.VMGuestControl,
 	client *Client,
 	spec directvm.VMStartSpec,
-) error {
+) (retErr error) {
 	if len(spec.Volumes) == 0 {
 		return nil
 	}
+	ctx, endStage := startStage(ctx, "volume.mount")
+	defer func() { endStage(retErr) }()
 	return e.cfg.MountGuestVolumes(
 		ctx,
 		sandboxID,
@@ -341,6 +345,8 @@ func (e *VMMEngine) attachAndMountRestoredVolumes(
 func waitForGuestControlCapabilities(ctx context.Context, guest guestcontrol.Client) (guestcontrol.Response, error) {
 	var lastErr error
 	req := guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities}
+	maxInterval := max(volumeMountPollInterval, time.Millisecond)
+	interval := min(2*time.Millisecond, maxInterval)
 	for {
 		callGuest := guest
 		if deadline, ok := ctx.Deadline(); ok {
@@ -360,13 +366,14 @@ func waitForGuestControlCapabilities(ctx context.Context, guest guestcontrol.Cli
 			return caps, nil
 		}
 		lastErr = err
-		timer := time.NewTimer(volumeMountPollInterval)
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return guestcontrol.Response{}, fmt.Errorf("%w (last error: %w)", ctx.Err(), lastErr)
 		case <-timer.C:
 		}
+		interval = min(interval*2, maxInterval)
 	}
 }
 
@@ -407,6 +414,7 @@ func quiesceGuestVolumesForVM(
 	return guestcontrol.VolumeQuiesceResult{
 		NeedsRecoveryVolumes:   resp.NeedsRecoveryVolumes,
 		VolumeRecoveryRequired: resp.VolumeRecoveryRequired,
+		BusyMountDiagnostics:   resp.BusyMountDiagnostics,
 	}, nil
 }
 
@@ -417,7 +425,7 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	vm directvm.VMRef,
 	boot directvm.BootParameters,
 	volumes []volumecontract.PersistedVolumeAttachment,
-) (directvm.VolumeQuiesceResult, error) {
+) (resOut directvm.VolumeQuiesceResult, retErr error) {
 	hasRWO := false
 	for _, vol := range volumes {
 		if !vol.ReadOnly {
@@ -431,6 +439,12 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, span := observability.Start(
+		ctx,
+		"fastlet.firecracker.volume.quiesce",
+		attribute.String("fast_sandbox.quiesce_action", string(guestcontrol.VolumeQuiesceUnmount)),
+	)
+	defer func() { observability.End(span, retErr) }()
 	sandboxID := vm.Identity.SandboxUID
 	if err := validateSandboxID(sandboxID); err != nil {
 		return directvm.VolumeQuiesceResult{}, err
@@ -480,6 +494,7 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	return directvm.VolumeQuiesceResult{
 		NeedsRecoveryFSUUIDs: slices.Clone(res.NeedsRecoveryVolumes),
 		AllRWONeedRecovery:   res.VolumeRecoveryRequired,
+		BusyMountDiagnostics: slices.Clone(res.BusyMountDiagnostics),
 	}, nil
 }
 
@@ -571,7 +586,13 @@ func (e *VMMEngine) resolveLivePIDForQuiesce(ctx context.Context, sandboxID stri
 	return pid, nil
 }
 
-func (e *VMMEngine) freezeRWVolumesForPause(ctx context.Context, sandboxID string, state *SandboxState, endpoint string, client *Client) error {
+func (e *VMMEngine) freezeRWVolumesForPause(ctx context.Context, sandboxID string, state *SandboxState, endpoint string, client *Client) (retErr error) {
+	ctx, span := observability.Start(
+		ctx,
+		"fastlet.firecracker.volume.quiesce",
+		attribute.String("fast_sandbox.quiesce_action", string(guestcontrol.VolumeQuiesceFreeze)),
+	)
+	defer func() { observability.End(span, retErr) }()
 	freezeCtx, cancel := context.WithTimeout(ctx, volumeQuiesceFreezeTimeout)
 	defer cancel()
 
@@ -634,10 +655,12 @@ func (e *VMMEngine) thawRestoredCheckpointVolumes(
 	guestControl *artifacts.VMGuestControl,
 	client *Client,
 	spec directvm.VMStartSpec,
-) error {
+) (retErr error) {
 	if !hasRWOVolumeAttachments(spec.Volumes) {
 		return nil
 	}
+	ctx, endStage := startStage(ctx, "volume.thaw")
+	defer func() { endStage(retErr) }()
 	thawCtx, cancel := context.WithTimeout(ctx, volumeQuiesceThawTimeout)
 	defer cancel()
 	if _, err := e.cfg.QuiesceGuestVolumes(

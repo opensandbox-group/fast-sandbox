@@ -10,6 +10,7 @@ import (
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"github.com/spf13/cobra"
+	"k8s.io/klog/v2"
 
 	"fast-sandbox/pkg/sandboxclient"
 )
@@ -47,6 +48,13 @@ var execCmd = &cobra.Command{
 			fmt.Fprintf(os.Stderr, "%s: %s\n", result.ErrorName, result.ErrorValue)
 		}
 		if result.ExitCode != nil && *result.ExitCode != 0 {
+			if connection != nil {
+				_ = connection.Close()
+			}
+			if traceShutdown != nil {
+				shutdownTracing(traceShutdown)
+			}
+			klog.Flush()
 			os.Exit(*result.ExitCode)
 		}
 	},

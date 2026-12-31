@@ -38,6 +38,7 @@ func TestResolveKernelDefaultBuilderFilename(t *testing.T) {
 	for _, test := range []struct{ version, override, filename string }{
 		{"vmlinux.bin", "", "vmlinux.bin"},
 		{"6.1.0", "", "vmlinux-6.1.0"},
+		{"vmlinux-6.1.0", "", "vmlinux-6.1.0"},
 		{"vmlinux.bin", filepath.Join(dir, "custom-kernel"), "custom-kernel"},
 	} {
 		got, err := ResolveKernel(dir, test.version, test.override)

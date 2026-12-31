@@ -62,11 +62,14 @@ type Loop struct {
 	readinessProbes  map[placement.FastletID]string
 
 	setupMu         sync.Mutex
+	podInformer     ctrlcache.Informer
 	handlerReg      clientgocache.ResourceEventHandlerRegistration
 	liveProbing     atomic.Bool
 	liveCtxMu       sync.RWMutex
 	liveCtx         context.Context
 	initialSyncDone atomic.Bool
+	bgMu            sync.Mutex
+	stopping        bool
 	bgWG            sync.WaitGroup
 }
 
@@ -139,12 +142,28 @@ func (l *Loop) RegisterInformer(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("register Fastlet Pod informer handler: %w", err)
 	}
+	l.podInformer = informer
 	l.handlerReg = reg
 	return nil
 }
 
+func (l *Loop) unregisterInformer() {
+	l.setupMu.Lock()
+	informer := l.podInformer
+	reg := l.handlerReg
+	l.podInformer = nil
+	l.handlerReg = nil
+	l.setupMu.Unlock()
+	if informer != nil && reg != nil {
+		_ = informer.RemoveEventHandler(reg)
+	}
+}
+
 func (l *Loop) Start(ctx context.Context) error {
 	logger := klog.Background().WithName("fastlet-heartbeat-loop")
+	l.bgMu.Lock()
+	l.stopping = false
+	l.bgMu.Unlock()
 	if err := l.RegisterInformer(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -153,7 +172,15 @@ func (l *Loop) Start(ctx context.Context) error {
 		return err
 	}
 	l.setLiveContext(ctx)
-	defer l.bgWG.Wait()
+	defer func() {
+		l.liveProbing.Store(false)
+		l.unregisterInformer()
+		l.bgMu.Lock()
+		l.stopping = true
+		l.bgMu.Unlock()
+		l.setLiveContext(nil)
+		l.bgWG.Wait()
+	}()
 
 	if !l.Cache.WaitForCacheSync(ctx) {
 		if ctx.Err() != nil {
@@ -174,7 +201,6 @@ func (l *Loop) Start(ctx context.Context) error {
 	// Enable event-driven probing before taking the initial snapshot so no Pod
 	// becoming Ready during startup can slip between initialSync and watch updates.
 	l.liveProbing.Store(true)
-	defer l.liveProbing.Store(false)
 
 	remaining, retries := l.initialSweep(ctx)
 	if ctx.Err() != nil {
@@ -592,33 +618,67 @@ func (l *Loop) probeRemaining(ctx context.Context, candidates []placement.Fastle
 }
 
 func (l *Loop) syncOnce(ctx context.Context) {
+	rawTargets := l.Registry.HeartbeatTargets()
+	targets := make([]placement.HeartbeatTarget, 0, len(rawTargets))
+	for _, target := range rawTargets {
+		if target.PodIP != "" {
+			targets = append(targets, target)
+		}
+	}
+	l.probeTargetsBounded(ctx, targets)
+}
+
+func (l *Loop) probeTargetsBounded(ctx context.Context, targets []placement.HeartbeatTarget) {
+	if len(targets) == 0 {
+		return
+	}
 	timeout := l.effectiveRequestTimeout()
 	semaphore := l.ensureProbeSemaphore()
+	workerCount := min(l.effectiveMaxConcurrent(), len(targets))
+	var nextIndex atomic.Int64
 	var group sync.WaitGroup
-	for _, target := range l.Registry.HeartbeatTargets() {
-		if target.PodIP == "" {
-			continue
-		}
+	for range workerCount {
 		group.Add(1)
-		go func(target placement.HeartbeatTarget) {
+		go func() {
 			defer group.Done()
-			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
-			case <-ctx.Done():
-				return
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIndex.Add(1) - 1)
+				if idx >= len(targets) {
+					return
+				}
+				select {
+				case semaphore <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				l.probeOne(ctx, targets[idx], timeout, 1)
+				<-semaphore
 			}
-			l.probeOne(ctx, target, timeout, 1)
-		}(target)
+		}()
 	}
 	group.Wait()
 }
 
 func (l *Loop) probeAsync(ctx context.Context, info placement.FastletInfo) {
-	if !l.beginReadinessProbe(info.ID, info.PodUID) {
+	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+	l.bgMu.Lock()
+	if l.stopping {
+		l.bgMu.Unlock()
+		return
+	}
+	if !l.beginReadinessProbe(info.ID, info.PodUID) {
+		l.bgMu.Unlock()
+		return
+	}
+	l.bgWG.Add(1)
+	l.bgMu.Unlock()
 	go func() {
+		defer l.bgWG.Done()
 		defer l.endReadinessProbe(info.ID, info.PodUID)
 		l.probeUntilSchedulable(ctx, info)
 	}()
@@ -738,27 +798,15 @@ func (l *Loop) runNodeRuntimeRecoveryLoop(ctx context.Context) {
 }
 
 func (l *Loop) probeFencedNodeRuntimeOnce(ctx context.Context) {
-	targets := l.Registry.FencedNodeRuntimeFastlets(time.Now())
-	if len(targets) == 0 {
+	fenced := l.Registry.FencedNodeRuntimeFastlets(time.Now())
+	if len(fenced) == 0 {
 		return
 	}
-	timeout := l.effectiveRequestTimeout()
-	semaphore := l.ensureProbeSemaphore()
-	var group sync.WaitGroup
-	for _, info := range targets {
-		group.Add(1)
-		go func(target placement.HeartbeatTarget) {
-			defer group.Done()
-			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
-			case <-ctx.Done():
-				return
-			}
-			l.probeOne(ctx, target, timeout, 1)
-		}(info.HeartbeatTarget())
+	targets := make([]placement.HeartbeatTarget, 0, len(fenced))
+	for index := range fenced {
+		targets = append(targets, fenced[index].HeartbeatTarget())
 	}
-	group.Wait()
+	l.probeTargetsBounded(ctx, targets)
 }
 
 // probeOne returns true once the heartbeat carries an observation the

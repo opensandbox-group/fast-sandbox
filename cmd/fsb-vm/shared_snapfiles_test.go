@@ -32,8 +32,12 @@ func sharedSnapfilesFixture(t *testing.T, addHooks ...func(http.ResponseWriter, 
 	setupManifestCache(t)
 	global.runtimeDir = t.TempDir()
 	bin := t.TempDir()
-	// A procfs symlink gives isMounted a distinct filesystem without CAP_SYS_ADMIN.
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s /proc \"$6\"\n"), 0755))
+	mountTarget := "/proc"
+	if _, err := os.Stat(mountTarget); err != nil {
+		mountTarget = "/dev"
+	}
+	// A distinct-filesystem symlink gives isMounted a real mount boundary without CAP_SYS_ADMIN.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s "+mountTarget+" \"$6\"\n"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm \"$1\"\n"), 0755))
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	var devices []ublkdDevice
@@ -835,4 +839,23 @@ func TestRollbackFailedCreatePrunesRetiredSharedSnapfiles(t *testing.T) {
 	require.Empty(t, state.SharedSnapfiles)
 	require.NoDirExists(t, layout.home)
 	require.NoDirExists(t, cacheHome, "rollback must prune unreferenced retired shared snapfiles after releaseSandbox clears state.SharedSnapfiles")
+}
+
+func TestPruneSharedSnapfilesShortCircuitsWarmPoolWithoutLockOrStateScan(t *testing.T) {
+	client, _, deletes := sharedSnapfilesFixture(t)
+	ctx := context.Background()
+	state := &sandboxState{SandboxID: "warm-1", SnapfilesRef: "r.example/team/t:v1"}
+	require.NoError(t, os.MkdirAll(global.sandboxHome("warm-1"), 0o750))
+	require.NoError(t, acquireSharedSnapfiles(ctx, client, global.sandboxHome("warm-1"), state, resolvedImage{}, dockerConfig{}))
+
+	// Plant a corrupt neighbor sandbox state.json: sharedSnapfilesReferenced
+	// fails closed on corrupt state files, so a short-circuited opportunistic
+	// prune must not scan global.stateDir when all cached entries fit within
+	// the warm budget and are non-retired, non-checkpoint, and fresh.
+	corruptHome := global.sandboxHome("corrupt-neighbor")
+	require.NoError(t, os.MkdirAll(corruptHome, 0o750))
+	require.NoError(t, os.WriteFile(statePath(corruptHome), []byte("{corrupt"), 0o600))
+
+	require.NoError(t, pruneSharedSnapfiles(ctx, client, false))
+	require.Zero(t, *deletes)
 }

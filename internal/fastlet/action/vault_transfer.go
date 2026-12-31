@@ -194,14 +194,15 @@ func (m *Manager) ImportTemplateState(ctx context.Context, sandboxUID string, ki
 }
 
 // invokeTemplateTransfer sends one template-carry transfer invocation. The
-// shape mirrors invokeStateTransfer, but the capability gate is the
-// Handler's TemplateStateExport flag (the envelope's Seal=false and the
-// land-for-next-registration import semantics only exist on handlers that
-// declare it) and template exports carry Seal=false.
+// shape mirrors invokeStateTransfer: each state kind is gated on
+// stateTransferCapable first (failing closed on OperationVaultImport and
+// skipping unsupported exports / policy imports), and capable handlers must
+// additionally advertise TemplateStateExport so template exports carry
+// Seal=false and template imports use land-for-next-registration semantics.
 //
 // OperationVaultImport fails closed when the vault handler is undeclared or
 // lacks VaultTransfer / TemplateStateExport capability (OSEP-0040).
-func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionapi.Operation, sandboxUID, bundlePath string, seal bool) error {
+func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionapi.Operation, sandboxUID, bundlePath string, unsealedExport bool) error {
 	m.mu.RLock()
 	name := m.vaultHandler
 	handler, declared := m.byName[name]
@@ -221,20 +222,23 @@ func (m *Manager) invokeTemplateTransfer(ctx context.Context, operation actionap
 	if err != nil {
 		return fmt.Errorf("%s template state transfer capability probe for Sandbox %s: %w", operation, sandboxUID, err)
 	}
+	if !stateTransferCapable(status, operation) {
+		if operation == actionapi.OperationVaultImport {
+			return fmt.Errorf("%s template state transfer for Sandbox %s: Action Handler %s does not support vault transfer (vaultTransfer=false)",
+				operation, sandboxUID, name)
+		}
+		klog.Infof("template state transfer skipped: Action Handler %s carries no %s state (%s transfer not declared); proceeding without it",
+			name, stateKindOfOperation(operation), operation)
+		return nil
+	}
 	if !status.TemplateStateExport {
-		// Fail LOUD: a snapshot must be a complete capture. Silently
-		// skipping would publish a state-less template as if it were the
-		// source's state. The fix is an egress that honors
-		// SnapshotTransfer.Seal=false + land-for-next-registration and
-		// reports templateStateExport=true (opensandbox#2312).
+		// Fail LOUD: the handler holds this state kind, so a snapshot must be a
+		// complete capture rather than publishing a state-less template as if
+		// it were the source's state (opensandbox#2312).
 		return fmt.Errorf("%s template state transfer for Sandbox %s: Action Handler %s does not support seal-free template carry (templateStateExport=false); the template snapshot is refused rather than published without its state — upgrade the egress per opensandbox#2312",
 			operation, sandboxUID, name)
 	}
-	if operation == actionapi.OperationVaultImport && !status.VaultTransfer {
-		return fmt.Errorf("%s template state transfer for Sandbox %s: Action Handler %s does not support vault transfer (vaultTransfer=false)",
-			operation, sandboxUID, name)
-	}
-	if seal {
+	if unsealedExport {
 		falseValue := false
 		invocation.Snapshot.Seal = &falseValue
 	}

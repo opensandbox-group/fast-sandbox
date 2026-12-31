@@ -31,7 +31,7 @@
 #   CHAIN_IMAGE          image reference addressed end to end (default chain-test:v1)
 #   CHAIN_MACHINE_VCPU   builder machine vcpu (default 1; must fit the E2E spec)
 #   CHAIN_MACHINE_MEM    builder machine memory (default 512Mi)
-#   CHAIN_ROOTFS_SIZE    builder rootfsSize (default 10Gi)
+#   CHAIN_ROOTFS_SIZE    builder rootfsSize (default 2Gi)
 #   MINIO_IMAGE          minio/minio image tag (default minio/minio:latest)
 #   MINIO_PORT           MinIO API port on the host (default 9000)
 #   MINIO_AK / MINIO_SK  MinIO root credentials (default chain-test / chain-test-secret)
@@ -268,7 +268,7 @@ if [[ ! -x "$FC_JAILER" ]]; then
     cp "$found" "$FC_JAILER" && chmod +x "$FC_JAILER"
     rm -rf "$WORK/extract"
 fi
-[[ -f "$FC_KERNEL" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176" "$FC_KERNEL"
+[[ -f "$FC_KERNEL" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36" "$FC_KERNEL"
 [[ -f "$FC_ROOTFS" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/img/quickstart_guide/x86_64/rootfs/bionic.rootfs.ext4" "$FC_ROOTFS"
 
 # --- MinIO -------------------------------------------------------------------

@@ -11,20 +11,32 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"sync"
 	"syscall"
 )
 
+var (
+	seekDataFn = seekData
+	seekHoleFn = seekHole
+)
+
 // SHA256File hashes a file, skipping sparse holes by feeding zero bytes for
 // them (holes are semantically zero), so multi-GiB sparse roots are not read
 // in full. Dense files fall back to a plain full read.
-func SHA256File(path string) (string, error) { //nolint:gocognit // pre-existing sparse-hash state machine; refactor tracked separately
+func SHA256File(path string) (string, error) {
 	handle, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer handle.Close()
+	return SHA256OpenedFile(handle)
+}
+
+// SHA256OpenedFile hashes an already-open file descriptor using sparse hole
+// skipping so callers verifying pre/post fstat identity never re-open by path.
+func SHA256OpenedFile(handle *os.File) (string, error) { //nolint:gocognit // pre-existing sparse-hash state machine; refactor tracked separately
 	size, err := handle.Seek(0, io.SeekEnd)
 	if err != nil {
 		return "", err
@@ -57,7 +69,7 @@ func SHA256File(path string) (string, error) { //nolint:gocognit // pre-existing
 	zeros := make([]byte, 256*1024)
 	consumed := int64(0)
 	for consumed < size {
-		dataStart, dataErr := seekData(handle, consumed)
+		dataStart, dataErr := seekDataFn(handle, consumed)
 		if dataErr != nil {
 			// ENXIO: no data until EOF — hash the rest as zeros.
 			if errors.Is(dataErr, syscall.ENXIO) {
@@ -74,7 +86,17 @@ func SHA256File(path string) (string, error) { //nolint:gocognit // pre-existing
 				return "", err
 			}
 			digest = sha256.New()
-			if _, err := io.CopyBuffer(digest, handle, hashBuffer); err != nil {
+			if _, err := io.CopyBuffer(digest, io.LimitReader(handle, size), hashBuffer); err != nil {
+				return "", err
+			}
+			break
+		}
+		if dataStart < consumed || dataStart >= size {
+			if _, err := handle.Seek(0, io.SeekStart); err != nil {
+				return "", err
+			}
+			digest = sha256.New()
+			if _, err := io.CopyBuffer(digest, io.LimitReader(handle, size), hashBuffer); err != nil {
 				return "", err
 			}
 			break
@@ -86,9 +108,19 @@ func SHA256File(path string) (string, error) { //nolint:gocognit // pre-existing
 		}
 		// Locate the end of this data extent, then read it from the start:
 		// seekHole moves the file offset, so seek back before hashing.
-		holeStart, holeErr := seekHole(handle, dataStart)
-		if holeErr != nil {
+		holeStart, holeErr := seekHoleFn(handle, dataStart)
+		if holeErr != nil || holeStart > size {
 			holeStart = size
+		}
+		if holeStart <= dataStart {
+			if _, err := handle.Seek(0, io.SeekStart); err != nil {
+				return "", err
+			}
+			digest = sha256.New()
+			if _, err := io.CopyBuffer(digest, io.LimitReader(handle, size), hashBuffer); err != nil {
+				return "", err
+			}
+			break
 		}
 		if _, err := handle.Seek(dataStart, io.SeekStart); err != nil {
 			return "", err
@@ -113,16 +145,22 @@ var hashBuffers = sync.Pool{New: func() any { buffer := make([]byte, 4*1024*1024
 func scanSparse(file *os.File, size int64) (dataBytes int64, segments int, err error) {
 	offset := int64(0)
 	for offset < size {
-		dataStart, err := seekData(file, offset)
+		dataStart, err := seekDataFn(file, offset)
 		if err != nil {
 			if errors.Is(err, syscall.ENXIO) {
 				break
 			}
 			return dataBytes, segments, err
 		}
-		holeStart, err := seekHole(file, dataStart)
-		if err != nil {
+		if dataStart < offset || dataStart >= size {
+			return 0, segments, errors.New("invalid sparse data extent")
+		}
+		holeStart, err := seekHoleFn(file, dataStart)
+		if err != nil || holeStart > size {
 			holeStart = size
+		}
+		if holeStart <= dataStart {
+			return 0, segments, errors.New("invalid sparse hole extent")
 		}
 		dataBytes += holeStart - dataStart
 		segments++
@@ -157,6 +195,13 @@ func AllocatedFileBytes(path string) (logicalBytes, allocatedBytes int64, err er
 	if err != nil {
 		return 0, 0, err
 	}
+	logicalBytes, allocatedBytes = AllocatedFileInfoBytes(info)
+	return logicalBytes, allocatedBytes, nil
+}
+
+// AllocatedFileInfoBytes derives logical and on-disk allocated bytes from an
+// existing FileInfo without issuing a second stat(2).
+func AllocatedFileInfoBytes(info fs.FileInfo) (logicalBytes, allocatedBytes int64) {
 	logicalBytes = info.Size()
 	allocatedBytes = logicalBytes
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -165,25 +210,5 @@ func AllocatedFileBytes(path string) (logicalBytes, allocatedBytes int64, err er
 			allocatedBytes = blocksBytes
 		}
 	}
-	return logicalBytes, allocatedBytes, nil
-}
-
-// seekData and seekHole wrap lseek(2) SEEK_DATA/SEEK_HOLE; the constants
-// differ per OS (Linux DATA=3/HOLE=4, macOS DATA=4/HOLE=3), see
-// lseek_linux.go / lseek_darwin.go.
-func seekData(file *os.File, offset int64) (int64, error) {
-	position, _, errno := syscall.Syscall(syscall.SYS_LSEEK, file.Fd(), uintptr(offset), seekDataConst)
-	if errno != 0 {
-		return 0, errno
-	}
-	return int64(position), nil
-}
-
-// seekHole wraps lseek(2) SEEK_HOLE (see lseek_linux.go / lseek_darwin.go).
-func seekHole(file *os.File, offset int64) (int64, error) {
-	position, _, errno := syscall.Syscall(syscall.SYS_LSEEK, file.Fd(), uintptr(offset), seekHoleConst)
-	if errno != 0 {
-		return 0, errno
-	}
-	return int64(position), nil
+	return logicalBytes, allocatedBytes
 }

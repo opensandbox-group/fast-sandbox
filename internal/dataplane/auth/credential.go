@@ -187,6 +187,23 @@ func (v *Verifier) VerifyExpected(token string, expected Claims) (Claims, error)
 	if err != nil {
 		return Claims{}, err
 	}
+	return matchRoute(actual, expected)
+}
+
+// VerifyProxyRoute uses the signed protocol because Sandbox Proxy only
+// resolves the Fastlet. Fastlet Proxy checks the actual target protocol.
+func (v *Verifier) VerifyProxyRoute(token string, expected Claims) (Claims, error) {
+	actual, err := v.Verify(token)
+	if err != nil {
+		return Claims{}, err
+	}
+	if expected.Protocol == "" {
+		expected.Protocol = actual.Protocol
+	}
+	return matchRoute(actual, expected)
+}
+
+func matchRoute(actual, expected Claims) (Claims, error) {
 	if actual.Namespace != expected.Namespace || actual.SandboxUID != expected.SandboxUID ||
 		actual.TargetKind != expected.TargetKind || actual.ComponentName != expected.ComponentName ||
 		actual.Protocol != expected.Protocol || actual.TargetPort != expected.TargetPort || actual.FastletPodUID != expected.FastletPodUID ||

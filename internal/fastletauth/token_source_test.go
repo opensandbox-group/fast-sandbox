@@ -3,6 +3,8 @@ package fastletauth
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -12,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"fast-sandbox/internal/fastletauth/fastletauthtest"
 )
 
 func TestResolvePodServiceAccountIdentityPrefersEnvironment(t *testing.T) {
@@ -21,8 +25,28 @@ func TestResolvePodServiceAccountIdentityPrefersEnvironment(t *testing.T) {
 }
 
 func TestResolvePodServiceAccountIdentityRejectsIncompleteIdentity(t *testing.T) {
-	_, err := ResolvePodServiceAccountIdentity("ctrl-ns", "")
-	require.Error(t, err)
+	dir := t.TempDir()
+	nsFile := filepath.Join(dir, "namespace")
+	tokFile := filepath.Join(dir, "token")
+	issuer := fastletauthtest.NewIssuer(t)
+	require.NoError(t, os.WriteFile(nsFile, []byte("pod-ns\n"), 0o600))
+	require.NoError(t, os.WriteFile(tokFile, []byte(issuer.Mint(fastletauthtest.MintOptions{
+		Subject: "system:serviceaccount:pod-ns:pod-sa",
+	})), 0o600))
+
+	_, err := resolvePodServiceAccountIdentity("ctrl-ns", "", nsFile, tokFile)
+	require.ErrorContains(t, err, "incomplete", "partial namespaceEnv override must fail even when in-pod files exist")
+
+	_, err = resolvePodServiceAccountIdentity("", "ctrl-sa", nsFile, tokFile)
+	require.ErrorContains(t, err, "incomplete", "partial serviceAccountEnv override must fail even when in-pod files exist")
+
+	resolved, err := resolvePodServiceAccountIdentity("", "", nsFile, tokFile)
+	require.NoError(t, err)
+	require.Equal(t, PodServiceAccountIdentity{Namespace: "pod-ns", ServiceAccount: "pod-sa"}, resolved)
+
+	require.NoError(t, os.WriteFile(nsFile, []byte("other-ns\n"), 0o600))
+	_, err = resolvePodServiceAccountIdentity("", "", nsFile, tokFile)
+	require.ErrorContains(t, err, "does not match pod namespace")
 }
 
 func TestResolvePodIssuerPrefersEnvironment(t *testing.T) {

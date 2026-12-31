@@ -45,7 +45,7 @@ func TestLayoutIndexRecordsSnapfilesVirtualSize(t *testing.T) {
 	require.Equal(t, wantVsize, idx.SnapfilesVirtualSizeBytes)
 }
 
-func TestEnsureLocalBlobReusesVerifiedBlobCache(t *testing.T) {
+func TestSquashReusesVerifiedBlobCache(t *testing.T) {
 	prev := global
 	t.Cleanup(func() { global = prev })
 
@@ -67,16 +67,20 @@ func TestEnsureLocalBlobReusesVerifiedBlobCache(t *testing.T) {
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "squash-cache")
 	require.NoError(t, err)
 
-	// Resolver panics if network fetch is attempted — proving local cache hit.
-	err = ensureLocalBlob(context.Background(), layout, "registry.example.com/checkpoints/live", func() (ocitemplate.CredentialFunc, error) {
+	err = stageSquashInputs(t.Context(), layout, "registry.example.com/checkpoints/live", func() (ocitemplate.CredentialFunc, error) {
 		t.Fatal("should not resolve remote credentials on local blob cache hit")
 		return nil, nil
-	}, desc)
+	}, []squashInput{{desc: desc}})
 	require.NoError(t, err)
 
 	got, err := os.ReadFile(layout.blobPath(desc.Digest))
 	require.NoError(t, err)
 	require.Equal(t, payload, got)
+	cached, err := os.Stat(cachedPath)
+	require.NoError(t, err)
+	staged, err := os.Stat(layout.blobPath(desc.Digest))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(cached, staged))
 }
 
 func TestCacheCheckpointMergesRepositoryCredentialsIntoCredFile(t *testing.T) {

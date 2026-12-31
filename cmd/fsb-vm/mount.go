@@ -172,7 +172,7 @@ var (
 // syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
 func syncFilesystem(mountPoint string) {
 	if syncFilesystemChecked(mountPoint) != nil {
-		syscall.Sync()
+		syncAllFilesystems()
 	}
 }
 

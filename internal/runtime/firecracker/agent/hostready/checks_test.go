@@ -283,8 +283,11 @@ func TestParseKernelRelease(t *testing.T) {
 		ok           bool
 	}{
 		{"6.1.176-fast-sandbox", 6, 1, true},
+		{"6.12-rc1", 6, 12, true},
+		{"6.12-cloud-amd64", 6, 12, true},
 		{"4.14.1", 4, 14, true},
 		{"6.8", 6, 8, true},
+		{"6.-rc1", 0, 0, false},
 		{"linux", 0, 0, false},
 		{"6", 0, 0, false},
 	}

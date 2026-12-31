@@ -3,6 +3,9 @@ package action
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -367,11 +370,41 @@ func TestPolicyTransferSurfacesHandlerFailure(t *testing.T) {
 	require.ErrorContains(t, err, "POLICY_EXPORT state transfer")
 }
 
-// The template-carry channel is gated on the Handler's TemplateStateExport
-// flag: without it both directions are silent no-ops (handlers that always
-// seal must never be asked for a template carry); with it, exports carry
-// Seal=false and imports reuse the transfer operations.
+// The template-carry channel is gated per state kind (stateTransferCapable)
+// and then on TemplateStateExport: a Handler without the kind's transfer
+// skips exports and policy imports (while failing closed on vault imports),
+// whereas a state-capable Handler without TemplateStateExport fails closed
+// rather than sealing the source or dropping state.
 func TestTemplateStateTransferCapabilityGated(t *testing.T) {
+	t.Run("handler without state kind transfer skips exports and policy import but fails closed on vault import", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.policyTransfer = false
+		caller.vaultTransfer = false
+		caller.templateStateExport = false
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json"))
+		require.NoError(t, manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		err := manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json")
+		require.ErrorContains(t, err, "vaultTransfer=false")
+		require.Empty(t, stateCalls(caller))
+	})
+	t.Run("policy-only template handler skips vault export without invoking handler", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.policyTransfer = true
+		caller.vaultTransfer = false
+		caller.templateStateExport = true
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		calls := stateCalls(caller)
+		require.Len(t, calls, 1)
+		require.Equal(t, actionapi.OperationPolicyExport, calls[0].request.Operation)
+	})
 	t.Run("no capability: loud failure, never a state-less template", func(t *testing.T) {
 		manager, caller := newVaultTransferManager(t)
 		caller.mu.Lock()
@@ -408,4 +441,39 @@ func TestTemplateStateTransferCapabilityGated(t *testing.T) {
 		manager, _ := newVaultTransferManager(t)
 		require.ErrorContains(t, manager.ExportTemplateState(context.Background(), "a", "bogus", "/tmp/x"), "unknown state kind")
 	})
+}
+
+func TestHandlerErrorTransientClassification(t *testing.T) {
+	for _, code := range []int{500, 502, 503, 504, 408, 429} {
+		err := &HandlerHTTPError{StatusCode: code, Message: "busy"}
+		require.True(t, err.IsTransient(), "HTTP %d must be classified transient", code)
+		require.Contains(t, err.Error(), "action Handler returned HTTP")
+	}
+	for _, code := range []int{400, 401, 403, 404, 409} {
+		err := &HandlerHTTPError{StatusCode: code, Message: "bad vault"}
+		require.False(t, err.IsTransient(), "HTTP %d must be classified deterministic", code)
+	}
+	notReady := &HandlerNotReadyError{Message: "starting"}
+	require.True(t, notReady.IsTransient())
+	require.Contains(t, notReady.Error(), "action Handler is not ready: starting")
+
+	// APIVersion mismatch in HTTPCaller.Status must NOT be wrapped as transient
+	// HandlerNotReadyError, whereas ready=false MUST be transient.
+	var respBody string
+	caller := &HTTPCaller{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(respBody)),
+		}, nil
+	})}}
+	respBody = `{"apiVersion":"sandbox.fast.io/actions/v99","instanceId":"i1","ready":true}`
+	_, err := caller.Status(context.Background(), 18080)
+	require.ErrorContains(t, err, "unsupported apiVersion")
+	var transient interface{ IsTransient() bool }
+	require.False(t, errors.As(err, &transient), "apiVersion skew must not be classified as transient")
+
+	respBody = `{"apiVersion":"` + actionapi.APIVersion + `","instanceId":"i1","ready":false,"message":"warming up"}`
+	_, err = caller.Status(context.Background(), 18080)
+	require.Error(t, err)
+	require.True(t, errors.As(err, &transient) && transient.IsTransient(), "ready=false must be classified as transient")
 }

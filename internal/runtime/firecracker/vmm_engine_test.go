@@ -43,6 +43,7 @@ type vmmFakeServer struct {
 	onSnapshotCreate func()
 	onPatchVM        func(state string)
 	patchStates      []string
+	balloon          *BalloonConfigResponse
 }
 
 func newVMMFakeServer(t *testing.T) *vmmFakeServer {
@@ -77,6 +78,12 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"state": s.state})
 	case "GET /machine-config":
 		_ = json.NewEncoder(w).Encode(MachineConfigRequest{VCPUs: s.vcpus, MemSizeMiB: s.memMiB})
+	case "GET /balloon":
+		if s.balloon == nil {
+			http.Error(w, "balloon device not configured", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.balloon)
 	case "PUT /machine-config":
 		var req MachineConfigRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
@@ -1148,16 +1155,24 @@ func TestVMMEngineCaptureRootfsOnlyAndRecover(t *testing.T) {
 			if oci {
 				return directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef}, nil
 			}
-			res, err := NewLocalFileStorage().CutRootFS(ctx, spec.Disk.Path, stagingDir)
+			stagedPath, err := NewLocalFileStorage().Prepare(ctx, filepath.Join(stagingDir, publishedRootfsName), spec.Disk.Path)
+			if err != nil {
+				return directvm.ArtifactRef{}, err
+			}
+			info, err := os.Stat(stagedPath)
+			if err != nil {
+				return directvm.ArtifactRef{}, err
+			}
+			digest, err := artifacts.SHA256File(stagedPath)
 			if err != nil {
 				return directvm.ArtifactRef{}, err
 			}
 			return directvm.ArtifactRef{
-				Ref:       res.Path,
-				Digest:    res.SHA256,
+				Ref:       stagedPath,
+				Digest:    digest,
 				Provider:  ArtifactProviderNative,
 				Mode:      fastletapi.SnapshotModeRootfsOnly,
-				SizeBytes: res.SizeBytes,
+				SizeBytes: info.Size(),
 			}, nil
 		}
 
@@ -1474,7 +1489,7 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 	})
 
 	t.Run("stop_keeps_unattributed_vm_fenced_when_api_unreachable", func(t *testing.T) {
-		stateRoot := t.TempDir()
+		stateRoot := shortSocketTempDir(t, "fc-*")
 		uid := "sb-unattributed"
 		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
 		require.NoError(t, os.MkdirAll(dir, 0o750))
@@ -1515,7 +1530,7 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 	})
 
 	t.Run("same_pod_restart_uses_persisted_managed_vmm_jail_root", func(t *testing.T) {
-		stateRoot := t.TempDir()
+		stateRoot := shortSocketTempDir(t, "fc-*")
 		uid := "sb-managed-jail"
 		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
 		require.NoError(t, os.MkdirAll(dir, 0o750))
@@ -1767,7 +1782,7 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 	})
 
 	t.Run("runtime_cgroups_enabled_still_kills_and_verifies_legacy_non_cgroup_pid_and_residual_cgroup_pids", func(t *testing.T) {
-		stateRoot := t.TempDir()
+		stateRoot := shortSocketTempDir(t, "fc-*")
 		legacyID := testIdentity("sb-legacy-nocg")
 		legacyDir := filepath.Join(stateRoot, sandboxStateDir, legacyID.SandboxUID)
 		require.NoError(t, os.MkdirAll(legacyDir, 0o750))
@@ -1994,5 +2009,36 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 		assert.Equal(t, directvm.VMProcessRunning, obs.State)
 		assert.True(t, obs.BootVerified)
 		assert.Equal(t, 6543, obs.PID)
+	})
+
+	t.Run("pre_launch_managed_vmm_rollback_cleans_up_jail_root", func(t *testing.T) {
+		stateRoot := shortSocketTempDir(t, "fc-*")
+		vmmDir := filepath.Join(stateRoot, "vmm")
+		versionDir := filepath.Join(vmmDir, "versions", managedRootfsCaptureVersion)
+		require.NoError(t, os.MkdirAll(versionDir, 0o755))
+		managedBin := filepath.Join(versionDir, "firecracker")
+		managedJailer := filepath.Join(versionDir, "jailer")
+		require.NoError(t, os.WriteFile(managedBin, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.WriteFile(managedJailer, []byte("#!/bin/sh\n"), 0o755))
+
+		uid := "sb-managed-prelaunch"
+		id := testIdentity(uid)
+		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+
+		// Simulate unlaunched tracked sentinel recorded during managed-VMM Start/Restore
+		// when default Config.JailerPath is unset and managed selection was resolved.
+		managedRoot := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(managedBin), truncatedSandboxID(uid))
+		require.NoError(t, os.MkdirAll(managedRoot, 0o750))
+
+		cfg := testVMMConfig(stateRoot)
+		cfg.BinaryPath = ""
+		cfg.JailerPath = ""
+		cfg.VMMDir = vmmDir
+		engine := NewVMMEngine(VMMEngineConfig{Config: cfg})
+		engine.markUnlaunchedExited(uid, dir, managedBin, managedJailer)
+
+		require.NoError(t, engine.Cleanup(context.Background(), directvm.VMRef{Identity: id, Dir: dir}))
+		assert.NoDirExists(t, filepath.Dir(managedRoot), "Cleanup must remove managed-VMM jail root after pre-launch failure")
 	})
 }

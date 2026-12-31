@@ -35,7 +35,12 @@ func UnaryClientInterceptor(component string) grpc.UnaryClientInterceptor {
 			attribute.String("rpc.method", method),
 			attribute.String("client.component", component),
 		)
-		defer func() { End(span, err) }()
+		defer func() {
+			if err != nil {
+				span.SetAttributes(attribute.String("rpc.grpc.status_code", status.Code(err).String()))
+			}
+			End(span, err)
+		}()
 		ctx = injectGRPC(ctx)
 		return invoker(ctx, method, request, response, connection, options...)
 	}
@@ -52,7 +57,7 @@ func extractGRPC(ctx context.Context) context.Context {
 func injectGRPC(ctx context.Context) context.Context {
 	metadataValue, _ := metadata.FromOutgoingContext(ctx)
 	metadataValue = metadataValue.Copy()
-	wirePropagator.Inject(ctx, metadataCarrier(metadataValue))
+	inject(ctx, metadataCarrier(metadataValue))
 	return metadata.NewOutgoingContext(ctx, metadataValue)
 }
 

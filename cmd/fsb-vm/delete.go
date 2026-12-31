@@ -43,9 +43,17 @@ func runDelete(ctx context.Context, sandboxID string) error {
 	defer release()
 
 	layout := newSandboxLayout(sandboxID)
-	state, err := readState(layout.home)
+	state, err := readDeleteState(layout.home)
 	if err != nil {
-		if !pathExists(layout.home) && !pathExists(layout.runtime) {
+		homeExists, homeErr := pathState(layout.home)
+		if homeErr != nil {
+			return fmt.Errorf("stat sandbox home %s: %w", layout.home, homeErr)
+		}
+		runtimeExists, runtimeErr := pathState(layout.runtime)
+		if runtimeErr != nil {
+			return fmt.Errorf("stat sandbox runtime %s: %w", layout.runtime, runtimeErr)
+		}
+		if !homeExists && !runtimeExists {
 			return fmt.Errorf("sandbox %q not found", sandboxID)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -81,63 +89,167 @@ type deviceReleaser interface {
 // ublk devices by the config path ublkd lists them under. Each released
 // resource is cleared from state as it goes; the returned error lists the
 // steps that still hold resources.
+type fastReleaseToken struct {
+	devID int
+	stamp ublkdSocketStamp
+	valid bool
+}
+
+func consumeFastReleaseToken(rec *deviceRecord) fastReleaseToken {
+	if rec == nil || rec.addOutcomeUnknown || rec.DevID < 0 || rec.DevPath == "" || rec.Socket == nil {
+		return fastReleaseToken{}
+	}
+	stamp, ok := rec.Socket.stamp()
+	rec.Socket = nil
+	if !ok {
+		return fastReleaseToken{}
+	}
+	return fastReleaseToken{devID: rec.DevID, stamp: stamp, valid: true}
+}
+
+type lazyDeviceLister struct {
+	client    deviceReleaser
+	listed    listedDevices
+	hasListed bool
+}
+
+func (l *lazyDeviceLister) ensure(ctx context.Context) error {
+	if l.hasListed {
+		return nil
+	}
+	listed, err := listDevicesWithBudget(ctx, l.client, dialBudgetFor(l.client))
+	if err != nil {
+		return fmt.Errorf("list ublkd devices: %w", err)
+	}
+	l.listed = listed
+	l.hasListed = true
+	return nil
+}
+
+func (l *lazyDeviceLister) release(ctx context.Context, token fastReleaseToken, config, role string, record **deviceRecord) (error, error) {
+	if token.valid {
+		if err := releaseDeviceWithStamp(ctx, l.client, token.devID, token.stamp); err == nil {
+			*record = nil
+			return nil, nil
+		}
+	}
+	if listErr := l.ensure(ctx); listErr != nil {
+		return listErr, nil
+	}
+	var relErr error
+	l.listed, relErr = releaseSandboxDevice(ctx, l.client, l.listed, config, role, record)
+	return nil, relErr
+}
+
+var (
+	readDeleteState    = readState
+	persistDeleteState = writeStateAtomic
+	lstatDeletePath    = os.Lstat
+)
+
+func pathState(path string) (bool, error) {
+	_, err := lstatDeletePath(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
 func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLayout, state *sandboxState) error {
 	var failures []error
-	persist := func() {
+	persistState := func() (bool, error) {
 		// The home may already be gone (a create that crashed before its
-		// first write); there is nothing to record into then.
-		if !pathExists(layout.home) {
-			return
-		}
-		if err := writeState(layout.home, state); err != nil {
+		// first write); there is nothing to record into then. Only treat
+		// confirmed ENOENT as absence; any other stat or write error must
+		// fail closed before releasing devices so a stale on-disk fast-release
+		// token can never outlive device ownership. Use atomic tmp+rename
+		// without fsync: process-crash retries see the renamed state.json in
+		// page cache, while a host reboot invalidates ublkd's socket stamp.
+		homeExists, statErr := pathState(layout.home)
+		if statErr != nil {
+			err := fmt.Errorf("stat sandbox home %s: %w", layout.home, statErr)
 			failures = append(failures, err)
+			return false, err
 		}
+		if !homeExists {
+			return false, nil
+		}
+		if err := persistDeleteState(layout.home, state); err != nil {
+			failures = append(failures, err)
+			return false, err
+		}
+		return true, nil
 	}
-	alias, err := sharedSnapfilesAlias(layout.home)
-	if err != nil {
+	if err := syncSharedSnapfilesAlias(layout.home, state); err != nil {
 		return err
 	}
-	if alias != "" {
-		if state.SharedSnapfiles != "" && state.SharedSnapfiles != alias {
-			return errors.New("shared snapfiles lease disagrees with its alias")
-		}
-		state.SharedSnapfiles = alias
-	}
 	state.Phase = phaseDeleting
-	persist()
+	_, _ = persistState()
 
 	// The VMM holds both devices open; nothing below is safe while it runs.
 	if err := stopFirecracker(state.Firecracker, layout.apiSocket); err != nil {
 		return errors.Join(append(failures, fmt.Errorf("stop firecracker: %w", err))...)
 	}
 	state.Firecracker = nil
-	persist()
 
 	if err := os.Remove(layout.rootfsLink); err != nil && !os.IsNotExist(err) {
 		failures = append(failures, fmt.Errorf("remove rootfs drive link: %w", err))
 	}
-	var unmountErr error
-	if state.SharedSnapfiles == "" && state.RootfsMetadataSHA256 == "" {
-		unmountErr = unmount(layout.mountPoint)
-	}
+	unmountErr := unmountPrivateSnapfiles(layout.mountPoint, state)
 	if unmountErr != nil {
 		failures = append(failures, fmt.Errorf("umount snapfiles: %w", unmountErr))
 	}
 
-	listed, err := listDevicesWithBudget(ctx, ublkd, dialBudgetFor(ublkd))
-	if err != nil {
-		return errors.Join(append(failures, fmt.Errorf("list ublkd devices: %w", err))...)
+	// Single-image RootfsOnly sandboxes carry inline metadata under mnt and
+	// never allocate a private snapfiles device unless Snapfiles was recorded.
+	needSnapfilesRelease := unmountErr == nil && state.SharedSnapfiles == "" &&
+		(state.RootfsMetadataSHA256 == "" || state.Snapfiles != nil)
+
+	rootfsToken := consumeFastReleaseToken(state.Rootfs)
+	var snapToken fastReleaseToken
+	if needSnapfilesRelease {
+		snapToken = consumeFastReleaseToken(state.Snapfiles)
 	}
-	listed, rootfsErr := releaseSandboxDevice(ctx, ublkd, listed, layout.rootfsConfig, "rootfs", &state.Rootfs)
+	// Clear the one-shot fast-release socket tokens on disk before dialing
+	// /v1/release so an interrupted delete retry always falls back to /v1/list
+	// config matching and can never release a pooled dev_id recycled to another VM.
+	// Return any non-ENOENT stat or persistence error before either release path
+	// runs regardless of in-memory token flags: when state.json could not be read
+	// or home could not be stat'd, an on-disk token may still exist and must not
+	// survive past device release.
+	persisted, persistErr := persistState()
+	if persistErr != nil {
+		return errors.Join(failures...)
+	}
+	if !persisted {
+		rootfsToken.valid = false
+		snapToken.valid = false
+	}
+
+	lister := lazyDeviceLister{client: ublkd}
+	listErr, rootfsErr := lister.release(ctx, rootfsToken, layout.rootfsConfig, "rootfs", &state.Rootfs)
+	if listErr != nil {
+		return errors.Join(append(failures, listErr)...)
+	}
 	if rootfsErr != nil {
 		failures = append(failures, rootfsErr)
 	}
+
 	// The snapfiles device stays attached while its filesystem is mounted.
-	if unmountErr == nil && state.SharedSnapfiles == "" {
+	if needSnapfilesRelease {
 		if isDialFailure(rootfsErr) {
 			failures = append(failures, fmt.Errorf("release snapfiles device: %w", errors.Unwrap(rootfsErr)))
-		} else if _, snapErr := releaseSandboxDevice(ctx, ublkd, listed, layout.snapfilesConfig, "snapfiles", &state.Snapfiles); snapErr != nil {
-			failures = append(failures, snapErr)
+		} else {
+			snapListErr, snapErr := lister.release(ctx, snapToken, layout.snapfilesConfig, "snapfiles", &state.Snapfiles)
+			if snapListErr != nil {
+				return errors.Join(append(failures, snapListErr)...)
+			}
+			if snapErr != nil {
+				failures = append(failures, snapErr)
+			}
 		}
 	}
 	// Only drop the shared lease after the VMM is stopped and private devices released.
@@ -146,8 +258,30 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 			failures = append(failures, err)
 		}
 	}
-	persist()
+	_, _ = persistState()
 	return errors.Join(failures...)
+}
+
+func syncSharedSnapfilesAlias(home string, state *sandboxState) error {
+	alias, err := sharedSnapfilesAlias(home)
+	if err != nil {
+		return err
+	}
+	if alias == "" {
+		return nil
+	}
+	if state.SharedSnapfiles != "" && state.SharedSnapfiles != alias {
+		return errors.New("shared snapfiles lease disagrees with its alias")
+	}
+	state.SharedSnapfiles = alias
+	return nil
+}
+
+func unmountPrivateSnapfiles(mountPoint string, state *sandboxState) error {
+	if state.SharedSnapfiles != "" || state.RootfsMetadataSHA256 != "" {
+		return nil
+	}
+	return unmount(mountPoint)
 }
 
 // stopFirecracker terminates the sandbox's VMM. The recorded identity is
@@ -289,9 +423,4 @@ func removeSandboxDirs(layout sandboxLayout) error {
 		return fmt.Errorf("remove state directory %s: %w", layout.home, err)
 	}
 	return nil
-}
-
-func pathExists(path string) bool {
-	_, err := os.Lstat(path)
-	return err == nil
 }

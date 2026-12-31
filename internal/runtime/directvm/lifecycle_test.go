@@ -180,7 +180,7 @@ func TestFullRestoreAndCheckpointResumeWithDegradedImport(t *testing.T) {
 func TestVaultImportFailureAbortsCreateAndRollsBack(t *testing.T) {
 	t.Parallel()
 
-	t.Run("checkpoint vault import failure rolls back VMM, disk, and network slot", func(t *testing.T) {
+	t.Run("checkpoint vault import failure aborts pre-launch before VMM restore and releases disk and network slot", func(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t)
 		h.artifacts.bootKind = directvm.BootKindCheckpoint
@@ -208,14 +208,13 @@ func TestVaultImportFailureAbortsCreateAndRollsBack(t *testing.T) {
 		require.ErrorContains(t, err, "unknown kid")
 
 		events := h.events.snapshot()
-		require.Contains(t, events, "vmm.Restore")
-		require.Contains(t, events, "vmm.Stop")
-		require.Contains(t, events, "vmm.Cleanup")
+		require.NotContains(t, events, "vmm.Restore", "VAULT_IMPORT failure must abort before thawing guest vCPUs")
+		require.NotContains(t, events, "vmm.Start")
 		require.NotContains(t, events, "store.Commit:Running")
 		_, exists := h.store.get(id.SandboxUID)
-		require.False(t, exists, "rollback must forget failed restore record")
+		require.False(t, exists, "rollbackPreLaunch must forget failed restore record")
 		_, hasSlot := h.network.Lookup(id.SandboxUID)
-		require.False(t, hasSlot, "rollback must release network slot")
+		require.False(t, hasSlot, "rollbackPreLaunch must release network slot")
 		require.Contains(t, h.storage.released, attemptKey(id))
 	})
 

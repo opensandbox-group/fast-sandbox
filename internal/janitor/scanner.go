@@ -191,7 +191,11 @@ func (j *Janitor) exactFastletPodExists(ctx context.Context, resource ResourceId
 		}
 		return string(pod.UID) == resource.FastletPodUID && pod.DeletionTimestamp == nil, nil
 	}
-	pods, err := j.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	listOpts := metav1.ListOptions{}
+	if j.nodeName != "" {
+		listOpts.FieldSelector = "spec.nodeName=" + j.nodeName
+	}
+	pods, err := j.kubeClient.CoreV1().Pods("").List(ctx, listOpts)
 	if err != nil {
 		return false, err
 	}

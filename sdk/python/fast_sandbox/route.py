@@ -20,6 +20,8 @@ class ResolvedRoute:
     expires_at_unix_seconds: int
 
     def url(self, path: str, query: Mapping[str, str] | None = None) -> str:
+        if path == "":
+            path = "/"
         if not path.startswith("/"):
             raise ValueError("Infra Component path must be absolute")
         parsed = urlsplit(self.endpoint)

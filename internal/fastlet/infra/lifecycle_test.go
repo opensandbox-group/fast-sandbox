@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,23 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+func probeService(ctx context.Context, address string, probe infracatalog.ReadinessProbe) error {
+	_, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return errors.New("service address has an invalid port")
+	}
+	dial := func(ctx context.Context, _ uint32) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	}
+	client, transport := serviceHTTPClient(dial, uint32(port))
+	defer transport.CloseIdleConnections()
+	return probeServiceWithDialer(ctx, uint32(port), probe, dial, client)
+}
 
 func TestProbeServiceHTTPAndTimeout(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -123,4 +141,81 @@ func TestComponentReadinessFailureIsReportedAndFailsDataPlaneReady(t *testing.T)
 	require.Error(t, err)
 	require.Len(t, instance.Diagnostics, 1)
 	require.Equal(t, "Failed", instance.Diagnostics[0].State)
+}
+
+func TestProbeServicesSteadyStateReusesKeepAliveWithoutStateFile(t *testing.T) {
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/health" {
+			writer.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(writer, request)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	parsed, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	host, portText, err := net.SplitHostPort(parsed.Host)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	require.NoError(t, err)
+
+	manager, _ := testManager(t, apiv1alpha2.RuntimeContainer)
+	services := []ServiceEndpoint{{
+		Component: "execd",
+		Protocol:  "HTTP",
+		Port:      uint32(port),
+		Readiness: infracatalog.ReadinessProbe{Type: infracatalog.ProbeHTTP, Path: "/health", Timeout: 200 * time.Millisecond},
+	}}
+	for range 3 {
+		diagnostics, probeErr := manager.ProbeServices(context.Background(), services, host)
+		require.NoError(t, probeErr)
+		require.Nil(t, diagnostics)
+	}
+	require.Equal(t, int32(1), connections.Load(), "steady-state ProbeServices must reuse HTTP keep-alive connections")
+
+	server.Close()
+	diagnostics, probeErr := manager.ProbeServices(context.Background(), services, host)
+	require.Error(t, probeErr)
+	require.Len(t, diagnostics, 1)
+	require.Equal(t, "Failed", diagnostics[0].State)
+}
+
+func TestProbeServicesSteadyStateDoesNotFollowRedirectToForeignHost(t *testing.T) {
+	var foreignHits atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		foreignHits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer foreign.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, foreign.URL+"/secret", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	parsed, err := url.Parse(redirector.URL)
+	require.NoError(t, err)
+	host, portText, err := net.SplitHostPort(parsed.Host)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	require.NoError(t, err)
+
+	manager, _ := testManager(t, apiv1alpha2.RuntimeContainer)
+	services := []ServiceEndpoint{{
+		Component: "execd",
+		Protocol:  "HTTP",
+		Port:      uint32(port),
+		Readiness: infracatalog.ReadinessProbe{Type: infracatalog.ProbeHTTP, Path: "/health", Timeout: 200 * time.Millisecond},
+	}}
+	_, probeErr := manager.ProbeServices(context.Background(), services, host)
+	require.NoError(t, probeErr)
+	require.Zero(t, foreignHits.Load(), "steady-state probe must never follow HTTP redirects to foreign hosts")
 }
