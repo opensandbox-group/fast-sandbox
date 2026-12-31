@@ -122,8 +122,20 @@ func (c *HostProcessCleaner) waitUntilAbsent(
 }
 
 type procProcessTable struct {
-	root   string
-	signal func(int, syscall.Signal) error
+	root     string
+	signal   func(int, syscall.Signal) error
+	readFile func(string) ([]byte, error)
+}
+
+func isProcessGone(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
+}
+
+func (t *procProcessTable) readProcFile(path string) ([]byte, error) {
+	if t.readFile != nil {
+		return t.readFile(path)
+	}
+	return os.ReadFile(path)
 }
 
 func (t *procProcessTable) List(kind runtimecatalog.ResidualProcessKind, sandboxID string) ([]processIdentity, error) {
@@ -139,7 +151,7 @@ func (t *procProcessTable) List(kind runtimecatalog.ResidualProcessKind, sandbox
 		}
 		identity, match, err := t.readIdentity(pid, kind, sandboxID)
 		if err != nil {
-			if os.IsNotExist(err) || os.IsPermission(err) {
+			if isProcessGone(err) || os.IsPermission(err) {
 				continue
 			}
 			return nil, err
@@ -154,7 +166,7 @@ func (t *procProcessTable) List(kind runtimecatalog.ResidualProcessKind, sandbox
 func (t *procProcessTable) Signal(process processIdentity, signal syscall.Signal) error {
 	current, match, err := t.readIdentity(process.PID, process.Kind, process.SandboxID)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if isProcessGone(err) {
 			return nil
 		}
 		return err
@@ -176,7 +188,7 @@ func (t *procProcessTable) readIdentity(
 	sandboxID string,
 ) (processIdentity, bool, error) {
 	base := filepath.Join(t.root, strconv.Itoa(pid))
-	payload, err := os.ReadFile(filepath.Join(base, "cmdline"))
+	payload, err := t.readProcFile(filepath.Join(base, "cmdline"))
 	if err != nil {
 		return processIdentity{}, false, err
 	}
@@ -184,7 +196,7 @@ func (t *procProcessTable) readIdentity(
 	if !matchesRuntimeProcess(kind, sandboxID, args) {
 		return processIdentity{}, false, nil
 	}
-	stat, err := os.ReadFile(filepath.Join(base, "stat"))
+	stat, err := t.readProcFile(filepath.Join(base, "stat"))
 	if err != nil {
 		return processIdentity{}, false, err
 	}

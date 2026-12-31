@@ -3237,3 +3237,47 @@ func (c *ctxAwareGetClient) Get(ctx context.Context, key client.ObjectKey, obj c
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
+
+func TestDeleteSandboxProactivelyDispatchesFastletRuntimeDelete(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(t.Context(), createRequest("sb-proactive-del"))
+	require.NoError(t, err)
+
+	var sandbox apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Client.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "sb-proactive-del"}, &sandbox))
+	sandbox.Finalizers = []string{"sandbox.fast.io/cleanup"}
+	// Simulate unprojected status in RouteCache to verify proactive dispatch
+	// still resolves the authoritative assignment annotation.
+	sandbox.Status.Placement = apiv1alpha2.PlacementStatus{}
+	require.NoError(t, k8sClient.Client.Status().Update(t.Context(), &sandbox))
+	require.NoError(t, k8sClient.Client.Update(t.Context(), &sandbox))
+
+	doneCh := make(chan error, 1)
+	server.proactiveDeleteDone = func(key types.NamespacedName, delErr error) {
+		if key.Name == "sb-proactive-del" {
+			doneCh <- delErr
+		}
+	}
+
+	_, err = server.DeleteSandbox(t.Context(), &fastpathv2.DeleteRequest{
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Name: "sb-proactive-del", Namespace: "default"},
+			ExpectedUid:    created.Sandbox.GetIdentity().GetUid(),
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case delErr := <-doneCh:
+		require.NoError(t, delErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proactive Fastlet runtime delete")
+	}
+
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.deleteReqs, 1)
+	require.Equal(t, created.Sandbox.GetIdentity().GetUid(), fastlet.deleteReqs[0].Identity.SandboxUID)
+	require.False(t, fastlet.deleteReqs[0].ReleasePaused)
+	require.Zero(t, fastlet.deleteReqs[0].WaitMillis)
+	fastlet.mu.Unlock()
+}

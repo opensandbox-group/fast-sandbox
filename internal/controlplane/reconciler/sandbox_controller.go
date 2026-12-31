@@ -1507,25 +1507,30 @@ func (r *SandboxReconciler) ensureRuntimeDeletedWithLoss(ctx context.Context, or
 	}
 	// Deletion must also work before status is populated or when its projection
 	// lags a candidate switch. Repair only the projection, never adopt a newer
-	// assignment that replaced the one being deleted.
-	projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
-	if err != nil {
-		return false, false, err
+	// assignment that replaced the one being deleted. When normal deletion
+	// already sees a matching projection in the informer cache, skip the
+	// uncached API-server GET on every poll; finalizer removal remains fenced
+	// by ResourceVersion and AnnotationAssignment equality.
+	if releasePaused || !assignment.StatusMatchesEnvelope(sandbox, *envelope) {
+		projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
+		if err != nil {
+			return false, false, err
+		}
+		if projected.UID != sandbox.UID {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
+		if err != nil {
+			return false, false, err
+		}
+		if projectedEnv == nil || *projectedEnv != *envelope {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		*sandbox = *projected
 	}
-	if projected.UID != sandbox.UID {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
-	if err != nil {
-		return false, false, err
-	}
-	if projectedEnv == nil || *projectedEnv != *envelope {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	*sandbox = *projected
 	return r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, releasePaused)
 }
 

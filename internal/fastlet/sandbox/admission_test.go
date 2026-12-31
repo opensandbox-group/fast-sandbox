@@ -1738,3 +1738,55 @@ func TestDeleteSandboxWaitMillisReportsRuntimeReleased(t *testing.T) {
 		}, time.Second, 5*time.Millisecond)
 	})
 }
+
+type boundedConcurrencyDeleteRuntime struct {
+	*admissionRuntime
+	inFlight atomic.Int32
+	peak     atomic.Int32
+	delay    time.Duration
+}
+
+func (r *boundedConcurrencyDeleteRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	cur := r.inFlight.Add(1)
+	for {
+		prev := r.peak.Load()
+		if cur <= prev || r.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer r.inFlight.Add(-1)
+	select {
+	case <-time.After(r.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
+}
+
+func TestAsyncDeleteBoundsConcurrencyAndDrainsQueue(t *testing.T) {
+	rt := &boundedConcurrencyDeleteRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		delay:            30 * time.Millisecond,
+	}
+	mgr := newAdmissionManager(t, rt, 6)
+	mgr.maxAsyncDeleteWorkers = 2
+
+	reqs := make([]fastletapi.SandboxIdentity, 6)
+	for i := range reqs {
+		req := ensureRequest(fmt.Sprintf("sb-bounded-%d", i), 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		reqs[i] = req.Identity
+	}
+	for _, identity := range reqs {
+		_, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: identity})
+		require.NoError(t, err)
+	}
+
+	require.Eventually(t, func() bool {
+		admission, _, _ := mgr.State()
+		return admission.Used == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	require.LessOrEqual(t, rt.peak.Load(), int32(2), "asyncDelete worker pool must bound concurrent runtime deletions")
+	require.GreaterOrEqual(t, rt.peak.Load(), int32(2), "asyncDelete worker pool should utilize configured parallelism")
+}

@@ -24,6 +24,18 @@ import (
 	"fast-sandbox/pkg/util/idgen"
 )
 
+const (
+	defaultMaxAsyncDeleteWorkers = 32
+	asyncDeleteAttemptTimeout    = 30 * time.Second
+)
+
+type asyncDeleteTask struct {
+	ctx       context.Context
+	sandboxID string
+	expected  *SandboxMetadata
+	done      chan struct{}
+}
+
 type SandboxManagerConfig struct {
 	Capacity           int
 	RuntimeName        apiv1alpha2.RuntimeName
@@ -113,6 +125,13 @@ type SandboxManager struct {
 	deleteWorkers        map[string]*SandboxMetadata
 	deleteDone           map[string]chan struct{}
 	deleteRetryRequested map[string]*SandboxMetadata
+	// asyncDeleteMu guards the bounded scale-to-zero teardown worker pool so
+	// burst deletions queue cleanly without starting per-sandbox timeouts
+	// before execution begins.
+	asyncDeleteMu         sync.Mutex
+	asyncDeleteQueue      []asyncDeleteTask
+	asyncDeleteWorkers    int
+	maxAsyncDeleteWorkers int
 	// releasePausedDeletes remembers SandboxMetadata entries whose deletion was
 	// requested with ReleasePaused=true so transient route/stop retries stay on
 	// StopAndMarkReaping/ReapSandbox instead of falling back to DeleteSandbox.
@@ -244,6 +263,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		deleteWorkers:          make(map[string]*SandboxMetadata),
 		deleteDone:             make(map[string]chan struct{}),
 		deleteRetryRequested:   make(map[string]*SandboxMetadata),
+		maxAsyncDeleteWorkers:  defaultMaxAsyncDeleteWorkers,
 		releasePausedDeletes:   make(map[string]*SandboxMetadata),
 		reaping:                make(map[string]*reapingEntry),
 		reapingChanged:         make(chan struct{}),
@@ -516,13 +536,50 @@ func (m *SandboxManager) startOrJoinAsyncDelete(ctx context.Context, sandboxID s
 	m.deleteDone[sandboxID] = done
 	delete(m.deleteRetryRequested, sandboxID)
 	m.mu.Unlock()
-	go m.runAsyncDeleteWorker(ctx, sandboxID, expected, done)
+	m.enqueueAsyncDeleteTask(asyncDeleteTask{
+		ctx:       observability.InheritTrace(observability.DetachRequest(ctx), ctx),
+		sandboxID: sandboxID,
+		expected:  expected,
+		done:      done,
+	})
 	return done
 }
 
+func (m *SandboxManager) enqueueAsyncDeleteTask(task asyncDeleteTask) {
+	m.asyncDeleteMu.Lock()
+	m.asyncDeleteQueue = append(m.asyncDeleteQueue, task)
+	limit := m.maxAsyncDeleteWorkers
+	if limit <= 0 {
+		limit = defaultMaxAsyncDeleteWorkers
+	}
+	if m.asyncDeleteWorkers < limit {
+		m.asyncDeleteWorkers++
+		go m.runAsyncDeleteWorkerLoop()
+	}
+	m.asyncDeleteMu.Unlock()
+}
+
+func (m *SandboxManager) runAsyncDeleteWorkerLoop() {
+	for {
+		m.asyncDeleteMu.Lock()
+		if len(m.asyncDeleteQueue) == 0 {
+			m.asyncDeleteWorkers--
+			m.asyncDeleteMu.Unlock()
+			return
+		}
+		task := m.asyncDeleteQueue[0]
+		m.asyncDeleteQueue[0] = asyncDeleteTask{}
+		m.asyncDeleteQueue = m.asyncDeleteQueue[1:]
+		if len(m.asyncDeleteQueue) == 0 {
+			m.asyncDeleteQueue = nil
+		}
+		m.asyncDeleteMu.Unlock()
+		m.runAsyncDeleteWorker(task.ctx, task.sandboxID, task.expected, task.done)
+	}
+}
+
 func (m *SandboxManager) runAsyncDeleteWorker(ctx context.Context, sandboxID string, expected *SandboxMetadata, done chan struct{}) {
-	const gracefulTimeout = 10 * time.Second
-	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), gracefulTimeout+5*time.Second)
+	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), asyncDeleteAttemptTimeout)
 	defer cancel()
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(expected.Config.Identity))
 	ctx, span := observability.Start(ctx, "fastlet.delete.worker")
@@ -547,7 +604,12 @@ func (m *SandboxManager) runAsyncDeleteWorker(ctx context.Context, sandboxID str
 		}
 		m.mu.Unlock()
 		if retry {
-			go m.runAsyncDeleteWorker(observability.DetachRequest(ctx), sandboxID, expected, done)
+			m.enqueueAsyncDeleteTask(asyncDeleteTask{
+				ctx:       observability.DetachRequest(ctx),
+				sandboxID: sandboxID,
+				expected:  expected,
+				done:      done,
+			})
 		}
 	}()
 	if routeErr := m.removeRoute(ctx, expected); routeErr != nil {
