@@ -208,8 +208,8 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ Pub
 }
 
 // putFile streams one staged file into the store under a store-relative
-// key. The opener reopens the file per attempt (net/http closes request
-// bodies), so a transient failure retries against a fresh reader.
+// key. Single PUT retries reopen the file because net/http closes request
+// bodies. Multipart retries create a fresh section reader for each attempt.
 func (c *Client) putFile(ctx context.Context, dir, name, storeKey string) (resultErr error) {
 	path := filepath.Join(dir, name)
 	info, err := os.Stat(path)
@@ -221,6 +221,14 @@ func (c *Client) putFile(ctx context.Context, dir, name, storeKey string) (resul
 		attribute.Int64("fast_sandbox.size_bytes", info.Size()),
 	)
 	defer func() { observability.End(span, resultErr) }()
+	if info.Size() > maxSinglePUTSize {
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		return c.s3.putMultipart(ctx, storeKey, file, info.Size(), multipartPartSize(info.Size()))
+	}
 	return c.s3.put(ctx, storeKey, info.Size(), func() (io.ReadCloser, error) {
 		return os.Open(path)
 	})
