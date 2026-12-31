@@ -19,7 +19,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
-	"golang.org/x/sys/unix"
+	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"fast-sandbox/internal/artifacts"
@@ -32,6 +32,10 @@ const (
 	packMemorySnapshotName = "memory.snap"
 	defaultMaxRootfsLayers = 24
 	defaultSquashLayers    = 16
+	squashFetchWorkers     = 2
+	memfilePageBytes       = 4096
+	memfilePatchBufferSize = 4 << 20
+	memfileZeroWriteChunk  = 1 << 20
 )
 
 type packInputOverrides struct {
@@ -486,10 +490,10 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 		return err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
+	mounted, err := mountWritable(snapfiles.devPath, snapMount, mountSnapfilesReadWrite, undo)
+	if err != nil {
 		return err
 	}
-	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := patchSnapfilesMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile)); err != nil {
 		return err
 	}
@@ -513,7 +517,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := mounted.release(ctx); err != nil {
 		return err
 	}
 	if err := snapfiles.detach(ctx); err != nil {
@@ -523,11 +527,11 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 }
 
 func patchSnapfilesMemfile(diffPath, targetPath string) error {
-	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, unix.Seek)
+	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, seekSparse)
 }
 
 func copySparseMemfile(srcPath, dstPath string, mode os.FileMode) error {
-	return copySparseMemfileWithSeek(srcPath, dstPath, mode, unix.Seek)
+	return copySparseMemfileWithSeek(srcPath, dstPath, mode, seekSparse)
 }
 
 func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
@@ -535,6 +539,10 @@ func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek f
 }
 
 func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
+	return patchSnapfilesMemfileWithHooks(diffPath, targetPath, seek, punchHoleFD)
+}
+
+func patchSnapfilesMemfileWithHooks(diffPath, targetPath string, seek func(int, int64, int) (int64, error), punchHole func(int, int64, int64) error) error {
 	srcInfo, err := os.Stat(diffPath)
 	if err != nil {
 		return err
@@ -559,50 +567,176 @@ func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, i
 	if err != nil {
 		return err
 	}
+	dstClosed := false
+	defer func() {
+		if !dstClosed {
+			_ = dst.Close()
+		}
+	}()
 	length := srcInfo.Size()
-	buffer := make([]byte, 4<<20)
 	writeback := artifacts.NewAsyncWritebackKicker(int(dst.Fd()))
+	patcher := memfileExtentPatcher{
+		src:       src,
+		dst:       dst,
+		buffer:    make([]byte, memfilePatchBufferSize),
+		zeroPage:  make([]byte, memfilePageBytes),
+		writeback: &writeback,
+		punchHole: punchHole,
+	}
 	for offset := int64(0); offset < length; {
-		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
-		if errors.Is(seekErr, unix.ENXIO) {
+		data, seekErr := seek(int(src.Fd()), offset, seekDataWhence)
+		if errors.Is(seekErr, syscall.ENXIO) {
 			break
 		}
 		if seekErr != nil {
-			_ = dst.Close()
 			return fmt.Errorf("seek diff memory data extent: %w", seekErr)
 		}
-		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
+		hole, seekErr := seek(int(src.Fd()), data, seekHoleWhence)
 		if seekErr != nil {
-			_ = dst.Close()
 			return fmt.Errorf("seek diff memory hole extent: %w", seekErr)
 		}
 		if hole > length {
 			hole = length
 		}
 		if hole <= data {
-			_ = dst.Close()
 			return fmt.Errorf("invalid diff memory extent [%d, %d)", data, hole)
 		}
-		for pos := data; pos < hole; {
-			chunk := int64(len(buffer))
-			if hole-pos < chunk {
-				chunk = hole - pos
-			}
-			if _, err := src.ReadAt(buffer[:chunk], pos); err != nil {
-				_ = dst.Close()
-				return err
-			}
-			if _, err := dst.WriteAt(buffer[:chunk], pos); err != nil {
-				_ = dst.Close()
-				return err
-			}
-			writeback.Record(pos, chunk)
-			pos += chunk
+		if err := patcher.patchExtent(data, hole); err != nil {
+			return err
 		}
 		offset = hole
 	}
 	writeback.Flush()
+	dstClosed = true
 	return dst.Close()
+}
+
+type memfileExtentPatcher struct {
+	src              *os.File
+	dst              *os.File
+	buffer           []byte
+	zeroPage         []byte
+	fallbackZeros    []byte
+	writeback        *artifacts.AsyncWritebackKicker
+	punchHole        func(int, int64, int64) error
+	punchUnsupported bool
+	zeroStart        int64
+	zeroLen          int64
+}
+
+func (p *memfileExtentPatcher) writeAt(buf []byte, off int64) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	if _, err := p.dst.WriteAt(buf, off); err != nil {
+		return err
+	}
+	p.writeback.Record(off, int64(len(buf)))
+	return nil
+}
+
+func (p *memfileExtentPatcher) writeZeros(off, length int64) error {
+	if length <= 0 {
+		return nil
+	}
+	if p.fallbackZeros == nil {
+		p.fallbackZeros = make([]byte, memfileZeroWriteChunk)
+	}
+	for rem := length; rem > 0; {
+		n := int64(len(p.fallbackZeros))
+		if rem < n {
+			n = rem
+		}
+		if err := p.writeAt(p.fallbackZeros[:n], off); err != nil {
+			return err
+		}
+		off += n
+		rem -= n
+	}
+	return nil
+}
+
+// flushZeroRun clears an aligned all-zero SEEK_DATA run by punching an ext4
+// hole so the upper OverlayBD layer records only extent-tree metadata instead
+// of writing zero data blocks, while still masking parent-layer blocks.
+func (p *memfileExtentPatcher) flushZeroRun() error {
+	if p.zeroLen <= 0 {
+		return nil
+	}
+	off, length := p.zeroStart, p.zeroLen
+	p.zeroStart = 0
+	p.zeroLen = 0
+	if p.punchUnsupported || p.punchHole == nil {
+		return p.writeZeros(off, length)
+	}
+	err := p.punchHole(int(p.dst.Fd()), off, length)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) {
+		p.punchUnsupported = true
+		return p.writeZeros(off, length)
+	}
+	return fmt.Errorf("punch hole in memfile [%d, %d): %w", off, off+length, err)
+}
+
+func (p *memfileExtentPatcher) patchExtent(data, hole int64) error {
+	pos := data
+	// Unaligned head bytes cannot be punched without touching adjacent parent
+	// data outside [data, hole); write them directly to reach a 4 KiB boundary.
+	if rem := pos % memfilePageBytes; rem != 0 {
+		head := min(memfilePageBytes-rem, hole-pos)
+		if _, err := p.src.ReadAt(p.buffer[:head], pos); err != nil {
+			return err
+		}
+		if err := p.writeAt(p.buffer[:head], pos); err != nil {
+			return err
+		}
+		pos += head
+	}
+
+	for pos < hole {
+		chunkLen := min(int64(len(p.buffer)), hole-pos)
+		chunk := p.buffer[:chunkLen]
+		if _, err := p.src.ReadAt(chunk, pos); err != nil {
+			return err
+		}
+		if err := p.patchChunk(chunk, pos); err != nil {
+			return err
+		}
+		pos += chunkLen
+	}
+	return p.flushZeroRun()
+}
+
+func (p *memfileExtentPatcher) patchChunk(chunk []byte, baseOffset int64) error {
+	runStart := -1
+	for off := 0; off < len(chunk); off += memfilePageBytes {
+		end := min(off+memfilePageBytes, len(chunk))
+		if end-off == memfilePageBytes && bytes.Equal(chunk[off:end], p.zeroPage) {
+			if runStart >= 0 {
+				if err := p.writeAt(chunk[runStart:off], baseOffset+int64(runStart)); err != nil {
+					return err
+				}
+				runStart = -1
+			}
+			if p.zeroLen == 0 {
+				p.zeroStart = baseOffset + int64(off)
+			}
+			p.zeroLen += memfilePageBytes
+			continue
+		}
+		if err := p.flushZeroRun(); err != nil {
+			return err
+		}
+		if runStart < 0 {
+			runStart = off
+		}
+	}
+	if runStart >= 0 {
+		return p.writeAt(chunk[runStart:], baseOffset+int64(runStart))
+	}
+	return nil
 }
 
 func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers []ocispec.Descriptor, parent *ocitemplate.SnapfilesParent, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
@@ -663,21 +797,8 @@ func squashTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	if upper == nil {
 		return rootLayers, nil
 	}
-	// Credentials are resolved lazily so all-local chains never touch the
-	// credential file, and at most once per squash.
-	var credentials ocitemplate.CredentialFunc
-	resolveCredentials := func() (ocitemplate.CredentialFunc, error) {
-		if credentials == nil {
-			resolved, err := packCredentials()
-			if err != nil {
-				return nil, err
-			}
-			credentials = resolved
-		}
-		return credentials, nil
-	}
 	for len(rootLayers) >= maxLayers {
-		next, err := squashOnce(ctx, layout, rootLayers, upper, resolveCredentials, squashLayers, role)
+		next, err := squashOnce(ctx, layout, rootLayers, upper, packCredentials, squashLayers, role)
 		if err != nil {
 			if errors.Is(err, errSquashCleanup) {
 				return nil, err
@@ -713,31 +834,24 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	}
 	bottom := rootLayers[:len(rootLayers)-tailCount]
 	tail := rootLayers[len(rootLayers)-tailCount:]
-	if err := checkSquashCapacity(layout, tail, upper.VirtualSizeBytes); err != nil {
+	missing, err := checkSquashCapacity(layout, tail, upper.VirtualSizeBytes)
+	if err != nil {
 		return rootLayers, err
 	}
-	fetched := make([]string, 0, len(tail))
 	defer func() {
-		// A failed optional squash must not strand remote downloads. Existing
-		// blobs are identified before fetch and are never removed here.
-		for _, path := range fetched {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				resultErr = errors.Join(resultErr, errSquashCleanup, err)
+		if resultErr != nil {
+			for _, input := range missing {
+				if input.tempPath != "" {
+					removeSquashFile(input.tempPath, &resultErr)
+				}
+				if input.staged {
+					removeSquashFile(layout.blobPath(input.desc.Digest), &resultErr)
+				}
 			}
 		}
 	}()
-	for _, layer := range tail {
-		path := layout.blobPath(layer.Digest)
-		before, statErr := os.Stat(path)
-		if statErr != nil && !os.IsNotExist(statErr) {
-			return nil, statErr
-		}
-		if err := ensureLocalBlob(ctx, layout, upper.Repository, resolveCredentials, layer); err != nil {
-			return nil, err
-		}
-		if before == nil {
-			fetched = append(fetched, path)
-		}
+	if err := stageSquashInputs(ctx, layout, upper.Repository, resolveCredentials, missing); err != nil {
+		return nil, err
 	}
 	merged := filepath.Join(layout.blobDir(), fmt.Sprintf(".squash-%s.tmp", digest.FromString(filepath.Base(layout.root)).Encoded()))
 	// The packaged overlaybd-merge takes an image config path plus an output
@@ -747,7 +861,7 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(mergeConfig)
+	defer removeSquashFile(mergeConfig, &resultErr)
 	if err = ensureMergeServiceConfig(); err != nil {
 		return nil, err
 	}
@@ -756,7 +870,7 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	command.Stdout = io.Discard
-	defer os.Remove(merged)
+	defer removeSquashFile(merged, &resultErr)
 	if err := command.Run(); err != nil {
 		return nil, fmt.Errorf("overlaybd-merge: %w: %s", err, stderr.String())
 	}
@@ -766,7 +880,6 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	}
 	fmt.Fprintf(os.Stderr, "squashed %d %s layers into %s\n", tailCount, role, desc.Digest)
 	removeSquashedBlobs(layout, tail, bottom, desc)
-	fetched = nil
 	return append(bottom, desc), nil
 }
 
@@ -825,12 +938,12 @@ func writeSquashTempConfig(layout artifactLayout, raw []byte) (string, error) {
 		return "", err
 	}
 	name := config.Name()
-	if _, err = config.Write(raw); err != nil {
-		_ = config.Close()
-		_ = os.Remove(name)
+	_, writeErr := config.Write(raw)
+	if err := errors.Join(writeErr, config.Close()); err != nil {
+		removeSquashFile(name, &err)
 		return "", err
 	}
-	return name, config.Close()
+	return name, nil
 }
 
 // removeSquashedBlobs drops the tail blobs the merge absorbed so a standalone
@@ -857,32 +970,73 @@ func squashMiss(err error) error {
 	return nil
 }
 
-// ensureLocalBlob fetches one inherited layer blob from the parent
-// repository when it is not already in the layout blob store. Credentials are
-// resolved through resolveCredentials only when a fetch is actually needed.
-func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository string, resolveCredentials func() (ocitemplate.CredentialFunc, error), desc ocispec.Descriptor) error {
-	path := layout.blobPath(desc.Digest)
-	if info, err := os.Stat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Size() != desc.Size {
-			return errors.New("existing squash blob has invalid size/type")
+type squashInput struct {
+	desc     ocispec.Descriptor
+	tempPath string
+	staged   bool
+}
+
+func stageSquashInputs(ctx context.Context, layout artifactLayout, repository string, resolveCredentials func() (ocitemplate.CredentialFunc, error), missing []squashInput) error {
+	var jobs chan *squashInput
+	var firstRemote digest.Digest
+	for i := range missing {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
+		input := &missing[i]
+		reused, err := tryReuseCachedSquashBlob(ctx, layout, input.desc, layout.blobPath(input.desc.Digest))
+		if err != nil {
+			return err
+		}
+		input.staged = reused
+		if !reused {
+			if jobs == nil {
+				jobs = make(chan *squashInput, len(missing)-i)
+				firstRemote = input.desc.Digest
+			}
+			jobs <- input
+		}
 	}
-	if reused, err := tryReuseCachedSquashBlob(ctx, layout, desc, path); err != nil {
-		return err
-	} else if reused {
+	if jobs == nil {
 		return nil
+	}
+	close(jobs)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	credentials, err := resolveCredentials()
 	if err != nil {
 		return err
 	}
-	repo, _, err := ocitemplate.Repository(repository+"@"+desc.Digest.String(), credentials, ocitemplate.WithPlainHTTP(global.plainHTTP))
+	// Fetch uses each blob descriptor. The reference digest only identifies
+	// the parent repository for the registry and credential helpers.
+	repo, _, err := ocitemplate.Repository(repository+"@"+firstRemote.String(), credentials, ocitemplate.WithPlainHTTP(global.plainHTTP))
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var workers sync.WaitGroup
+	for range min(squashFetchWorkers, len(jobs)) {
+		workers.Go(func() {
+			for input := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := downloadSquashInput(ctx, layout, repo, input); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	// The worker owns its input's paths until it exits, including on cancellation.
+	workers.Wait()
+	return context.Cause(ctx)
+}
+
+func downloadSquashInput(ctx context.Context, layout artifactLayout, repo *remote.Repository, input *squashInput) error {
+	desc := input.desc
 	stream, err := repo.Blobs().Fetch(ctx, desc)
 	if err != nil {
 		return err
@@ -895,25 +1049,21 @@ func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository stri
 	if err != nil {
 		return err
 	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
+	input.tempPath = temp.Name()
 	verifier := desc.Digest.Verifier()
-	if desc.Size < 0 || desc.Size == math.MaxInt64 {
-		_ = temp.Close()
-		return errors.New("invalid squash blob size")
-	}
-	size, err := io.Copy(io.MultiWriter(temp, verifier), io.LimitReader(stream, desc.Size+1))
-	if err != nil {
-		_ = temp.Close()
-		return err
-	}
-	if err = temp.Close(); err != nil {
+	size, copyErr := io.Copy(io.MultiWriter(temp, verifier), io.LimitReader(stream, desc.Size+1))
+	if err := errors.Join(copyErr, temp.Close()); err != nil {
 		return err
 	}
 	if size != desc.Size || !verifier.Verified() {
 		return fmt.Errorf("blob %s: digest or size mismatch", desc.Digest)
 	}
-	return os.Rename(tempName, path)
+	if err := os.Rename(input.tempPath, layout.blobPath(desc.Digest)); err != nil {
+		return err
+	}
+	input.tempPath = ""
+	input.staged = true
+	return nil
 }
 
 // tryReuseCachedSquashBlob hardlinks a verified local blob cache entry into
@@ -979,43 +1129,54 @@ func packCredentials() (ocitemplate.CredentialFunc, error) {
 
 var errSquashCleanup = errors.New("optional squash cleanup failed")
 
+func removeSquashFile(path string, resultErr *error) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		*resultErr = errors.Join(*resultErr, errSquashCleanup, err)
+	}
+}
+
 // Reserve missing compressed inputs plus two full virtual-disk outputs (merge
 // and blob installation), allowing 12.5% encoding overhead and 64 MiB metadata.
 // Compressed input sizes cannot bound a decompressed/re-encoded merge output.
-func checkSquashCapacity(layout artifactLayout, tail []ocispec.Descriptor, virtualBytes int64) error {
+func checkSquashCapacity(layout artifactLayout, tail []ocispec.Descriptor, virtualBytes int64) ([]squashInput, error) {
 	const headroom int64 = 64 << 20
 	if virtualBytes <= 0 || virtualBytes > (math.MaxInt64-headroom)/3 {
-		return errors.New("unknown or overflowing squash virtual size")
+		return nil, errors.New("unknown or overflowing squash virtual size")
 	}
 	required := 2*(virtualBytes+virtualBytes/8) + headroom
-	seen := make(map[digest.Digest]bool)
+	seen := make(map[digest.Digest]int64, len(tail))
+	var missing []squashInput
 	for _, layer := range tail {
 		if layer.Size < 0 || layer.Digest.Validate() != nil {
-			return errors.New("invalid squash layer descriptor")
+			return nil, errors.New("invalid squash layer descriptor")
 		}
-		if seen[layer.Digest] {
+		if size, ok := seen[layer.Digest]; ok {
+			if size != layer.Size {
+				return nil, fmt.Errorf("squash blob %s has conflicting sizes %d and %d", layer.Digest, size, layer.Size)
+			}
 			continue
 		}
-		seen[layer.Digest] = true
+		seen[layer.Digest] = layer.Size
 		if info, err := os.Stat(layout.blobPath(layer.Digest)); os.IsNotExist(err) {
 			if layer.Size > math.MaxInt64-required {
-				return errors.New("squash capacity overflows")
+				return nil, errors.New("squash capacity overflows")
 			}
 			required += layer.Size
+			missing = append(missing, squashInput{desc: layer})
 		} else if err != nil {
-			return err
+			return nil, err
 		} else if !info.Mode().IsRegular() || info.Size() != layer.Size {
-			return errors.New("existing squash blob has invalid size/type")
+			return nil, errors.New("existing squash blob has invalid size/type")
 		}
 	}
 	free, err := squashAvailableBytes(layout.root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if free < required {
-		return fmt.Errorf("insufficient space for optional rootfs squash: need %d bytes, have %d", required, free)
+		return nil, fmt.Errorf("insufficient space for optional rootfs squash: need %d bytes, have %d", required, free)
 	}
-	return nil
+	return missing, nil
 }
 
 var squashAvailableBytes = func(path string) (int64, error) {

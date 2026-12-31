@@ -12,6 +12,7 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 var (
@@ -32,6 +33,11 @@ var (
 	// ErrRestoreInfraUnqualified reports that a Full or Checkpoint restore
 	// requested guest Infra delivery without a qualified restore strategy.
 	ErrRestoreInfraUnqualified = errors.New("guest infra restore strategy is not qualified")
+	// ErrRestoreBeforeVMResume marks a Checkpoint Restore failure that occurred
+	// strictly before the VMM resumed guest vCPUs, proving attached RWO volume
+	// disks were never written and may safely roll back to Paused at the same
+	// volumeEpoch.
+	ErrRestoreBeforeVMResume = errors.New("checkpoint restore failed before resuming VM")
 )
 
 // Compile-time guarantees that Fastlet's concrete shared resource managers
@@ -165,6 +171,7 @@ type PreparedBoot struct {
 	RootfsCutter     RootfsCutter                         `json:"-"`
 	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
 	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
+	PausedVolumes    []volumecontract.PausedVolumeHandle  `json:"pausedVolumes,omitempty"`
 }
 
 // BootArtifact describes staged capture outputs handed to ArtifactStore for
@@ -175,10 +182,12 @@ type BootArtifact struct {
 	Kind             fastletapi.SnapshotKind              `json:"kind,omitempty"`
 	TemplateName     string                               `json:"templateName,omitempty"`
 	Mode             fastletapi.SnapshotMode              `json:"mode,omitempty"`
+	Optimize         bool                                 `json:"optimize,omitempty"`
 	StagingDir       string                               `json:"stagingDir,omitempty"`
 	Rootfs           ArtifactRef                          `json:"rootfs,omitempty"`
 	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
 	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
+	PausedVolumes    []volumecontract.PausedVolumeHandle  `json:"pausedVolumes,omitempty"`
 	SizeBytes        int64                                `json:"sizeBytes,omitempty"`
 	ResourceLimits   *fastletapi.SandboxResourceVector    `json:"resourceLimits,omitempty"`
 	LocalConsumable  bool                                 `json:"localConsumable,omitempty"`
@@ -190,42 +199,70 @@ type BootArtifact struct {
 // from pre-preparation ownership through verified cleanup or acknowledged
 // terminal failure.
 type InstanceRecord struct {
-	Attempt                    VMRef                               `json:"attempt"`
-	Config                     fastletapi.RuntimeSandboxConfig     `json:"config"`
-	Phase                      InstancePhase                       `json:"phase"`
-	Source                     ArtifactRef                         `json:"source"`
-	Prepared                   *PreparedBoot                       `json:"prepared,omitempty"`
-	SeparateDisk               *DiskAttachment                     `json:"separateDisk,omitempty"`
-	Allocation                 fastletapi.RuntimeAllocation        `json:"allocation"`
-	CgroupPath                 string                              `json:"cgroupPath,omitempty"`
-	PID                        int                                 `json:"pid,omitempty"`
-	CreatedAt                  int64                               `json:"createdAt"`
-	UserProcessStartedAt       time.Time                           `json:"userProcessStartedAt,omitempty"`
-	UserProcessStartSource     fastletapi.UserProcessStartSource   `json:"userProcessStartSource,omitempty"`
-	InfraServices              []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
-	InfraDiagnostics           []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
-	PendingPlatformStateImport bool                                `json:"pendingPlatformStateImport,omitempty"`
-	RecoveryRequired           bool                                `json:"recoveryRequired,omitempty"`
-	BootRecoveryPending        bool                                `json:"bootRecoveryPending,omitempty"`
-	CaptureFenced              bool                                `json:"captureFenced,omitempty"`
+	Attempt                    VMRef                                      `json:"attempt"`
+	Config                     fastletapi.RuntimeSandboxConfig            `json:"config"`
+	Phase                      InstancePhase                              `json:"phase"`
+	Source                     ArtifactRef                                `json:"source"`
+	Prepared                   *PreparedBoot                              `json:"prepared,omitempty"`
+	SeparateDisk               *DiskAttachment                            `json:"separateDisk,omitempty"`
+	Allocation                 fastletapi.RuntimeAllocation               `json:"allocation"`
+	CgroupPath                 string                                     `json:"cgroupPath,omitempty"`
+	PID                        int                                        `json:"pid,omitempty"`
+	CreatedAt                  int64                                      `json:"createdAt"`
+	UserProcessStartedAt       time.Time                                  `json:"userProcessStartedAt,omitempty"`
+	UserProcessStartSource     fastletapi.UserProcessStartSource          `json:"userProcessStartSource,omitempty"`
+	InfraServices              []infracontract.ServiceEndpoint            `json:"infraServices,omitempty"`
+	InfraDiagnostics           []infracontract.ComponentDiagnostic        `json:"infraDiagnostics,omitempty"`
+	Volumes                    []volumecontract.PersistedVolumeAttachment `json:"volumes,omitempty"`
+	PendingPlatformStateImport bool                                       `json:"pendingPlatformStateImport,omitempty"`
+	RecoveryRequired           bool                                       `json:"recoveryRequired,omitempty"`
+	BootRecoveryPending        bool                                       `json:"bootRecoveryPending,omitempty"`
+	CaptureFenced              bool                                       `json:"captureFenced,omitempty"`
 	// PausedForCheckpoint records the checkpoint identity for which this VM
 	// was intentionally left paused after becoming consumable/published, so
 	// same-Pod startup recovery preserves the pause instead of resuming it as
 	// an interrupted capture.
 	PausedForCheckpoint string `json:"pausedForCheckpoint,omitempty"`
-	FailureMessage      string `json:"failureMessage,omitempty"`
-	ResourcesReleased   bool   `json:"resourcesReleased,omitempty"`
+	// PausedVolumes records handles returned by VolumeDriver.SyncPause for this
+	// attempt. While non-empty, volume leases are already in Paused state and
+	// checkpoint reaping must preserve them rather than calling Release.
+	PausedVolumes []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
+	// RollbackCheckpointVolumes durably records that a Checkpoint Restore failed
+	// strictly before guest vCPUs resumed, or only holds ROX volumes, so any
+	// cleanup retry (DeleteSandbox, startup recovery, or terminal cleanup)
+	// re-pauses acquired volume leases instead of calling Release.
+	RollbackCheckpointVolumes bool `json:"rollbackCheckpointVolumes,omitempty"`
+	// RWORecoveryAll durably records that pre-stop volume quiesce failed or
+	// could not attribute a busy-detached writable mount, requiring every
+	// attached RWO volume to be released with NeedsRecovery=true across
+	// teardown retries or Fastlet restarts.
+	RWORecoveryAll bool `json:"rwoRecoveryAll,omitempty"`
+	// RWORecoveryClaims durably records sorted RWO claim names whose guest
+	// mounts fell back to FIFREEZE + MNT_DETACH before VMM.Stop, preserving
+	// the per-volume recovery fence across teardown retries.
+	RWORecoveryClaims []string `json:"rwoRecoveryClaims,omitempty"`
+	FailureMessage    string   `json:"failureMessage,omitempty"`
+	ResourcesReleased bool     `json:"resourcesReleased,omitempty"`
+}
+
+// VolumeAttachment pairs a storage-backend-neutral PreparedVolume with its
+// requested guest mount targets for VMMEngine staging, drive attach, and mount.
+type VolumeAttachment struct {
+	Prepared volumecontract.PreparedVolume
+	Mounts   []fastletapi.SandboxVolumeMountSpec
 }
 
 // VMStartSpec is the engine-neutral launch input passed to VMM.Start and
 // VMMState.Restore.
 type VMStartSpec struct {
-	VM            VMRef
-	Boot          BootParameters
-	Disk          DiskAttachment
-	Slot          fastletnetwork.Slot
-	CgroupPath    string
-	PreparedInfra *fastletinfra.PreparedInstance
+	VM                      VMRef
+	Boot                    BootParameters
+	Disk                    DiskAttachment
+	Slot                    fastletnetwork.Slot
+	CgroupPath              string
+	PreparedInfra           *fastletinfra.PreparedInstance
+	Volumes                 []VolumeAttachment
+	ExpectEntrypointRestart bool
 }
 
 // VMObservation is the engine's live observation of one VMM attempt. An
@@ -253,10 +290,14 @@ type CaptureSpec struct {
 	Disk             DiskAttachment
 	StagingDir       string
 	CutRootFS        func(ctx context.Context, stagingDir string) (ArtifactRef, error)
+	Volumes          []volumecontract.PersistedVolumeAttachment
 	// KeepPaused requests that Capture leave the source VM paused after a
 	// successful Full dump instead of resuming it immediately. Capture must
 	// still resume the source VM on any error it returns.
 	KeepPaused bool
+	// Optimize requests best-effort pre-pause checkpoint optimization before
+	// pausing the VM on Full Checkpoint captures.
+	Optimize bool
 }
 
 // ArtifactStore resolves boot sources, manages durable boot preparation and
@@ -308,7 +349,7 @@ type InstanceStore interface {
 
 // VMM abstracts process control and observation for a direct VMM engine.
 // Stop must prove the owned VM has exited; Cleanup removes engine-private
-// state strictly after any required Action retirement.
+// state after Stop succeeds.
 type VMM interface {
 	Start(ctx context.Context, spec VMStartSpec) error
 	Inspect(ctx context.Context, vm VMRef, expected BootParameters) (VMObservation, error)
@@ -322,6 +363,27 @@ type VMMState interface {
 	Capture(ctx context.Context, spec CaptureSpec) (BootArtifact, error)
 	RecoverCapture(ctx context.Context, vm VMRef) error
 	Restore(ctx context.Context, spec VMStartSpec, state VMStateFiles) error
+}
+
+// VMMVolumeValidator is the optional engine extension that validates whether a
+// prepared boot target can attach volumes before VolumeDriver.Prepare runs.
+type VMMVolumeValidator interface {
+	ValidateVolumeBoot(boot BootParameters, volumes []fastletapi.SandboxVolumeSpec) error
+}
+
+// VolumeQuiesceResult reports writable volume recovery requirements from
+// pre-stop guest unmount quiesce when one or more RWO mounts hit EBUSY and
+// fall back to FIFREEZE + MNT_DETACH without a clean ext4 unmount.
+type VolumeQuiesceResult struct {
+	NeedsRecoveryFSUUIDs []string
+	AllRWONeedRecovery   bool
+	BusyMountDiagnostics []string
+}
+
+// VMMVolumeQuiescer is the optional engine extension that flushes and unmounts
+// attached RWO volumes inside the guest over guest-control prior to VMM.Stop.
+type VMMVolumeQuiescer interface {
+	QuiesceVolumesForStop(ctx context.Context, vm VMRef, boot BootParameters, volumes []volumecontract.PersistedVolumeAttachment) (VolumeQuiesceResult, error)
 }
 
 // NetworkManager is the narrow network slot contract satisfied by

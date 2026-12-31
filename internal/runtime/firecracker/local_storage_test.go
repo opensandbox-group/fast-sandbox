@@ -1,15 +1,16 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"fast-sandbox/internal/artifacts"
 )
 
 func writeDiskFixture(t *testing.T, dir, name string, payload []byte) string {
@@ -264,63 +265,41 @@ func TestLocalFileStorageRelease(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestLocalFileStorageCutRootFS(t *testing.T) {
-	payload := []byte("quiesced-ext4-rootfs-payload-for-cut")
-	sum := sha256.Sum256(payload)
-	wantHash := hex.EncodeToString(sum[:])
+func TestLocalFileStoragePreparePreservesSparseHolesOnFallbackCopy(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "cache", "sparse-rootfs.img")
+	require.NoError(t, os.MkdirAll(filepath.Dir(src), 0o750))
+	f, err := os.Create(src)
+	require.NoError(t, err)
+	const logicalSize = int64(32 << 20)
+	_, err = f.WriteAt([]byte("ext4-superblock"), 1024)
+	require.NoError(t, err)
+	// Also write an allocated all-zero 4 KiB page to ensure zero-page skipping works.
+	_, err = f.WriteAt(bytes.Repeat([]byte{0}, 4096), 8<<20)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte("tail-data"), 24<<20)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(logicalSize))
+	require.NoError(t, f.Close())
 
-	t.Run("succeeds with accurate digest and size", func(t *testing.T) {
-		root := t.TempDir()
-		disk := writeDiskFixture(t, root, "instance/rootfs.img", payload)
-		stagingDir := filepath.Join(root, "staging")
+	dst := filepath.Join(root, "instances", "sb-sparse", "rootfs.img")
+	storage := &LocalFileStorage{
+		clone: func(string, string) error { return errors.New("reflink unsupported") },
+	}
+	gotPath, err := storage.Prepare(context.Background(), dst, src)
+	require.NoError(t, err)
+	require.Equal(t, dst, gotPath)
 
-		storage := &LocalFileStorage{
-			clone: func(string, string) error { return errors.New("force fallback") },
-		}
+	srcSum, err := artifacts.SHA256File(src)
+	require.NoError(t, err)
+	dstSum, err := artifacts.SHA256File(dst)
+	require.NoError(t, err)
+	require.Equal(t, srcSum, dstSum)
 
-		res, err := storage.CutRootFS(context.Background(), disk, stagingDir)
-		require.NoError(t, err)
-		require.Equal(t, filepath.Join(stagingDir, publishedRootfsName), res.Path)
-		require.Equal(t, wantHash, res.SHA256)
-		require.Equal(t, int64(len(payload)), res.SizeBytes)
-
-		got, err := os.ReadFile(res.Path)
-		require.NoError(t, err)
-		require.Equal(t, payload, got)
-	})
-
-	t.Run("failure leaves no dirty staging artifact", func(t *testing.T) {
-		root := t.TempDir()
-		disk := writeDiskFixture(t, root, "instance/rootfs.img", payload)
-		stagingDir := filepath.Join(root, "staging")
-		require.NoError(t, os.MkdirAll(stagingDir, 0o750))
-
-		storage := &LocalFileStorage{
-			clone: func(string, string) error { return errors.New("no reflink") },
-			fallbackCopy: func(_ context.Context, _, target string) error {
-				_ = os.WriteFile(target, []byte("corrupt-partial"), 0o640)
-				return errors.New("io error")
-			},
-		}
-
-		_, err := storage.CutRootFS(context.Background(), disk, stagingDir)
-		require.Error(t, err)
-		requireEmptyDir(t, stagingDir)
-	})
-
-	t.Run("rejects invalid arguments", func(t *testing.T) {
-		root := t.TempDir()
-		disk := writeDiskFixture(t, root, "disk.img", payload)
-		notADir := writeDiskFixture(t, root, "file-not-dir", []byte("x"))
-		storage := NewLocalFileStorage()
-
-		_, err := storage.CutRootFS(context.Background(), "", root)
-		require.ErrorIs(t, err, ErrInvalidConfig)
-		_, err = storage.CutRootFS(context.Background(), disk, "")
-		require.ErrorIs(t, err, ErrInvalidConfig)
-		_, err = storage.CutRootFS(context.Background(), disk, notADir)
-		require.ErrorIs(t, err, ErrInvalidConfig)
-	})
+	gotLogical, gotAllocated, err := artifacts.AllocatedFileBytes(dst)
+	require.NoError(t, err)
+	require.Equal(t, logicalSize, gotLogical)
+	require.Less(t, gotAllocated, int64(4<<20), "fallback copy must keep sparse holes unallocated")
 }
 
 func TestCopyFileContextCleansUpOnCancel(t *testing.T) {

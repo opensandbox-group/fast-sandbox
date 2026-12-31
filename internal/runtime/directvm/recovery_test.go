@@ -3,6 +3,9 @@ package directvm_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,6 +16,14 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
+
+type stubTransientError struct {
+	msg       string
+	transient bool
+}
+
+func (e stubTransientError) Error() string     { return e.msg }
+func (e stubTransientError) IsTransient() bool { return e.transient }
 
 func TestRecoverAbortsBeforeSlotReconcileOnUnreadableInventory(t *testing.T) {
 	t.Parallel()
@@ -27,7 +38,7 @@ func TestRecoverAbortsBeforeSlotReconcileOnUnreadableInventory(t *testing.T) {
 	h.store.listErr = errors.New("corrupt instance record JSON")
 	h.events.reset()
 
-	_, err = h.coord.Recover(ctx, nil)
+	_, err = h.coord.Recover(ctx)
 	require.Error(t, err)
 	require.Equal(t, 0, h.network.reconcileCalls, "unreadable inventory must never reach destructive slot reconciliation")
 	_, hasSlot := h.network.Lookup(id.SandboxUID)
@@ -49,7 +60,7 @@ func TestRecoverAdoptsVerifiedRunningAndRestoresProtection(t *testing.T) {
 	h.artifacts.mu.Unlock()
 	h.events.reset()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.True(t, recovered[0].Recovered)
@@ -81,7 +92,7 @@ func TestRecoverFencedVMPreservesSlotDiskArtifactProtectionAndLiveReconciles(t *
 	h.artifacts.mu.Unlock()
 	h.vmm.inspectErr = errors.New("ambiguous control socket after restart")
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.True(t, recovered[0].Recovered)
@@ -126,64 +137,30 @@ func TestRecoverFencedVMPreservesSlotDiskArtifactProtectionAndLiveReconciles(t *
 	require.NoError(t, desc.Validate())
 }
 
-func TestRecoverConfirmedExitRetiresOwnerBeforeCleanupAndGatesOnFailure(t *testing.T) {
+func TestRecoverConfirmedExitRunsCleanupBeforeResourceRelease(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RetireOwner runs after confirmed exit and strictly before Cleanup and releases", func(t *testing.T) {
-		t.Parallel()
-		h := newTestHarness(t)
-		ctx := context.Background()
-		id := makeIdentity("sb-exited", 1, 1)
-		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
-		require.NoError(t, err)
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-exited", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
 
-		h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "guest shutdown"})
-		h.events.reset()
+	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "guest shutdown"})
+	h.events.reset()
 
-		recovered, err := h.coord.Recover(ctx, func(_ context.Context, sb *runtimecontract.Sandbox) error {
-			h.events.add("retireOwner:" + sb.Config.Identity.SandboxUID)
-			return nil
-		})
-		require.NoError(t, err)
-		require.Len(t, recovered, 1)
-		require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
+	recovered, err := h.coord.Recover(ctx)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
 
-		events := h.events.snapshot()
-		retireIdx := indexOf(events, "retireOwner:sb-exited")
-		cleanupIdx := indexOf(events, "vmm.Cleanup")
-		releaseSlotIdx := indexOf(events, "network.Release")
-		releaseBootIdx := indexOf(events, "artifacts.ReleaseBoot")
-		require.Positive(t, retireIdx)
-		require.Less(t, retireIdx, cleanupIdx, "RetireOwner must run before VMM.Cleanup")
-		require.Less(t, cleanupIdx, releaseSlotIdx, "VMM.Cleanup must run before resource release")
-		require.Less(t, cleanupIdx, releaseBootIdx)
-	})
-
-	t.Run("RetireOwner failure leaves resources intact for retry", func(t *testing.T) {
-		t.Parallel()
-		h := newTestHarness(t)
-		ctx := context.Background()
-		id := makeIdentity("sb-retire-fail", 1, 1)
-		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
-		require.NoError(t, err)
-
-		h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "oom"})
-		h.events.reset()
-
-		_, err = h.coord.Recover(ctx, func(_ context.Context, _ *runtimecontract.Sandbox) error {
-			h.events.add("retireOwner:fail")
-			return errors.New("action retirement unavailable")
-		})
-		require.Error(t, err)
-
-		events := h.events.snapshot()
-		require.NotContains(t, events, "vmm.Cleanup")
-		require.NotContains(t, events, "network.Release")
-		require.NotContains(t, events, "artifacts.ReleaseBoot")
-		require.Equal(t, 0, h.network.reconcileCalls)
-		_, hasSlot := h.network.Lookup(id.SandboxUID)
-		require.True(t, hasSlot)
-	})
+	events := h.events.snapshot()
+	cleanupIdx := indexOf(events, "vmm.Cleanup")
+	releaseSlotIdx := indexOf(events, "network.Release")
+	releaseBootIdx := indexOf(events, "artifacts.ReleaseBoot")
+	require.GreaterOrEqual(t, cleanupIdx, 0)
+	require.Less(t, cleanupIdx, releaseSlotIdx, "VMM.Cleanup must run before resource release")
+	require.Less(t, cleanupIdx, releaseBootIdx)
 }
 
 func TestTerminalFailureRecordSurvivesReleaseUntilDeleteAck(t *testing.T) {
@@ -222,7 +199,7 @@ func TestTerminalFailureRecordSurvivesReleaseUntilDeleteAck(t *testing.T) {
 	require.NoError(t, h.coord.CleanupTerminalFailure(ctx, id))
 
 	// Recover preserves the unacknowledged terminal record without releasing or dropping it.
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
@@ -268,7 +245,7 @@ func TestRecoverJointAttachmentWithLostPrepareBootResult(t *testing.T) {
 	h.artifacts.jointDevices[attemptKey(id)] = "/dev/overlaybd/sb-lost-prep"
 	h.artifacts.mu.Unlock()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 
@@ -308,7 +285,7 @@ func TestRecoverInterruptedCaptureResumesAndAdopts(t *testing.T) {
 	})
 	h.events.reset()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.False(t, recovered[0].RecoveryRequired)
@@ -365,12 +342,41 @@ func TestRecoverPreparingReclaimsOrphanedSeparateDisk(t *testing.T) {
 		CreatedAt:    h.now.Unix(),
 	})
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 	require.Contains(t, h.storage.recovered, attemptKey(id))
 	require.Contains(t, h.storage.released, attemptKey(id))
 	require.Empty(t, h.storage.disks, "orphaned separate disk must be reclaimed during Preparing recovery")
+	_, exists := h.store.get(id.SandboxUID)
+	require.False(t, exists)
+}
+
+func TestRecoverPreparingToleratesAlreadyReleasedSeparateDisk(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-released-disk", 1, 1)
+	cfg := makeEnsureInput(id, "ubuntu:22.04").Sandbox
+
+	// Simulate a Preparing record kept because a pre-launch rollback release
+	// failed after the separate disk had already been deleted.
+	diskRef := directvm.DiskRef{Identity: id, Path: "/var/lib/directvm/disks/sb-released-disk.ext4", Provider: "native"}
+	h.storage.recoverErr = fmt.Errorf("recover writable disk %q: %w", diskRef.Path, os.ErrNotExist)
+	h.store.seed(directvm.InstanceRecord{
+		Attempt:      directvm.VMRef{Identity: id, ContainerID: id.RuntimeInstanceID},
+		Config:       cfg,
+		Phase:        directvm.InstancePhasePreparing,
+		Source:       directvm.ArtifactRef{Ref: cfg.Desired.Image, Digest: "sha256:disk-1", Provider: "native"},
+		SeparateDisk: &directvm.DiskAttachment{Ref: diskRef},
+		CreatedAt:    h.now.Unix(),
+	})
+
+	recovered, err := h.coord.Recover(ctx)
+	require.NoError(t, err, "a missing separate disk must not block inventory recovery")
+	require.Empty(t, recovered)
+	require.Contains(t, h.storage.released, attemptKey(id))
 	_, exists := h.store.get(id.SandboxUID)
 	require.False(t, exists)
 }
@@ -428,11 +434,13 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		t.Parallel()
 		h, id, _ := seedStartingCheckpoint(t, "sb-rec-import", false)
 
-		recovered, err := h.coord.Recover(context.Background(), nil)
+		recovered, err := h.coord.Recover(context.Background())
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.True(t, recovered[0].Observation.VerifiedRunning())
 		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, h.stateMover.imported)
+		require.True(t, h.stateMover.sawTransferIdentity, "Recover must attach durable StateTransferIdentity on ctx")
+		require.Equal(t, id, h.stateMover.lastTransferIdentity.Identity)
 
 		events := h.events.snapshot()
 		require.Less(t, indexOf(events, "stateMover.Import:policy"), indexOf(events, "store.Commit:Running"))
@@ -466,6 +474,149 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		require.False(t, rec.PendingPlatformStateImport)
 		require.False(t, rec.RecoveryRequired)
 	})
+
+	t.Run("Recover isolates StateKindVault failure to TerminalFailed without blocking sibling sandboxes", func(t *testing.T) {
+		t.Parallel()
+		h, badID, _ := seedStartingCheckpoint(t, "sb-rec-vault-bad", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("vault AAD mismatch")
+
+		// Seed a healthy sibling sandbox on the same Pod.
+		goodID := makeIdentity("sb-rec-sibling-good", 1, 1)
+		goodInput := makeEnsureInput(goodID, "ubuntu:22.04")
+		goodSlot, err := h.network.Acquire(context.Background(), fastletnetwork.Owner{
+			SandboxUID:         goodID.SandboxUID,
+			SandboxName:        goodID.Name,
+			SandboxNamespace:   goodID.Namespace,
+			InstanceGeneration: goodID.InstanceGeneration,
+			RuntimeInstanceID:  goodID.RuntimeInstanceID,
+			AssignmentAttempt:  goodID.AssignmentAttempt,
+			ResidualProcess:    runtimecatalog.ResidualProcessFirecracker,
+		})
+		require.NoError(t, err)
+		h.vmm.setVM(goodID, fakeVMRuntime{state: directvm.VMProcessRunning, bootVerified: true, pid: 5151})
+		h.store.seed(directvm.InstanceRecord{
+			Attempt:    directvm.VMRef{Identity: goodID, ContainerID: goodID.RuntimeInstanceID},
+			Config:     goodInput.Sandbox,
+			Phase:      directvm.InstancePhaseRunning,
+			Source:     directvm.ArtifactRef{Ref: "ubuntu:22.04", Digest: "sha256:good"},
+			Prepared:   &directvm.PreparedBoot{Boot: directvm.BootParameters{Kind: directvm.BootKindCold}},
+			Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: goodSlot.ID, IP: goodSlot.IP}},
+			PID:        5151,
+			CreatedAt:  h.now.Unix(),
+		})
+		h.events.reset()
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err, "single-sandbox vault import failure must not fail pod-wide Recover")
+		require.Len(t, recovered, 2)
+
+		byUID := map[string]*runtimecontract.Sandbox{}
+		for _, sb := range recovered {
+			byUID[sb.Config.Identity.SandboxUID] = sb
+		}
+		require.True(t, byUID[goodID.SandboxUID].Observation.VerifiedRunning())
+		require.Equal(t, runtimecontract.ObservationTerminalFailed, byUID[badID.SandboxUID].Observation.State)
+		require.Contains(t, byUID[badID.SandboxUID].Observation.Message, "vault AAD mismatch")
+
+		badRec, ok := h.store.get(badID.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, badRec.Phase)
+		require.True(t, badRec.ResourcesReleased)
+		_, badHasSlot := h.network.Lookup(badID.SandboxUID)
+		require.False(t, badHasSlot, "failed sandbox slot must be released")
+		_, goodHasSlot := h.network.Lookup(goodID.SandboxUID)
+		require.True(t, goodHasSlot, "sibling sandbox slot must stay bound")
+	})
+
+	t.Run("ReconcileSandbox converges StateKindVault failure to TerminalFailed", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-reconcile-vault-bad", true)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("unknown kid")
+
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
+		require.True(t, rec.ResourcesReleased)
+		require.Contains(t, rec.FailureMessage, "unknown kid")
+	})
+
+	t.Run("Recover keeps healthy VM fenced on transient Egress error and ReconcileSandbox recovers when Egress returns", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-rec-vault-transient", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = fmt.Errorf("dial tcp 127.0.0.1:18080: %w", syscall.ECONNREFUSED)
+
+		recovered, err := h.coord.Recover(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+
+		// Healthy VM must NOT be torn down on transient connection refused; it stays fenced for retry.
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec.Phase)
+		require.True(t, rec.RecoveryRequired)
+		require.True(t, rec.PendingPlatformStateImport)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// A still-transient error during ReconcileSandbox also keeps the VM alive.
+		err = h.coord.ReconcileSandbox(context.Background(), id)
+		require.Error(t, err)
+		require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+
+		// Once Egress finishes binding its loopback port, ReconcileSandbox completes import and adopts Running.
+		h.stateMover.importErr = nil
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		rec, ok = h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
+		require.False(t, rec.RecoveryRequired)
+		require.False(t, rec.PendingPlatformStateImport)
+	})
+
+	t.Run("Recover respects IsTransient interface for HTTP 503 vs HTTP 409", func(t *testing.T) {
+		t.Parallel()
+		// 503-style IsTransient()=true keeps VM fenced.
+		h503, id503, _ := seedStartingCheckpoint(t, "sb-rec-vault-503", false)
+		h503.stateMover.importErrKind = runtimecontract.StateKindVault
+		h503.stateMover.importErr = stubTransientError{msg: "HTTP 503: vault starting", transient: true}
+
+		_, err := h503.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec503, ok := h503.store.get(id503.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseStarting, rec503.Phase)
+		require.True(t, rec503.RecoveryRequired)
+		require.NotContains(t, h503.events.snapshot(), "vmm.Stop")
+
+		// 409-style IsTransient()=false tears down to TerminalFailed.
+		h409, id409, _ := seedStartingCheckpoint(t, "sb-rec-vault-409", false)
+		h409.stateMover.importErrKind = runtimecontract.StateKindVault
+		h409.stateMover.importErr = stubTransientError{msg: "HTTP 409: unknown kid", transient: false}
+
+		_, err = h409.coord.Recover(context.Background())
+		require.NoError(t, err)
+		rec409, ok := h409.store.get(id409.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseTerminalFailed, rec409.Phase)
+		require.True(t, rec409.ResourcesReleased)
+	})
+
+	t.Run("EnsureSandbox replay rolls back Starting attempt when StateKindVault fails", func(t *testing.T) {
+		t.Parallel()
+		h, id, input := seedStartingCheckpoint(t, "sb-ensure-vault-bad", false)
+		h.stateMover.importErrKind = runtimecontract.StateKindVault
+		h.stateMover.importErr = errors.New("vault tampered")
+
+		_, err := h.coord.EnsureSandbox(context.Background(), input)
+		require.ErrorContains(t, err, "vault tampered")
+		_, exists := h.store.get(id.SandboxUID)
+		require.False(t, exists)
+		_, hasSlot := h.network.Lookup(id.SandboxUID)
+		require.False(t, hasSlot)
+	})
 }
 
 func TestRecoverFencedExitedAttemptReturnsClearedFencesMatchingInspect(t *testing.T) {
@@ -485,7 +636,7 @@ func TestRecoverFencedExitedAttemptReturnsClearedFencesMatchingInspect(t *testin
 	h.store.seed(rec)
 	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "died while fenced"})
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
@@ -557,7 +708,7 @@ func TestRecoverPreservesIntentionalCheckpointPauseUntilDeleteOrReconcile(t *tes
 	// Same-Pod restart recovery must preserve the deliberate checkpoint pause
 	// without calling RecoverCapture or setting RecoveryRequired.
 	h.events.reset()
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -629,7 +780,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 		}
 
 		h.events.reset()
-		recovered, err := h.coord.Recover(ctx, nil)
+		recovered, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -670,7 +821,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 		}
 
 		h.events.reset()
-		recovered, err := h.coord.Recover(ctx, nil)
+		recovered, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -690,7 +841,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 			return true, nil
 		}
 		h.events.reset()
-		repeated, err := h.coord.Recover(ctx, nil)
+		repeated, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, repeated, 1)
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")

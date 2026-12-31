@@ -71,10 +71,12 @@ spec:
 | Field | Required | Default | Meaning |
 | --- | ---: | --- | --- |
 | `infraComponents[].name` | Yes | — | Unique DNS label and immutable routing key |
-| `artifact.source.image.reference` | One source | — | OCI image or index pinned by `@sha256:` |
-| `artifact.source.archive.url` | One source | — | Absolute HTTPS URL for a gzip-compressed tar archive |
+| `infraComponents[].delivery` | No | guest (`oci`/`archive`) | Optional `host-process` mode for Pod-local processes probed on `127.0.0.1:<endpoint.port>` without guest delivery |
+| `artifact` | For guest delivery | — | Required for `oci`/`archive` guest delivery; omitted when `delivery: host-process` |
+| `artifact.source.image.reference` | One source | — | OCI image or index pinned by `@sha256:` (guest delivery) |
+| `artifact.source.archive.url` | One source | — | Absolute HTTPS URL for a gzip-compressed tar archive (guest delivery) |
 | `artifact.source.archive.sha256` | With archive | — | Lowercase SHA-256 of the complete archive |
-| `artifact.mappings[]` | Yes | — | One to 64 file or directory mappings |
+| `artifact.mappings[]` | With `artifact` | — | One to 64 file or directory mappings |
 | `artifact.mappings[].sourcePath` | Yes | — | Clean absolute path under the verified artifact root |
 | `artifact.mappings[].targetPath` | Yes | — | Final path under `/.fast/components/<name>/` |
 | `process.command[]` | Yes | — | Non-empty argv executed without a shell |
@@ -124,7 +126,7 @@ protocol; the calling SDK remains responsible for that protocol.
 
 ## Artifact sources
 
-Exactly one artifact source is required.
+For guest-delivered components (default `delivery`), `artifact` is required and must declare exactly one source (`image` or `archive`) plus `mappings`. When `delivery: host-process` is set (for example a Pod-local `egress` sidecar container declared in `fastletTemplate`), `artifact` is omitted: the process runs in the Fastlet Pod rather than inside the guest, is excluded from `sandbox-init`, and is probed by Fastlet on Pod loopback (`127.0.0.1:<endpoint.port>`).
 
 ### OCI image
 

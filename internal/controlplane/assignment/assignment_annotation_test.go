@@ -235,3 +235,52 @@ func TestAssignmentSwitchCannotCrossConcurrentDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, *got)
 }
+
+type getCountingClient struct {
+	client.Client
+	gets int
+}
+
+func (c *getCountingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets++
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestAssignmentPatchHelpersAvoidPostPatchGet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "sandbox-a",
+			Namespace:   "default",
+			UID:         types.UID("uid-a"),
+			Annotations: map[string]string{"keep": "true"},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a"},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sandbox).Build()
+	counting := &getCountingClient{Client: base}
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-a"}
+	first := testAssignmentEnvelope()
+
+	initialized, won, err := InitializeAssignmentAnnotationWithMetadata(context.Background(), counting, key, first, map[string]string{"extra": "1"})
+	require.NoError(t, err)
+	require.True(t, won)
+	require.Equal(t, 1, counting.gets)
+	require.Equal(t, "1", initialized.Annotations["extra"])
+	gotEnv, err := AssignmentFromAnnotation(initialized)
+	require.NoError(t, err)
+	require.Equal(t, first, *gotEnv)
+
+	projected, err := ProjectAssignmentToStatus(context.Background(), counting, key)
+	require.NoError(t, err)
+	require.Equal(t, 2, counting.gets)
+	require.Equal(t, first.StatusPlacement(), projected.Status.Placement)
+
+	removed, didRemove, err := RemoveAssignmentAnnotation(context.Background(), counting, key, first)
+	require.NoError(t, err)
+	require.True(t, didRemove)
+	require.Equal(t, 3, counting.gets)
+	require.Empty(t, removed.Annotations[AnnotationAssignment])
+	require.Equal(t, "true", removed.Annotations["keep"])
+}

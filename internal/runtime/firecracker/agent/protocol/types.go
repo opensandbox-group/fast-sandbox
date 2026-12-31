@@ -12,6 +12,10 @@ import "time"
 
 const ProtocolVersionV1 = "v1"
 
+// DrainMarkerFileName is written in the shared runtime socket directory during
+// preStop so Fastlets fence new unpinned creates before sockets close.
+const DrainMarkerFileName = "draining"
+
 // RPC routes.
 const (
 	RoutePinImage       = "/v1/pin-image"

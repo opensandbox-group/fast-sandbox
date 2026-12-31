@@ -84,6 +84,18 @@ func TestSandboxCRDValidation(t *testing.T) {
 					},
 					wantErr: []string{"envs", "name", "Required"},
 				},
+				{
+					name:        "invalid pausedRetention mode",
+					sandboxName: "test-paused-retention-invalid-mode",
+					spec: map[string]any{
+						"image":   "nginx:alpine",
+						"poolRef": "test-pool",
+						"pausedRetention": map[string]any{
+							"mode": "Forever",
+						},
+					},
+					wantErr: []string{"pausedRetention", "Unsupported value"},
+				},
 			}
 
 			for _, tc := range cases {

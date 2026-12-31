@@ -44,8 +44,10 @@ Fast Sandbox documentation is organized by reader intent:
 - [Component file logging and rotation](guides/component-logging.md)
 - [Performance](guides/performance.md)
 - [Testing](guides/testing.md)
+- [Firecracker integration environment](guides/firecracker-integration-env.md)
 - [Firecracker runtime E2E](guides/firecracker-runtime-e2e.md)
 - [Firecracker full-chain E2E](guides/firecracker-chain-e2e.md)
+- [Snapshot CPU compatibility](guides/snapshot-cpu-compatibility.md)
 - [fsb-vm CLI user guide](guides/fsb-vm-user-guide.en.md)
 - [fsb-vm 命令行使用指南](guides/fsb-vm-user-guide.md)
 
@@ -67,6 +69,12 @@ implementation. Pages for planned changes identify their implementation status.
   — implemented from [Issue #115](https://github.com/opensandbox-group/fast-sandbox/issues/115)
 - [SandboxPool scaling and rolling upgrades](design/sandboxpool-scaling-and-rolling-upgrades.md)
   — ResourceAware scaling, mixed admission, and rollout rules
+- [ADR: fsb-vm CLI](design/adr-fsb-vm-cli.en.md)
+  — standalone OCI/OverlayBD VM lifecycle CLI architecture
+- [ADR: fsb-vm CLI (中文)](design/adr-fsb-vm-cli.md)
+  — Chinese companion ADR for `fsb-vm`
+- [fsb-vm CLI glossary (中文)](design/fsb-vm-cli-glossary.md)
+  — domain terminology for `fsb-vm`
 
 ## Documentation policy
 

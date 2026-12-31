@@ -14,22 +14,6 @@ import (
 	"fast-sandbox/internal/guestnetwork"
 )
 
-func TestGuestVMIP(t *testing.T) {
-	slot := &Slot{IP: "10.17.0.2", PrivateCIDR: "10.17.0.0/16"}
-	guest, err := GuestVMIP(slot)
-	require.NoError(t, err)
-	require.Equal(t, "10.17.0.3", guest)
-
-	_, err = GuestVMIP(&Slot{IP: "not-an-ip", PrivateCIDR: "10.17.0.0/16"})
-	require.Error(t, err)
-	_, err = GuestVMIP(&Slot{IP: "192.168.1.5", PrivateCIDR: "10.17.0.0/16"})
-	require.Error(t, err)
-	_, err = GuestVMIP(&Slot{IP: "10.17.0.7", PrivateCIDR: "10.17.0.0/29"})
-	require.Error(t, err)
-	_, err = GuestVMIP(nil)
-	require.Error(t, err)
-}
-
 // guestVMSlotForTest returns a slot exercising the guest-VM netns data plane.
 func guestVMSlotForTest(root string) *Slot {
 	return &Slot{
@@ -88,7 +72,7 @@ func TestGuestVMNetNSDriverPrepare(t *testing.T) {
 	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1")
 	require.NotContains(t, joined, "net.ipv4.conf.all.proxy_arp=1")
 	// Best-effort ARP retransmit tuning is combined into one call.
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100")
+	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=15 net.ipv4.neigh.vmtap0.mcast_solicit=20 net.ipv4.neigh.eth0.retrans_time_ms=100")
 	// The filter rules (OUTPUT + FORWARD) accept the gateway, reject siblings,
 	// accept guest egress/ingress, and accept established connections — without
 	// redundant -C probes on a fresh namespace.
@@ -319,7 +303,7 @@ func TestGuestNATBatchPrepareAndReplay(t *testing.T) {
 		"ip -batch -",
 		"ip -n ns-2 -batch -",
 		"ip netns exec ns-2 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1",
-		"ip netns exec ns-2 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100",
+		"ip netns exec ns-2 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=15 net.ipv4.neigh.vmtap0.mcast_solicit=20 net.ipv4.neigh.eth0.retrans_time_ms=100",
 		"ip netns exec ns-2 iptables-restore --noflush",
 	}, runner.commands)
 }

@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -53,177 +52,42 @@ type failingDeleteActionCaller struct {
 	deleteCalls atomic.Int32
 }
 
-type legacyOnlyActionCaller struct {
+type noopActionCaller struct {
 	statusCalls atomic.Int32
 	invokeCalls atomic.Int32
 }
 
-func (c *legacyOnlyActionCaller) Status(_ context.Context, _ int32, _ string) (actionapi.HandlerStatus, error) {
+func (c *noopActionCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
 	c.statusCalls.Add(1)
-	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "legacy-egress"}, nil
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "egress-1"}, nil
 }
 
-func (c *legacyOnlyActionCaller) Invoke(_ context.Context, _ int32, _ actionapi.Request) error {
+func (c *noopActionCaller) Invoke(_ context.Context, _ int32, _ actionapi.Request) error {
 	c.invokeCalls.Add(1)
 	return nil
 }
 
-func (*legacyOnlyActionCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (*noopActionCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return http.StatusNotFound, nil, nil
-}
-
-type strictDeleteActionCaller struct {
-	mu              sync.Mutex
-	owner           actionapi.Owner
-	ownerSet        bool
-	retired         bool
-	failRemove      bool
-	failRead        bool
-	removeCalls     int
-	lostRemoveReply bool
-	lastRemove      actionapi.Request
-}
-
-type blockingStrictDeleteActionCaller struct {
-	*strictDeleteActionCaller
-	removeEntered    chan struct{}
-	removeRelease    <-chan struct{}
-	removeStarted    chan struct{}
-	removeStartOnce  sync.Once
-	ownerReadEntered chan struct{}
-	ownerReadRelease <-chan struct{}
-}
-
-type gatedDeleteBootRuntime struct {
-	*asyncBootRuntime
-	deliveryCalls   atomic.Int32
-	deliveryEntered chan struct{}
-	deliveryRelease <-chan struct{}
-}
-
-func (r *gatedDeleteBootRuntime) DeliverImage(context.Context, string) (ImageDeliveryStatus, error) {
-	// Create polls synchronously before parking; only gate the later worker.
-	if r.deliveryCalls.Add(1) == 1 {
-		return ImageDelivering, nil
-	}
-	select {
-	case r.deliveryEntered <- struct{}{}:
-	default:
-	}
-	<-r.deliveryRelease
-	return ImageDelivering, nil
-}
-
-func (c *blockingStrictDeleteActionCaller) Invoke(ctx context.Context, port int32, request actionapi.Request) error {
-	if request.Operation == actionapi.OperationRemoveBinding {
-		c.removeStartOnce.Do(func() { close(c.removeStarted) })
-		select {
-		case c.removeEntered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-c.removeRelease:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return c.strictDeleteActionCaller.Invoke(ctx, port, request)
-}
-
-func (c *blockingStrictDeleteActionCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (int, []byte, error) {
-	status, response, err := c.strictDeleteActionCaller.Relay(ctx, port, apiVersion, owner, method, path, body)
-	if method == http.MethodGet {
-		select {
-		case <-c.removeStarted:
-		default:
-			return status, response, err
-		}
-		select {
-		case c.ownerReadEntered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-c.ownerReadRelease:
-		case <-ctx.Done():
-			return 0, nil, ctx.Err()
-		}
-	}
-	return status, response, err
 }
 
 type recoveryAdmissionRuntime struct {
 	*admissionRuntime
-	recoverFn func(context.Context, []*runtimecontract.Sandbox, runtimecontract.RetireOwner) error
+	recoverFn func(context.Context, []*runtimecontract.Sandbox) error
 }
 
-func (r *recoveryAdmissionRuntime) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r *recoveryAdmissionRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	managed, err := r.admissionRuntime.ListSandboxes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if r.recoverFn != nil {
-		if err := r.recoverFn(ctx, managed, retireOwner); err != nil {
+		if err := r.recoverFn(ctx, managed); err != nil {
 			return nil, err
 		}
 		return r.admissionRuntime.ListSandboxes(ctx)
 	}
 	return managed, nil
-}
-
-func (c *strictDeleteActionCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-v2", OwnerStatus: true}, nil
-}
-
-func (c *strictDeleteActionCaller) Invoke(_ context.Context, _ int32, request actionapi.Request) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	switch request.Operation {
-	case actionapi.OperationSetBinding:
-		if request.Owner == nil {
-			return errors.New("Actions v2 SET omitted owner")
-		}
-		c.owner, c.ownerSet = *request.Owner, true
-	case actionapi.OperationRemoveBinding:
-		c.removeCalls++
-		c.lastRemove = request
-		if c.failRemove {
-			return errors.New("injected strict REMOVE timeout")
-		}
-		c.retired = true
-		c.owner, c.ownerSet = *request.Owner, true
-		if c.lostRemoveReply {
-			return errors.New("injected lost REMOVE response")
-		}
-	}
-	return nil
-}
-
-func (c *strictDeleteActionCaller) Relay(_ context.Context, _ int32, apiVersion string, owner actionapi.Owner, method, path string, _ []byte) (int, []byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.failRead {
-		return 0, nil, errors.New("injected owner read failure")
-	}
-	if apiVersion != actionapi.APIVersionV2 || method != http.MethodGet || path != "/_fastlet/v2/owners/"+owner.SandboxUID || c.ownerSet && c.owner.SandboxUID == owner.SandboxUID && c.owner != owner {
-		return http.StatusConflict, nil, nil
-	}
-	state := actionapi.OwnerStateCurrent
-	if !c.ownerSet || c.owner.SandboxUID != owner.SandboxUID {
-		state = actionapi.OwnerStateAbsent
-	} else if c.retired {
-		state = actionapi.OwnerStateRetired
-	}
-	body, err := json.Marshal(actionapi.OwnerObservation{State: state, Owner: owner})
-	return http.StatusOK, body, err
-}
-
-func actionOwnerForTest(attachment fastletaction.Attachment) actionapi.Owner {
-	return actionapi.Owner{
-		SandboxUID: attachment.SandboxUID, FastletPodUID: attachment.FastletPodUID,
-		RuntimeInstanceID: attachment.RuntimeInstanceID, InstanceGeneration: attachment.InstanceGeneration,
-		AssignmentAttempt: attachment.AssignmentAttempt, RouteGeneration: attachment.RouteGeneration,
-		AttachmentID: attachment.ID,
-	}
 }
 
 type restartAwareActionCaller struct {
@@ -232,10 +96,10 @@ type restartAwareActionCaller struct {
 	block    <-chan struct{}
 }
 
-func (c *restartAwareActionCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
+func (c *restartAwareActionCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: c.instance, OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: c.instance}, nil
 }
 
 func (c *restartAwareActionCaller) Invoke(ctx context.Context, _ int32, _ actionapi.Request) error {
@@ -265,13 +129,13 @@ func (c *restartAwareActionCaller) setInvokeBlock(block <-chan struct{}) {
 	c.mu.Unlock()
 }
 
-func (c *restartAwareActionCaller) Relay(ctx context.Context, _ int32, _ string, _ actionapi.Owner, _, _ string, _ []byte) (int, []byte, error) {
+func (c *restartAwareActionCaller) Relay(ctx context.Context, _ int32, _, _, _ string, _ []byte) (int, []byte, error) {
 	c.Invoke(ctx, 0, actionapi.Request{})
 	return http.StatusOK, nil, nil
 }
 
-func (*failingDeleteActionCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-a", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+func (*failingDeleteActionCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "handler-a"}, nil
 }
 
 func (c *failingDeleteActionCaller) Invoke(_ context.Context, _ int32, request actionapi.Request) error {
@@ -282,7 +146,7 @@ func (c *failingDeleteActionCaller) Invoke(_ context.Context, _ int32, request a
 	return nil
 }
 
-func (c *failingDeleteActionCaller) Relay(ctx context.Context, _ int32, _ string, _ actionapi.Owner, _, _ string, _ []byte) (int, []byte, error) {
+func (c *failingDeleteActionCaller) Relay(ctx context.Context, _ int32, _, _, _ string, _ []byte) (int, []byte, error) {
 	return http.StatusOK, nil, nil
 }
 
@@ -410,7 +274,10 @@ func (r *admissionRuntime) InspectSandbox(_ context.Context, identity fastletapi
 	return sandboxFromTestMetadata(&copy), nil
 }
 
-func (r *admissionRuntime) DeleteSandbox(_ context.Context, identity fastletapi.SandboxIdentity) error {
+func (r *admissionRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	r.deleteCalls++
 	entered, block := r.deleteEntered, r.deleteBlock
@@ -461,7 +328,7 @@ func (r *admissionRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontrac
 	return result, nil
 }
 
-func (r *admissionRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r *admissionRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	return r.ListSandboxes(ctx)
 }
 
@@ -703,7 +570,7 @@ func TestCreateAdmissionUsesLastSlotWithTerminalRecords(t *testing.T) {
 	for uid, phase := range map[string]string{
 		"sandbox-creating":       sandboxStateCreating,
 		"sandbox-running":        sandboxStateRunning,
-		"sandbox-deleting":       sandboxStateDeleting,
+		"sandbox-terminating":    sandboxStateTerminating,
 		"sandbox-create-failed":  sandboxStateCreateFailed,
 		"sandbox-runtime-failed": sandboxStateRuntimeFailed,
 	} {
@@ -999,8 +866,38 @@ func TestEnsureFailureReleasesCapacity(t *testing.T) {
 	require.Equal(t, 1, admission.Running)
 }
 
-func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
+func TestCanceledCreateCleansRuntimeBeforeNextAttempt(t *testing.T) {
 	runtime := newAdmissionRuntime()
+	runtime.ensureError = context.Canceled
+	manager := newAdmissionManager(t, runtime, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	response, err := manager.CreateSandbox(ctx, ensureRequest("sandbox-a", 1, 1))
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+	require.Zero(t, response.Admission.Used)
+
+	runtime.ensureError = nil
+	response, err = manager.CreateSandbox(t.Context(), ensureRequest("sandbox-a", 1, 2))
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
+}
+
+type fencedCleanupRuntime struct {
+	*admissionRuntime
+	deletes []fastletapi.SandboxIdentity
+}
+
+func (r *fencedCleanupRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return errors.New("cleanup context has no deadline")
+	}
+	r.deletes = append(r.deletes, identity)
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
+}
+
+func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
+	runtime := &fencedCleanupRuntime{admissionRuntime: newAdmissionRuntime()}
 	runtime.ensureError = errors.New("create failed")
 	runtime.deleteError = errors.New("containerd task still exiting")
 	manager := newAdmissionManager(t, runtime, 1)
@@ -1018,12 +915,30 @@ func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
 	runtime.ensureError = nil
 	runtime.deleteError = nil
 	runtime.mu.Unlock()
-	response, err = manager.CreateSandbox(context.Background(), request)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	response, err = manager.CreateSandbox(ctx, request)
+	require.ErrorIs(t, err, context.Canceled)
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	require.NotNil(t, response)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+	require.Equal(t, 1, response.Admission.Capacity)
+	require.Zero(t, response.Admission.Used)
+	require.NotNil(t, response.Error)
+	require.Contains(t, response.Error.Message, context.Canceled.Error())
+	require.Empty(t, manager.GetSandboxStatuses(t.Context()))
+	ensureCalls, deleteCalls := runtime.counts()
+	require.Equal(t, 1, ensureCalls, "a canceled retry can clean up but must not create a Sandbox")
+	require.Equal(t, 2, deleteCalls)
+	require.Equal(t, []fastletapi.SandboxIdentity{request.Identity, request.Identity}, runtime.deletes)
+
+	response, err = manager.CreateSandbox(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
 	require.Equal(t, fastletapi.RuntimeStateReady, response.Sandbox.Runtime.State)
 	require.Equal(t, fastletapi.DataPlaneStateReady, response.Sandbox.DataPlane.State)
-	ensureCalls, deleteCalls := runtime.counts()
+	ensureCalls, deleteCalls = runtime.counts()
 	require.Equal(t, 2, ensureCalls)
 	require.Equal(t, 2, deleteCalls)
 }
@@ -1083,271 +998,6 @@ func TestActionDeleteFailureDoesNotBlockRuntimeDeletion(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-func TestActionsV2DeleteKeepsRuntimeUntilExactRemoveAcknowledged(t *testing.T) {
-	runtime := newAdmissionRuntime()
-	caller := &strictDeleteActionCaller{failRemove: true}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
-	})
-	require.NoError(t, err)
-	identity := fastletapi.SandboxIdentity{
-		SandboxUID: "uid-v2", Namespace: "default", Name: "sandbox-v2", FastletPodUID: "pod-uid-a",
-		InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-v2",
-	}
-	metadata := &SandboxMetadata{
-		Config: fastletapi.RuntimeSandboxConfig{Identity: identity, ActionsAPIVersion: actionapi.APIVersionV2, Desired: fastletapi.SandboxDesiredSpec{
-			Image: "alpine:latest",
-		}},
-		Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{
-			IP: "172.30.0.2", Gateway: "172.30.0.1", PrivateCIDR: "172.30.0.0/24", HostVeth: "host-v2",
-		}},
-		Phase: sandboxStateRunning, AppliedGeneration: 1,
-	}
-	manager.sandboxes[identity.SandboxUID] = metadata
-	_, _, err = actionManager.Reconcile(context.Background(), actionAttachment(metadata), 1, []fastletaction.DesiredInput{{Handler: "egress", Input: `{}`}})
-	require.NoError(t, err)
-
-	request := &fastletapi.DeleteSandboxRequest{Identity: identity}
-	_, err = manager.DeleteSandboxContext(context.Background(), request)
-	require.Error(t, err)
-	require.ErrorContains(t, err, "strict REMOVE_BINDING remains pending")
-	_, deleteCalls := runtime.counts()
-	require.Zero(t, deleteCalls, "unknown strict REMOVE outcome must block runtime teardown")
-	require.Equal(t, sandboxStateTerminating, manager.sandboxes[identity.SandboxUID].Phase)
-
-	caller.mu.Lock()
-	caller.failRemove = false
-	caller.mu.Unlock()
-	_, err = manager.DeleteSandboxContext(context.Background(), request)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		_, deleteCalls = runtime.counts()
-		return deleteCalls == 1
-	}, time.Second, 10*time.Millisecond, "runtime teardown starts only after exact-owner REMOVE ACK")
-}
-
-func TestActionsV2ColdCreateDeleteWaitsForRetirementAndCanRetry(t *testing.T) {
-	runtime := newAsyncBootRuntime(ImageDelivering)
-	caller := &strictDeleteActionCaller{failRemove: true}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
-	})
-	require.NoError(t, err)
-	request := ensureRequest("cold-v2-delete", 1, 1)
-	request.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: `{}`}}
-	created, err := manager.CreateSandbox(context.Background(), request)
-	require.NoError(t, err)
-	require.Equal(t, fastletapi.RuntimeStateCreating, created.Sandbox.Runtime.State)
-
-	manager.mu.RLock()
-	metadata := manager.sandboxes[request.Identity.SandboxUID]
-	manager.mu.RUnlock()
-	attachment := actionAttachment(metadata)
-	caller.mu.Lock()
-	caller.owner, caller.ownerSet = actionOwnerForTest(attachment), true
-	caller.mu.Unlock()
-
-	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-	require.ErrorContains(t, err, "strict REMOVE_BINDING remains pending")
-	require.Eventually(t, func() bool {
-		manager.mu.RLock()
-		defer manager.mu.RUnlock()
-		return manager.sandboxes[request.Identity.SandboxUID] == metadata && metadata.Phase == sandboxStateDeleteFailed && !manager.createDeletePending[request.Identity.SandboxUID]
-	}, time.Second, 10*time.Millisecond, "the canceled image worker must finish before a later delete retry")
-	require.False(t, runtime.MockRuntime.GetDeleteCalled(), "worker cleanup must not bypass failed REMOVE")
-	caller.mu.Lock()
-	require.Equal(t, 1, caller.removeCalls, "the worker only reads back owner state; it must not retry REMOVE")
-	caller.failRemove = false
-	caller.mu.Unlock()
-
-	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-	require.NoError(t, err)
-	require.Eventually(t, runtime.MockRuntime.GetDeleteCalled, time.Second, 10*time.Millisecond, "a later Delete retries retirement then cleans the parked runtime")
-}
-
-func TestActionsV2ColdCreateDeleteQueuesCleanupAfterConcurrentRemoveAck(t *testing.T) {
-	deliveryEntered := make(chan struct{}, 1)
-	deliveryRelease := make(chan struct{})
-	var deliveryReleaseOnce sync.Once
-	releaseDelivery := func() { deliveryReleaseOnce.Do(func() { close(deliveryRelease) }) }
-	defer releaseDelivery()
-	runtime := &gatedDeleteBootRuntime{
-		asyncBootRuntime: newAsyncBootRuntime(ImageDelivering),
-		deliveryEntered:  deliveryEntered, deliveryRelease: deliveryRelease,
-	}
-	baseCaller := &strictDeleteActionCaller{}
-	removeRelease := make(chan struct{})
-	ownerReadRelease := make(chan struct{})
-	var removeReleaseOnce, ownerReadReleaseOnce sync.Once
-	releaseRemove := func() { removeReleaseOnce.Do(func() { close(removeRelease) }) }
-	releaseOwnerRead := func() { ownerReadReleaseOnce.Do(func() { close(ownerReadRelease) }) }
-	defer releaseRemove()
-	defer releaseOwnerRead()
-	caller := &blockingStrictDeleteActionCaller{
-		strictDeleteActionCaller: baseCaller,
-		removeEntered:            make(chan struct{}, 1), removeRelease: removeRelease, removeStarted: make(chan struct{}),
-		ownerReadEntered: make(chan struct{}, 1), ownerReadRelease: ownerReadRelease,
-	}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
-	})
-	require.NoError(t, err)
-	request := ensureRequest("cold-v2-delete-race", 1, 1)
-	request.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: `{}`}}
-	created, err := manager.CreateSandbox(context.Background(), request)
-	require.NoError(t, err)
-	require.Equal(t, fastletapi.RuntimeStateCreating, created.Sandbox.Runtime.State)
-	select {
-	case <-deliveryEntered:
-	case <-time.After(time.Second):
-		t.Fatal("cold create image worker did not enter delivery")
-	}
-
-	manager.mu.RLock()
-	metadata := manager.sandboxes[request.Identity.SandboxUID]
-	manager.mu.RUnlock()
-	baseCaller.mu.Lock()
-	baseCaller.owner, baseCaller.ownerSet = actionOwnerForTest(actionAttachment(metadata)), true
-	baseCaller.mu.Unlock()
-	deleteDone := make(chan error, 1)
-	go func() {
-		_, deleteErr := manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-		deleteDone <- deleteErr
-	}()
-	select {
-	case <-caller.removeEntered:
-	case deleteErr := <-deleteDone:
-		t.Fatalf("Delete returned before strict REMOVE entered the Handler: %v", deleteErr)
-	case <-time.After(time.Second):
-		t.Fatal("strict REMOVE did not reach the Handler")
-	}
-	releaseDelivery()
-	select {
-	case <-caller.ownerReadEntered:
-	case <-time.After(time.Second):
-		t.Fatal("worker cleanup did not read back the owner while REMOVE was pending")
-	}
-	require.False(t, runtime.MockRuntime.GetDeleteCalled())
-
-	releaseRemove()
-	require.NoError(t, <-deleteDone)
-	require.Eventually(t, func() bool {
-		manager.mu.RLock()
-		defer manager.mu.RUnlock()
-		return manager.deleteRetryRequested[request.Identity.SandboxUID] == metadata
-	}, time.Second, 10*time.Millisecond, "an ACK arriving during the worker's stale read-back must queue a retry")
-	releaseOwnerRead()
-	require.Eventually(t, runtime.MockRuntime.GetDeleteCalled, time.Second, 10*time.Millisecond,
-		"the queued cleanup must re-read retirement and delete the parked runtime")
-}
-
-func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
-	identity := fastletapi.SandboxIdentity{
-		SandboxUID: "recover-v2", Namespace: "default", Name: "recover-v2", FastletPodUID: "pod-uid-a",
-		InstanceGeneration: 3, RuntimeInstanceID: "runtime-recover-v2", AssignmentAttempt: 2, RouteGeneration: 4,
-	}
-	metadata := &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{
-		Identity: identity, ActionsAPIVersion: actionapi.APIVersionV2,
-		Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
-	}, Phase: "running"}
-	baseRuntime := newAdmissionRuntime()
-	baseRuntime.managed = []*SandboxMetadata{metadata}
-	runtime := &recoveryAdmissionRuntime{admissionRuntime: baseRuntime}
-	cleanupCalls := 0
-	runtime.recoverFn = func(ctx context.Context, managed []*runtimecontract.Sandbox, retireOwner runtimecontract.RetireOwner) error {
-		require.Len(t, managed, 1)
-		if err := retireOwner(ctx, managed[0]); err != nil {
-			return err
-		}
-		cleanupCalls++
-		baseRuntime.mu.Lock()
-		baseRuntime.managed = nil
-		baseRuntime.mu.Unlock()
-		return nil
-	}
-	caller := &strictDeleteActionCaller{failRemove: true}
-	attachment := actionAttachment(metadata)
-	caller.owner, caller.ownerSet = actionOwnerForTest(attachment), true
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RecoverOnStart: true,
-	})
-	require.NoError(t, err)
-
-	require.ErrorContains(t, manager.Recover(context.Background()), "injected strict REMOVE timeout")
-	require.Zero(t, cleanupCalls, "runtime resource cleanup must wait for exact-owner retirement")
-	require.False(t, manager.Ready())
-	caller.mu.Lock()
-	caller.failRemove = false
-	caller.mu.Unlock()
-	require.NoError(t, manager.Recover(context.Background()), "startup recovery must be retryable after owner retirement succeeds")
-	require.Equal(t, 1, cleanupCalls)
-	require.True(t, manager.Ready())
-}
-
-func TestActionsV2DeleteDoesNotDowngradeMissingOrUnknownRuntimeMode(t *testing.T) {
-	for _, storedVersion := range []string{"", "sandbox.fast.io/actions/v3"} {
-		t.Run(fmt.Sprintf("stored-%q", storedVersion), func(t *testing.T) {
-			runtime := newAdmissionRuntime()
-			caller := &strictDeleteActionCaller{}
-			actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, actionapi.APIVersionV2, caller)
-			require.NoError(t, err)
-			probeCtx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			actionManager.Start(probeCtx)
-			require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
-			require.NoError(t, err)
-			identity := fastletapi.SandboxIdentity{
-				SandboxUID: "uid-unmarked", Namespace: "default", Name: "sandbox-unmarked", FastletPodUID: "pod-uid-a",
-				InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-unmarked",
-			}
-			manager.sandboxes[identity.SandboxUID] = &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{
-				Identity: identity, ActionsAPIVersion: storedVersion, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
-			}, Phase: sandboxStateRunning, AppliedGeneration: 1}
-
-			_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: identity})
-			require.Error(t, err)
-			_, deleteCalls := runtime.counts()
-			require.Zero(t, deleteCalls, "unknown or absent durable mode must not use legacy teardown")
-			caller.mu.Lock()
-			require.Zero(t, caller.removeCalls)
-			caller.mu.Unlock()
-		})
-	}
-}
-
 func TestAtomicCreateRejectsUnavailableNetworkResource(t *testing.T) {
 	available := false
 	runtime := newAdmissionRuntime()
@@ -1361,12 +1011,13 @@ func TestAtomicCreateRejectsUnavailableNetworkResource(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestActionsV2CreateRejectsSnapshotRestoreBeforeRuntimeEffects(t *testing.T) {
+func TestFailedCreateCleanupFencesSameAttachmentRetryWithGenerationFenced(t *testing.T) {
 	runtime := newAdmissionRuntime()
+	runtime.ensureError = errors.New("injected runtime failure")
 	caller := &restartAwareActionCaller{instance: "handler-1"}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+	actionManager, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
 		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
+	}}, caller)
 	require.NoError(t, err)
 	probeCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1376,64 +1027,31 @@ func TestActionsV2CreateRejectsSnapshotRestoreBeforeRuntimeEffects(t *testing.T)
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
-	request := ensureRequest("sandbox-v2-restore", 1, 1)
-	request.Sandbox.Restore = &fastletapi.RestoreSpec{ManifestRef: "s3://bucket/manifest", ArtifactDigest: "sha256:digest"}
 
-	_, err = manager.CreateSandbox(context.Background(), request)
+	req := ensureRequest("resume-fenced", 1, 1)
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: `{}`}}
+	_, err = manager.CreateSandbox(context.Background(), req)
 	require.Error(t, err)
+
+	runtime.mu.Lock()
+	runtime.ensureError = nil
+	runtime.mu.Unlock()
+
+	resp, err := manager.CreateSandbox(context.Background(), req)
+	requireFastletCode(t, err, fastletapi.ErrorGenerationFenced)
+	require.Equal(t, fastletapi.CreateDispositionGenerationFenced, resp.Disposition)
 	var failure *fastletapi.FastletError
 	require.ErrorAs(t, err, &failure)
-	require.Equal(t, fastletapi.ErrorSnapshotUnsupported, failure.Code)
-	ensureCalls, deleteCalls := runtime.counts()
-	require.Zero(t, ensureCalls, "unsupported restore must not reach the runtime")
-	require.Zero(t, deleteCalls)
+	require.False(t, failure.Retryable)
+	ensures, _ := runtime.counts()
+	require.Equal(t, 1, ensures, "terminal attachment retry must fail before EnsureSandbox")
 	admission, _, _ := manager.State()
 	require.Zero(t, admission.Used)
-}
 
-func TestActionsV2HandlerMismatchRejectsCreateBeforeRuntimeEffects(t *testing.T) {
-	runtime := newAdmissionRuntime()
-	caller := &legacyOnlyActionCaller{}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, actionapi.APIVersionV2, caller)
+	next := ensureRequest("resume-fenced", 1, 2)
+	next.ActionBindings = req.ActionBindings
+	_, err = manager.CreateSandbox(context.Background(), next)
 	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, func() bool { return caller.statusCalls.Load() > 0 }, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
-	require.NoError(t, err)
-	response, err := manager.CreateSandbox(context.Background(), ensureRequest("sandbox-v2-mismatch", 1, 1))
-	require.Error(t, err)
-	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
-	var failure *fastletapi.FastletError
-	require.ErrorAs(t, err, &failure)
-	require.Equal(t, fastletapi.ErrorActionUnavailable, failure.Code)
-	ensureCalls, deleteCalls := runtime.counts()
-	require.Zero(t, ensureCalls)
-	require.Zero(t, deleteCalls)
-	require.Zero(t, caller.invokeCalls.Load())
-}
-
-func TestCreatePersistsActionsModeFromRuntimePlanNotCallerRequest(t *testing.T) {
-	runtime := newAdmissionRuntime()
-	caller := &strictDeleteActionCaller{}
-	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-	probeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	actionManager.Start(probeCtx)
-	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
-	})
-	require.NoError(t, err)
-	request := ensureRequest("sandbox-v2-mode", 1, 1)
-	_, err = manager.CreateSandbox(context.Background(), request)
-	require.NoError(t, err)
-	require.Equal(t, actionapi.APIVersionV2, manager.sandboxes[request.Identity.SandboxUID].Config.ActionsAPIVersion)
-	require.Equal(t, actionapi.APIVersionV2, runtime.sandboxes[request.Identity.SandboxUID].Config.ActionsAPIVersion)
 }
 
 func TestDeletedIdentityCannotBeResurrectedByDelayedCreate(t *testing.T) {
@@ -1992,64 +1610,183 @@ func TestDeleteBeforeCreateFencesDelayedAdmission(t *testing.T) {
 	require.Zero(t, admission.Used)
 }
 
-func TestStrictDeleteBeforeCreateSurvivesManagerRestart(t *testing.T) {
-	caller := &strictDeleteActionCaller{failRemove: true}
-	newManager := func() (*SandboxManager, *admissionRuntime) {
-		actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: 18080}}, actionapi.APIVersionV2, caller)
-		require.NoError(t, err)
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		actions.Start(ctx)
-		require.Eventually(t, actions.Ready, time.Second, 10*time.Millisecond)
-		runtime := newAdmissionRuntime()
-		manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
-		require.NoError(t, err)
-		return manager, runtime
-	}
-	manager, _ := newManager()
-	request := ensureRequest("never-created", 1, 1)
-	request.Identity.RouteGeneration = 1
-	_, err := manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-	require.Error(t, err, "absence cannot hide failed retirement")
-	caller.mu.Lock()
-	caller.failRemove, caller.lostRemoveReply = false, true
-	caller.mu.Unlock()
-	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-	require.NoError(t, err, "exact retired read-back resolves a lost REMOVE response")
-	caller.mu.Lock()
-	require.Equal(t, "legacy", caller.lastRemove.Mode)
-	require.Equal(t, actionOwnerForTest(actionAttachment(&SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: request.Identity, ActionsAPIVersion: actionapi.APIVersionV2}})), *caller.lastRemove.Owner)
-	caller.mu.Unlock()
-	restarted, runtime := newManager()
-	stale := request.Identity
-	stale.RuntimeInstanceID = "other-runtime"
-	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: stale})
-	require.Error(t, err, "an absent local entry cannot confirm another owner")
-	caller.mu.Lock()
-	caller.failRead = true
-	caller.mu.Unlock()
-	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-	require.ErrorContains(t, err, "owner read failure")
-	_, err = restarted.CreateSandbox(context.Background(), request)
-	require.ErrorContains(t, err, "owner read failure")
-	ensures, _ := runtime.counts()
-	require.Zero(t, ensures)
-	caller.mu.Lock()
-	caller.failRead = false
-	caller.mu.Unlock()
-	_, err = restarted.CreateSandbox(context.Background(), request)
-	require.ErrorContains(t, err, "retired")
-	ensures, _ = runtime.counts()
-	require.Zero(t, ensures, "reject before starting an orphan runtime")
-	admission, _, _ := restarted.State()
-	require.Zero(t, admission.Used)
-	_, err = restarted.CreateSandbox(context.Background(), ensureRequest("new-uid", 1, 1))
-	require.NoError(t, err, "a retired UID does not prevent a distinct new UID")
-	ensures, _ = runtime.counts()
-	require.Equal(t, 1, ensures)
-}
-
 func (p *admissionRoutePublisher) SuspendRoute(ctx context.Context, route RoutePublication) error {
 	return p.RemoveRoute(ctx, route)
 }
 func (p *admissionRoutePublisher) ResumeRoute(context.Context, RoutePublication) error { return nil }
+
+type cleanupBarrierRuntime struct {
+	*admissionRuntime
+	calls            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (r *cleanupBarrierRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdentity) error {
+	if r.calls.Add(1) == 2 {
+		close(r.entered)
+		<-r.release
+	}
+	return errors.New("cleanup failed")
+}
+
+func TestCreateCleanupRetryYieldsToDelete(t *testing.T) {
+	rt := &cleanupBarrierRuntime{admissionRuntime: newAdmissionRuntime(), entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	defer release()
+	rt.ensureError = errors.New("create failed")
+	mgr := newAdmissionManager(t, rt, 1)
+	req := ensureRequest("sandbox-a", 1, 1)
+	resp, err := mgr.CreateSandbox(t.Context(), req)
+	require.Error(t, err)
+	require.Equal(t, fastletapi.CreateDispositionFailedNeedsCleanup, resp.Disposition)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		finished <- err
+	}()
+	select {
+	case <-rt.entered:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup retry did not reach runtime")
+	}
+	_, err = mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	phase := func() string {
+		mgr.mu.RLock()
+		defer mgr.mu.RUnlock()
+		return mgr.sandboxes[req.Identity.SandboxUID].Phase
+	}
+	require.Eventually(t, func() bool { return phase() == sandboxStateDeleteFailed }, time.Second, time.Millisecond)
+	release()
+	select {
+	case err := <-finished:
+		requireFastletCode(t, err, fastletapi.ErrorConflict)
+	case <-time.After(time.Second):
+		t.Fatal("cleanup retry did not return")
+	}
+	require.Equal(t, sandboxStateDeleteFailed, phase())
+}
+
+func TestCreateSandboxRejectsVolumesBeforeSideEffects(t *testing.T) {
+	rt := newAdmissionRuntime()
+	mgr := newAdmissionManager(t, rt, 1)
+	req := ensureRequest("sandbox-vol", 1, 1)
+	req.Sandbox.Volumes = []fastletapi.SandboxVolumeSpec{{
+		Name:      "workspace",
+		ClaimName: "ws-1",
+		SizeBytes: 64 << 20,
+		Mounts:    []fastletapi.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+	}}
+	resp, err := mgr.CreateSandbox(t.Context(), req)
+	require.Error(t, err)
+	requireFastletCode(t, err, fastletapi.ErrorProfileMismatch)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+	require.Zero(t, rt.ensureCalls)
+	require.Zero(t, resp.Admission.Used)
+}
+
+type blockingDeleteRuntime struct {
+	*admissionRuntime
+	block <-chan struct{}
+}
+
+func (r *blockingDeleteRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if r.block != nil {
+		<-r.block
+	}
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
+}
+
+func TestDeleteSandboxWaitMillisReportsRuntimeReleased(t *testing.T) {
+	t.Run("fast delete completes within WaitMillis and reports RuntimeReleased", func(t *testing.T) {
+		rt := newAdmissionRuntime()
+		mgr := newAdmissionManager(t, rt, 1)
+		req := ensureRequest("sandbox-fast-del", 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		delResp, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{
+			Identity:   req.Identity,
+			WaitMillis: 350,
+		})
+		require.NoError(t, err)
+		require.True(t, delResp.RuntimeReleased)
+		require.Zero(t, delResp.Admission.Used)
+	})
+
+	t.Run("slow delete returns RuntimeReleased=false when WaitMillis expires", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		rt := &blockingDeleteRuntime{admissionRuntime: newAdmissionRuntime(), block: releaseCh}
+		mgr := newAdmissionManager(t, rt, 1)
+		req := ensureRequest("sandbox-slow-del", 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		delResp, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{
+			Identity:   req.Identity,
+			WaitMillis: 25,
+		})
+		require.NoError(t, err)
+		require.False(t, delResp.RuntimeReleased)
+		require.Equal(t, 1, delResp.Admission.Used)
+
+		close(releaseCh)
+		require.Eventually(t, func() bool {
+			_, inspectErr := mgr.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: req.Identity})
+			return inspectErr != nil
+		}, time.Second, 5*time.Millisecond)
+	})
+}
+
+type boundedConcurrencyDeleteRuntime struct {
+	*admissionRuntime
+	inFlight atomic.Int32
+	peak     atomic.Int32
+	delay    time.Duration
+}
+
+func (r *boundedConcurrencyDeleteRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	cur := r.inFlight.Add(1)
+	for {
+		prev := r.peak.Load()
+		if cur <= prev || r.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer r.inFlight.Add(-1)
+	select {
+	case <-time.After(r.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
+}
+
+func TestAsyncDeleteBoundsConcurrencyAndDrainsQueue(t *testing.T) {
+	rt := &boundedConcurrencyDeleteRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		delay:            30 * time.Millisecond,
+	}
+	mgr := newAdmissionManager(t, rt, 6)
+	mgr.maxAsyncDeleteWorkers = 2
+
+	reqs := make([]fastletapi.SandboxIdentity, 6)
+	for i := range reqs {
+		req := ensureRequest(fmt.Sprintf("sb-bounded-%d", i), 1, 1)
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		reqs[i] = req.Identity
+	}
+	for _, identity := range reqs {
+		_, err := mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: identity})
+		require.NoError(t, err)
+	}
+
+	require.Eventually(t, func() bool {
+		admission, _, _ := mgr.State()
+		return admission.Used == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	require.LessOrEqual(t, rt.peak.Load(), int32(2), "asyncDelete worker pool must bound concurrent runtime deletions")
+	require.GreaterOrEqual(t, rt.peak.Load(), int32(2), "asyncDelete worker pool should utilize configured parallelism")
+}

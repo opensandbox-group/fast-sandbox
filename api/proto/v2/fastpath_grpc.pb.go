@@ -19,22 +19,23 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	FastPathService_CreateRootfsSandbox_FullMethodName   = "/fastpath.v2.FastPathService/CreateRootfsSandbox"
-	FastPathService_CreateSandbox_FullMethodName         = "/fastpath.v2.FastPathService/CreateSandbox"
-	FastPathService_DeleteSandbox_FullMethodName         = "/fastpath.v2.FastPathService/DeleteSandbox"
-	FastPathService_UpdateSandbox_FullMethodName         = "/fastpath.v2.FastPathService/UpdateSandbox"
-	FastPathService_ListSandboxes_FullMethodName         = "/fastpath.v2.FastPathService/ListSandboxes"
-	FastPathService_GetSandbox_FullMethodName            = "/fastpath.v2.FastPathService/GetSandbox"
-	FastPathService_GetSandboxDiagnostics_FullMethodName = "/fastpath.v2.FastPathService/GetSandboxDiagnostics"
-	FastPathService_ResolveEndpoint_FullMethodName       = "/fastpath.v2.FastPathService/ResolveEndpoint"
-	FastPathService_GetPool_FullMethodName               = "/fastpath.v2.FastPathService/GetPool"
-	FastPathService_ListPools_FullMethodName             = "/fastpath.v2.FastPathService/ListPools"
-	FastPathService_CreateSandboxSnapshot_FullMethodName = "/fastpath.v2.FastPathService/CreateSandboxSnapshot"
-	FastPathService_GetSandboxSnapshot_FullMethodName    = "/fastpath.v2.FastPathService/GetSandboxSnapshot"
-	FastPathService_DeleteSandboxSnapshot_FullMethodName = "/fastpath.v2.FastPathService/DeleteSandboxSnapshot"
-	FastPathService_PauseSandbox_FullMethodName          = "/fastpath.v2.FastPathService/PauseSandbox"
-	FastPathService_ResumeSandbox_FullMethodName         = "/fastpath.v2.FastPathService/ResumeSandbox"
-	FastPathService_InvokeHandlerAction_FullMethodName   = "/fastpath.v2.FastPathService/InvokeHandlerAction"
+	FastPathService_CreateRootfsSandbox_FullMethodName    = "/fastpath.v2.FastPathService/CreateRootfsSandbox"
+	FastPathService_CreateSandbox_FullMethodName          = "/fastpath.v2.FastPathService/CreateSandbox"
+	FastPathService_DeleteSandbox_FullMethodName          = "/fastpath.v2.FastPathService/DeleteSandbox"
+	FastPathService_UpdateSandbox_FullMethodName          = "/fastpath.v2.FastPathService/UpdateSandbox"
+	FastPathService_ListSandboxes_FullMethodName          = "/fastpath.v2.FastPathService/ListSandboxes"
+	FastPathService_GetSandbox_FullMethodName             = "/fastpath.v2.FastPathService/GetSandbox"
+	FastPathService_GetSandboxDiagnostics_FullMethodName  = "/fastpath.v2.FastPathService/GetSandboxDiagnostics"
+	FastPathService_ResolveEndpoint_FullMethodName        = "/fastpath.v2.FastPathService/ResolveEndpoint"
+	FastPathService_GetPool_FullMethodName                = "/fastpath.v2.FastPathService/GetPool"
+	FastPathService_ListPools_FullMethodName              = "/fastpath.v2.FastPathService/ListPools"
+	FastPathService_CreateSandboxSnapshot_FullMethodName  = "/fastpath.v2.FastPathService/CreateSandboxSnapshot"
+	FastPathService_GetSandboxSnapshot_FullMethodName     = "/fastpath.v2.FastPathService/GetSandboxSnapshot"
+	FastPathService_DeleteSandboxSnapshot_FullMethodName  = "/fastpath.v2.FastPathService/DeleteSandboxSnapshot"
+	FastPathService_DeleteSnapshotManifest_FullMethodName = "/fastpath.v2.FastPathService/DeleteSnapshotManifest"
+	FastPathService_PauseSandbox_FullMethodName           = "/fastpath.v2.FastPathService/PauseSandbox"
+	FastPathService_ResumeSandbox_FullMethodName          = "/fastpath.v2.FastPathService/ResumeSandbox"
+	FastPathService_InvokeHandlerAction_FullMethodName    = "/fastpath.v2.FastPathService/InvokeHandlerAction"
 )
 
 // FastPathServiceClient is the client API for FastPathService service.
@@ -58,6 +59,13 @@ type FastPathServiceClient interface {
 	CreateSandboxSnapshot(ctx context.Context, in *CreateSandboxSnapshotRequest, opts ...grpc.CallOption) (*CreateSandboxSnapshotResponse, error)
 	GetSandboxSnapshot(ctx context.Context, in *GetSandboxSnapshotRequest, opts ...grpc.CallOption) (*GetSandboxSnapshotResponse, error)
 	DeleteSandboxSnapshot(ctx context.Context, in *DeleteSandboxSnapshotRequest, opts ...grpc.CallOption) (*DeleteSandboxSnapshotResponse, error)
+	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
+	// etcd. The call is idempotent (already-deleted remote manifests succeed),
+	// requires manifest_ref to match the Pool's compiled registry allowlist,
+	// and fails closed with FailedPrecondition while any active Sandbox or
+	// in-flight child SandboxSnapshot still depends on manifest_ref.
+	DeleteSnapshotManifest(ctx context.Context, in *DeleteSnapshotManifestRequest, opts ...grpc.CallOption) (*DeleteSnapshotManifestResponse, error)
 	// PauseSandbox checkpoints a Ready Sandbox to the artifact store and
 	// releases its runtime. It returns after the desired state is persisted;
 	// completion (runtime_state PAUSED with the checkpoint durable) is
@@ -219,6 +227,16 @@ func (c *fastPathServiceClient) DeleteSandboxSnapshot(ctx context.Context, in *D
 	return out, nil
 }
 
+func (c *fastPathServiceClient) DeleteSnapshotManifest(ctx context.Context, in *DeleteSnapshotManifestRequest, opts ...grpc.CallOption) (*DeleteSnapshotManifestResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteSnapshotManifestResponse)
+	err := c.cc.Invoke(ctx, FastPathService_DeleteSnapshotManifest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *fastPathServiceClient) PauseSandbox(ctx context.Context, in *PauseSandboxRequest, opts ...grpc.CallOption) (*PauseSandboxResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PauseSandboxResponse)
@@ -270,6 +288,13 @@ type FastPathServiceServer interface {
 	CreateSandboxSnapshot(context.Context, *CreateSandboxSnapshotRequest) (*CreateSandboxSnapshotResponse, error)
 	GetSandboxSnapshot(context.Context, *GetSandboxSnapshotRequest) (*GetSandboxSnapshotResponse, error)
 	DeleteSandboxSnapshot(context.Context, *DeleteSandboxSnapshotRequest) (*DeleteSandboxSnapshotResponse, error)
+	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
+	// etcd. The call is idempotent (already-deleted remote manifests succeed),
+	// requires manifest_ref to match the Pool's compiled registry allowlist,
+	// and fails closed with FailedPrecondition while any active Sandbox or
+	// in-flight child SandboxSnapshot still depends on manifest_ref.
+	DeleteSnapshotManifest(context.Context, *DeleteSnapshotManifestRequest) (*DeleteSnapshotManifestResponse, error)
 	// PauseSandbox checkpoints a Ready Sandbox to the artifact store and
 	// releases its runtime. It returns after the desired state is persisted;
 	// completion (runtime_state PAUSED with the checkpoint durable) is
@@ -339,6 +364,9 @@ func (UnimplementedFastPathServiceServer) GetSandboxSnapshot(context.Context, *G
 }
 func (UnimplementedFastPathServiceServer) DeleteSandboxSnapshot(context.Context, *DeleteSandboxSnapshotRequest) (*DeleteSandboxSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSandboxSnapshot not implemented")
+}
+func (UnimplementedFastPathServiceServer) DeleteSnapshotManifest(context.Context, *DeleteSnapshotManifestRequest) (*DeleteSnapshotManifestResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteSnapshotManifest not implemented")
 }
 func (UnimplementedFastPathServiceServer) PauseSandbox(context.Context, *PauseSandboxRequest) (*PauseSandboxResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PauseSandbox not implemented")
@@ -604,6 +632,24 @@ func _FastPathService_DeleteSandboxSnapshot_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _FastPathService_DeleteSnapshotManifest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteSnapshotManifestRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FastPathServiceServer).DeleteSnapshotManifest(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FastPathService_DeleteSnapshotManifest_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FastPathServiceServer).DeleteSnapshotManifest(ctx, req.(*DeleteSnapshotManifestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _FastPathService_PauseSandbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PauseSandboxRequest)
 	if err := dec(in); err != nil {
@@ -716,6 +762,10 @@ var FastPathService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteSandboxSnapshot",
 			Handler:    _FastPathService_DeleteSandboxSnapshot_Handler,
+		},
+		{
+			MethodName: "DeleteSnapshotManifest",
+			Handler:    _FastPathService_DeleteSnapshotManifest_Handler,
 		},
 		{
 			MethodName: "PauseSandbox",

@@ -48,6 +48,26 @@ func TestEndpointResolverPreservesRoutePathWhenAuthorityIsOverridden(t *testing.
 	require.Equal(t, "http://127.0.0.1:18080/proxy/v2/sandboxes/uid-a/components/execd/command", requestURL.String())
 }
 
+func TestReplaceRouteAuthorityStripsFragment(t *testing.T) {
+	control := &fakeEndpointControl{}
+	resolver := &EndpointResolver{
+		Control:      fragmentEndpointControl{control},
+		ProxyBaseURL: "http://127.0.0.1:18080/proxy",
+	}
+	route, err := resolver.Resolve(context.Background(), SandboxRef{Name: "sandbox-a"}, ComponentTarget("execd"))
+	require.NoError(t, err)
+	require.Empty(t, route.Endpoint.Fragment)
+	require.Equal(t, "http://127.0.0.1:18080/proxy/v2/sandboxes/uid-a/components/execd", route.Endpoint.String())
+}
+
+type fragmentEndpointControl struct{ *fakeEndpointControl }
+
+func (c fragmentEndpointControl) ResolveEndpoint(ctx context.Context, request *fastpathv2.ResolveEndpointRequest, options ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+	response, err := c.fakeEndpointControl.ResolveEndpoint(ctx, request, options...)
+	response.ProxyEndpoint += "#frag%20ment"
+	return response, err
+}
+
 func TestEndpointResolverUsesNonBlockingRawPortResolution(t *testing.T) {
 	control := &fakeEndpointControl{}
 	resolver := &EndpointResolver{Control: control}

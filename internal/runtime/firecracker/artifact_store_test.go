@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1010,6 +1012,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 		mutateDoc     func(doc map[string]any)
 		mutateState   func(home string)
 		restore       *fastletapi.RestoreSpec
+		wantErr       error
 		wantErrSubstr string
 	}{
 		{
@@ -1018,6 +1021,22 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(home, "mnt", snapshotManifestName)))
 			},
 			wantErrSubstr: snapshotManifestName,
+		},
+		{
+			name: "malformed-pci",
+			mutateDoc: func(doc map[string]any) {
+				doc["machine"].(map[string]any)["pciEnabled"] = "true"
+			},
+			wantErrSubstr: "pciEnabled",
+		},
+		{
+			name: "pci-incompatible-vmm",
+			mutateDoc: func(doc map[string]any) {
+				doc["machine"].(map[string]any)["pciEnabled"] = true
+				doc["compatibility"].(map[string]any)["vendor"] = artifacts.VendorAuthenticAMD
+			},
+			wantErr:       ErrIncompatibleArtifact,
+			wantErrSubstr: "incompatible",
 		},
 		{
 			name: "checkpoint-owner-mismatch",
@@ -1098,6 +1117,9 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 
 			_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
 			require.Error(t, err)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
 			require.ErrorContains(t, err, tc.wantErrSubstr)
 			assert.Equal(t, []string{"create", "delete"}, h.fsb.subcommands(), "failed PrepareBoot must roll back via fsb-vm delete")
 			assert.NoDirExists(t, filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID))
@@ -1132,6 +1154,7 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 		name       string
 		rootfsOnly bool
 		checkpoint bool
+		pci        bool
 		wantKind   directvm.BootKind
 		wantVCPUs  int
 		wantMemMiB int64
@@ -1139,18 +1162,29 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 		{name: "full-template", wantKind: directvm.BootKindFull, wantVCPUs: 2, wantMemMiB: 1024},
 		{name: "checkpoint-resume", checkpoint: true, wantKind: directvm.BootKindCheckpoint, wantVCPUs: 2, wantMemMiB: 1024},
 		{name: "rootfs-only-override", rootfsOnly: true, wantKind: directvm.BootKindRootfsOnly, wantVCPUs: 4, wantMemMiB: 2048},
+		{name: "pci-full-template", pci: true, wantKind: directvm.BootKindFull, wantVCPUs: 2, wantMemMiB: 1024},
+		{name: "pci-checkpoint-resume", pci: true, checkpoint: true, wantKind: directvm.BootKindCheckpoint, wantVCPUs: 2, wantMemMiB: 1024},
+		{name: "pci-rootfs-only-override", pci: true, rootfsOnly: true, wantKind: directvm.BootKindRootfsOnly, wantVCPUs: 4, wantMemMiB: 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactStoreTestHarness(t)
 			store := h.newStore()
 			id := artifactTestIdentity("sb-oci-ok", 1, 1)
 
+			cmdline := "pci=off root=/dev/vda rw init=/init"
+			if tc.pci {
+				cmdline = "root=/dev/vda rw init=/init"
+			}
 			var owner *artifacts.CheckpointOwner
 			if tc.checkpoint {
 				owner = &artifacts.CheckpointOwner{SandboxUID: id.SandboxUID, Namespace: id.Namespace}
 			}
 			h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 				doc := testBootManifestDoc(t, tc.rootfsOnly, owner)
+				doc["kernel"].(map[string]any)["cmdline"] = cmdline
+				if tc.pci {
+					doc["machine"].(map[string]any)["pciEnabled"] = true
+				}
 				seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb99", doc, tc.rootfsOnly, map[string][]byte{
 					vaultBundleName: []byte(`{"vault":"ok"}`),
 				})
@@ -1181,6 +1215,12 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 			assert.NotNil(t, prepared.RootfsCutter)
 			assert.Empty(t, prepared.RootfsSource.Ref, "OCI joint attachment must not populate separate RootfsSource")
 
+			assert.Equal(t, cmdline, prepared.Boot.KernelCmdline)
+			if tc.pci {
+				assert.Equal(t, engineMetaBoolTrue, prepared.Boot.EngineMetadata[EngineMetadataPCIEnabled])
+			} else {
+				assert.NotContains(t, prepared.Boot.EngineMetadata, EngineMetadataPCIEnabled)
+			}
 			assert.Equal(t, tc.wantKind, prepared.Boot.Kind)
 			assert.Equal(t, tc.wantVCPUs, prepared.Boot.VCPUCount)
 			assert.Equal(t, tc.wantMemMiB, prepared.Boot.MemoryMiB)
@@ -1837,7 +1877,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 			CreatedAt: time.Now().Unix(),
 		}))
 
-		recovered, err := coord.Recover(context.Background(), nil)
+		recovered, err := coord.Recover(context.Background())
 		require.NoError(t, err)
 		require.Empty(t, recovered)
 		assert.Equal(t, []string{"delete"}, h.fsb.subcommands())
@@ -2768,12 +2808,35 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			cfg.PostPublishPinTTL = 25 * time.Millisecond
 		})
 
-		// 1. OCI PublishedRemotely checkpoint: pin TTL expires .cache-pins and
-		// pin budget, while keeping .publish-task.json (NonLocal=true) intact
-		// until explicit DeleteSnapshotStaging.
 		ociID := artifactTestIdentity("sb-oci-ttl", 1, 1)
 		ociSnapID := "snap-oci-ttl"
 		ociSnapUID := "ckpt-oci-ttl-uid"
+		natID := artifactTestIdentity("sb-nat-ttl", 1, 1)
+		natSnapID := "snap-nat-ttl"
+		natSnapUID := "ckpt-nat-ttl-uid"
+
+		// Seed live paused source sandbox state before PublishCheckpoint arms the
+		// 25ms PostPublishPinTTL orphan-GC timer on natSnapID; otherwise gcRetainedHandle
+		// can fire under -race before state.json exists and delete natStaging.
+		for _, pair := range []struct {
+			id      fastletapi.SandboxIdentity
+			snapUID string
+		}{
+			{id: ociID, snapUID: ociSnapUID},
+			{id: natID, snapUID: natSnapUID},
+		} {
+			sbDir := filepath.Join(h.stateRoot, sandboxStateDir, pair.id.SandboxUID)
+			require.NoError(t, os.MkdirAll(sbDir, 0o750))
+			require.NoError(t, saveState(sbDir, &SandboxState{
+				Config: fastletapi.RuntimeSandboxConfig{Identity: pair.id},
+				Phase:  "running",
+				Direct: &directInstanceEnvelope{PausedForCheckpoint: pair.snapUID},
+			}))
+		}
+
+		// 1. OCI PublishedRemotely checkpoint: pin TTL expires .cache-pins and
+		// pin budget, while keeping .publish-task.json (NonLocal=true) intact
+		// until explicit DeleteSnapshotStaging.
 		ociStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, ociSnapID)
 		require.NoError(t, os.MkdirAll(filepath.Join(ociStaging, ".cache-pins"), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(ociStaging, ".cache-pins", "blob.pin"), []byte("pin"), 0o600))
@@ -2798,10 +2861,9 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		}
 		require.NoError(t, writePublishTaskAtomic(ociStaging, ociRecord))
 
-		// 2. Native non-local checkpoint: no pin TTL timer at all.
-		natID := artifactTestIdentity("sb-nat-ttl", 1, 1)
-		natSnapID := "snap-nat-ttl"
-		natSnapUID := "ckpt-nat-ttl-uid"
+		// 2. Native non-local checkpoint: retainPublishedHandle arms the
+		// PostPublishPinTTL orphan-GC timer, which must preserve the handle
+		// while the source sandbox remains paused.
 		natStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, natSnapID)
 		require.NoError(t, os.MkdirAll(natStaging, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(natStaging, publishedRootfsName), []byte("rootfs"), 0o640))
@@ -2831,24 +2893,6 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			SizeBytes:  1024,
 		})
 		require.NoError(t, err)
-
-		// Seed live paused source sandbox state for both ociID and natID so
-		// PostPublishPinTTL expiry keeps both recovery handles alive.
-		for _, pair := range []struct {
-			id      fastletapi.SandboxIdentity
-			snapUID string
-		}{
-			{id: ociID, snapUID: ociSnapUID},
-			{id: natID, snapUID: natSnapUID},
-		} {
-			sbDir := filepath.Join(h.stateRoot, sandboxStateDir, pair.id.SandboxUID)
-			require.NoError(t, os.MkdirAll(sbDir, 0o750))
-			require.NoError(t, saveState(sbDir, &SandboxState{
-				Config: fastletapi.RuntimeSandboxConfig{Identity: pair.id},
-				Phase:  "running",
-				Direct: &directInstanceEnvelope{PausedForCheckpoint: pair.snapUID},
-			}))
-		}
 
 		// Recover OCI published task to arm its 25ms PostPublishPinTTL timer.
 		_, err = store.RecoverPublishingTasks(context.Background())
@@ -4194,5 +4238,233 @@ func TestArtifactStoreOCIBoundsConcurrentUploads(t *testing.T) {
 		close(releaseFirst)
 		<-firstDone
 		assert.Zero(t, len(store.oci.uploadSem))
+	})
+}
+
+func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
+	t.Run("release_unchecked_bounds_concurrent_fsb_vm_deletes", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		assert.Equal(t, defaultMaxConcurrentDeletes, cap(h.newStore().oci.deleteSem))
+
+		const maxConcurrent = 2
+		const totalDeletes = 6
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var totalCalls atomic.Int32
+		entered := make(chan struct{}, totalDeletes)
+		release := make(chan struct{})
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentDeletes = maxConcurrent
+			cfg.RunFSBVM = func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				totalCalls.Add(1)
+				entered <- struct{}{}
+				<-release
+				return nil, nil
+			}
+		})
+
+		ids := make([]string, totalDeletes)
+		for i := range totalDeletes {
+			ids[i] = fmt.Sprintf("sb-del-bound-%d", i)
+			require.NoError(t, os.MkdirAll(store.oci.sandboxHome(ids[i]), 0o755))
+		}
+
+		errs := make([]error, totalDeletes)
+		var wg sync.WaitGroup
+		for i := range totalDeletes {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = store.oci.releaseUnchecked(context.Background(), ids[idx])
+			}(i)
+		}
+
+		for range maxConcurrent {
+			<-entered
+		}
+		select {
+		case <-entered:
+			t.Fatal("more than MaxConcurrentDeletes entered fsb-vm delete concurrently")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		wg.Wait()
+
+		for i := range totalDeletes {
+			require.NoError(t, errs[i], "delete %d failed", i)
+		}
+		assert.Equal(t, int32(totalDeletes), totalCalls.Load())
+		assert.Equal(t, int32(maxConcurrent), maxInFlight.Load())
+		assert.Zero(t, len(store.oci.deleteSem), "all delete slots must be released")
+	})
+
+	t.Run("release_unchecked_cancels_while_waiting_for_slot", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentDeletes = 1
+			cfg.RunFSBVM = func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(enteredFirst)
+					<-releaseFirst
+				}
+				return nil, nil
+			}
+		})
+		require.NoError(t, os.MkdirAll(store.oci.sandboxHome("sb-del-hold"), 0o755))
+		require.NoError(t, os.MkdirAll(store.oci.sandboxHome("sb-del-wait"), 0o755))
+
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- store.oci.releaseUnchecked(context.Background(), "sb-del-hold")
+		}()
+		<-enteredFirst
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := store.oci.releaseUnchecked(waitCtx, "sb-del-wait")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), calls.Load(), "canceled waiter must not invoke fsb-vm delete")
+
+		require.NoError(t, store.oci.releaseUncheckedRollback(context.Background(), "sb-del-wait"),
+			"create-failure rollback must bypass saturated deleteSem")
+		assert.Equal(t, int32(2), calls.Load())
+
+		close(releaseFirst)
+		require.NoError(t, <-firstDone)
+		assert.Zero(t, len(store.oci.deleteSem))
+
+		// Even with an open slot, skip spawning fsb-vm delete when the remaining
+		// deadline is too short to finish cleanly (avoids mid-flight SIGKILL).
+		tightCtx, tightCancel := context.WithTimeout(context.Background(), minDeleteExecRemaining/2)
+		defer tightCancel()
+		err = store.oci.releaseUnchecked(tightCtx, "sb-del-wait")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(2), calls.Load(), "tight deadline must skip invoking fsb-vm delete")
+		assert.Zero(t, len(store.oci.deleteSem))
+	})
+
+	t.Run("new_fsb_vm_command_pins_gomaxprocs_in_env", func(t *testing.T) {
+		assert.Equal(t, 1, fsbVMMaxProcs(0))
+		assert.Equal(t, 1, fsbVMMaxProcs(1))
+		assert.Equal(t, 2, fsbVMMaxProcs(2))
+		assert.Equal(t, 4, fsbVMMaxProcs(16))
+		assert.Equal(t, 4, fsbVMMaxProcs(168))
+
+		t.Setenv("GOMAXPROCS", "168")
+		cmd := newFSBVMCommand(context.Background(), []string{"delete", "sb-1"})
+		var found []string
+		for _, entry := range cmd.Env {
+			if strings.HasPrefix(entry, "GOMAXPROCS=") {
+				found = append(found, entry)
+			}
+		}
+		assert.Equal(t, []string{"GOMAXPROCS=" + strconv.Itoa(fsbVMMaxProcs(runtime.GOMAXPROCS(0)))}, found)
+	})
+}
+
+func TestNativeCheckpointOwnerValidationAlignedWithOCI(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+
+	const (
+		ckptRef = "native-ckpt-owner"
+		tplRef  = "native-tpl-non-ckpt"
+	)
+	ckptOwner := &artifacts.CheckpointOwner{SandboxUID: "sb-owner", Namespace: "tenant-a"}
+	ckptDoc := testBootManifestDoc(t, false, ckptOwner)
+	_, ckptDigest := seedNativeCacheEntry(t, h.stateRoot, ckptRef, ckptDoc, false, true)
+
+	tplDoc := testBootManifestDoc(t, false, nil)
+	_, tplDigest := seedNativeCacheEntry(t, h.stateRoot, tplRef, tplDoc, false, true)
+
+	t.Run("matching owner resumes cleanly", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		loaded, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.NoError(t, err)
+		assert.True(t, loaded.present)
+		assert.Equal(t, ckptDigest, loaded.digest)
+	})
+
+	t.Run("rejects mismatched SandboxUID", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-other", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects mismatched Namespace", func(t *testing.T) {
+		id := artifactTestIdentity("sb-owner", 2, 1)
+		id.Namespace = "tenant-b"
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/checkpoints/ckpt/manifest.json",
+					ArtifactDigest: ckptDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects booting checkpoint manifest without Desired.Restore", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 1, 1),
+			Desired:  fastletapi.SandboxDesiredSpec{Image: ckptRef},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, ckptRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "belongs to a different sandbox")
+	})
+
+	t.Run("rejects restoring non-checkpoint template manifest", func(t *testing.T) {
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-owner", 2, 1),
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: tplRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    "s3://bucket/templates/tpl/manifest.json",
+					ArtifactDigest: tplDigest,
+				},
+			},
+		}
+		_, err := loadAndValidateNativeManifest(h.stateRoot, tplRef, cfg, true)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorContains(t, err, "not a checkpoint")
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -195,16 +197,175 @@ func (e *SuiteEnv) MustKubeClient(t *testing.T) client.Client {
 
 func DeleteNamespace(ctx context.Context, t *testing.T, kubeClient client.Client, namespace string) {
 	t.Helper()
+	if t.Failed() {
+		DumpNamespaceDiagnostics(ctx, t, kubeClient, namespace)
+	}
 	if strings.TrimSpace(os.Getenv("FAST_SANDBOX_E2E_PRESERVE_NAMESPACE")) == "1" {
 		t.Logf("preserving e2e namespace %s because FAST_SANDBOX_E2E_PRESERVE_NAMESPACE=1", namespace)
 		return
 	}
 
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	ns := &corev1.Namespace{}
 	ns.Name = namespace
-	if err := kubeClient.Delete(ctx, ns); err != nil && !errors.IsNotFound(err) {
+	if err := kubeClient.Delete(deleteCtx, ns); err != nil && !errors.IsNotFound(err) {
 		t.Fatalf("delete namespace %s: %v", namespace, err)
 	}
+}
+
+// DumpNamespaceDiagnostics logs the Pools, Sandboxes, Pods, and recent Events
+// in namespace before teardown removes them.
+func DumpNamespaceDiagnostics(ctx context.Context, t testing.TB, kubeClient client.Client, namespace string) {
+	t.Helper()
+	if kubeClient == nil || namespace == "" {
+		return
+	}
+	// Diagnostics run after a test failure or timeout, so detach from the
+	// caller's possibly expired context.
+	dumpCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+
+	t.Logf("=== namespace diagnostics: %s ===", namespace)
+	dumpPools(dumpCtx, t, kubeClient, namespace)
+	dumpSandboxes(dumpCtx, t, kubeClient, namespace)
+	dumpPods(dumpCtx, t, kubeClient, namespace)
+	dumpEvents(dumpCtx, t, kubeClient, namespace)
+}
+
+func dumpPools(ctx context.Context, t testing.TB, kubeClient client.Client, namespace string) {
+	var pools apiv1alpha2.SandboxPoolList
+	if err := kubeClient.List(ctx, &pools, client.InNamespace(namespace)); err != nil {
+		t.Logf("  pools: list error: %v", err)
+		return
+	}
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		upgrade := ""
+		if pool.Status.Upgrade != nil {
+			upgrade = fmt.Sprintf(" upgrade=%s(outdated=%d,ready=%d/%d)", pool.Status.Upgrade.Phase, pool.Status.Upgrade.Outdated, pool.Status.Upgrade.Ready, pool.Status.Upgrade.Desired)
+		}
+		t.Logf("  pool/%s ready=%d/%d capacity=[%d..%d] conditions=[%s]%s",
+			pool.Name, pool.Status.ReadyPods, pool.Status.CurrentPods,
+			pool.Spec.Capacity.PoolMin, pool.Spec.Capacity.PoolMax,
+			formatMetaConditions(pool.Status.Conditions), upgrade)
+	}
+}
+
+func dumpSandboxes(ctx context.Context, t testing.TB, kubeClient client.Client, namespace string) {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := kubeClient.List(ctx, &sandboxes, client.InNamespace(namespace)); err != nil {
+		t.Logf("  sandboxes: list error: %v", err)
+		return
+	}
+	for i := range sandboxes.Items {
+		sb := &sandboxes.Items[i]
+		t.Logf("  sandbox/%s deleting=%t placement=%s(%s)#%d runtime=%s(%q) conditions=[%s]",
+			sb.Name, sb.DeletionTimestamp != nil,
+			sb.Status.Placement.FastletName, sb.Status.Placement.FastletPodUID, sb.Status.Placement.Attempt,
+			sb.Status.Runtime.State, sb.Status.Runtime.Message,
+			formatMetaConditions(sb.Status.Conditions))
+	}
+}
+
+func dumpPods(ctx context.Context, t testing.TB, kubeClient client.Client, namespace string) {
+	var pods corev1.PodList
+	if err := kubeClient.List(ctx, &pods, client.InNamespace(namespace)); err != nil {
+		t.Logf("  pods: list error: %v", err)
+		return
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		containers := summarizePodContainers(pod.Status.ContainerStatuses)
+		drain := summarizeDrainAnnotations(pod.Annotations)
+		t.Logf("  pod/%s uid=%s phase=%s ready=%t deleting=%t node=%s%s%s",
+			pod.Name, pod.UID, pod.Status.Phase, ready, pod.DeletionTimestamp != nil, pod.Spec.NodeName, drain, containers)
+	}
+}
+
+func dumpEvents(ctx context.Context, t testing.TB, kubeClient client.Client, namespace string) {
+	var events corev1.EventList
+	if err := kubeClient.List(ctx, &events, client.InNamespace(namespace)); err != nil {
+		t.Logf("  events: list error: %v", err)
+		return
+	}
+	sort.Slice(events.Items, func(i, j int) bool {
+		return eventTimestamp(&events.Items[i]).Before(eventTimestamp(&events.Items[j]))
+	})
+	const maxEvents = 30
+	start := max(0, len(events.Items)-maxEvents)
+	for i := start; i < len(events.Items); i++ {
+		ev := &events.Items[i]
+		t.Logf("  event %s %s/%s %s: %s", ev.Type, ev.InvolvedObject.Kind, ev.InvolvedObject.Name, ev.Reason, ev.Message)
+	}
+}
+
+func eventTimestamp(event *corev1.Event) time.Time {
+	switch {
+	case !event.LastTimestamp.IsZero():
+		return event.LastTimestamp.Time
+	case !event.EventTime.IsZero():
+		return event.EventTime.Time
+	default:
+		return event.CreationTimestamp.Time
+	}
+}
+
+func summarizePodContainers(statuses []corev1.ContainerStatus) string {
+	var details []string
+	for _, status := range statuses {
+		switch {
+		case status.State.Waiting != nil:
+			details = append(details, fmt.Sprintf("%s=Waiting(%s:%s)", status.Name, status.State.Waiting.Reason, status.State.Waiting.Message))
+		case status.State.Terminated != nil:
+			details = append(details, fmt.Sprintf("%s=Terminated(%s,exit=%d:%s)", status.Name, status.State.Terminated.Reason, status.State.Terminated.ExitCode, status.State.Terminated.Message))
+		case !status.Ready:
+			details = append(details, fmt.Sprintf("%s=NotReady(restarts=%d)", status.Name, status.RestartCount))
+		}
+	}
+	if len(details) == 0 {
+		return ""
+	}
+	return " containers=[" + strings.Join(details, ", ") + "]"
+}
+
+func summarizeDrainAnnotations(annotations map[string]string) string {
+	if len(annotations) == 0 {
+		return ""
+	}
+	var details []string
+	for _, key := range []string{
+		"fast-sandbox.io/drain-reason",
+		"fast-sandbox.io/drain-id",
+		"fast-sandbox.io/drain-acked-id",
+	} {
+		if value := annotations[key]; value != "" {
+			details = append(details, strings.TrimPrefix(key, "fast-sandbox.io/")+"="+value)
+		}
+	}
+	if len(details) == 0 {
+		return ""
+	}
+	return " drain=[" + strings.Join(details, ",") + "]"
+}
+
+func formatMetaConditions(conditions []metav1.Condition) string {
+	items := make([]string, 0, len(conditions))
+	for _, condition := range conditions {
+		entry := fmt.Sprintf("%s=%s", condition.Type, condition.Status)
+		if condition.Reason != "" || condition.Message != "" {
+			entry += fmt.Sprintf("(%s:%s)", condition.Reason, condition.Message)
+		}
+		items = append(items, entry)
+	}
+	return strings.Join(items, ", ")
 }
 
 func FastletImage() string {

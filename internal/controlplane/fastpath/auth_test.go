@@ -150,6 +150,7 @@ func TestCallerMethodInventoryMatchesService(t *testing.T) {
 		&pb.CreateSandboxRequest{}, &pb.CreateRootfsSandboxRequest{}, &pb.GetSandboxRequest{}, &pb.DeleteRequest{}, &pb.UpdateSandboxRequest{},
 		&pb.ListSandboxesRequest{}, &pb.SandboxDiagnosticsRequest{}, &pb.ResolveEndpointRequest{}, &pb.GetPoolRequest{},
 		&pb.ListPoolsRequest{}, &pb.CreateSandboxSnapshotRequest{}, &pb.GetSandboxSnapshotRequest{}, &pb.DeleteSandboxSnapshotRequest{},
+		&pb.DeleteSnapshotManifestRequest{},
 		&pb.PauseSandboxRequest{}, &pb.ResumeSandboxRequest{}, &pb.InvokeHandlerActionRequest{},
 	}
 	known := map[string]bool{}
@@ -233,7 +234,7 @@ func TestCallerKeyRefreshDiscardsOldIdentityCache(t *testing.T) {
 	old := auth.verifier
 	_, err = auth.current(t.Context())
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { auth.mu.Lock(); defer auth.mu.Unlock(); return !auth.refreshing && auth.verifier != old }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { auth.mu.Lock(); defer auth.mu.Unlock(); return auth.flight == nil && auth.verifier != old }, 2*time.Second, time.Millisecond)
 	_, err = auth.authenticate(ctx)
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 	// After >=15 minutes idle, a healthy refresh completes synchronously instead of failing the first call.

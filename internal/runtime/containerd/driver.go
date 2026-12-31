@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ const (
 	// defaultContainerdSocket is the daemon socket used when the caller does
 	// not pin one explicitly.
 	defaultContainerdSocket = "/run/containerd/containerd.sock"
+	defaultSandboxLogDir    = "/var/log/fast-sandbox"
 )
 
 func newRuntime(profile runtimecatalog.RuntimeProfile) (*BackendRuntime, error) {
@@ -173,7 +175,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 
 	logStarted := time.Now()
 	_, finishLog := startContainerdCreateStage(ctx, string(r.runtimeName), "log")
-	logDir := "/var/log/fast-sandbox"
+	logDir := r.sandboxLogDir()
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		finishLog(err)
 		return nil, fmt.Errorf("failed to create log dir: %w", err)
@@ -218,27 +220,25 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	finishTaskCreate(err)
 	if err != nil {
 		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
-		logFile.Close()
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed task create leaked resources", "err", deleteErr)
-		}
+		rollbackFailedContainerTask(ctx, container, nil)
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("failed to create task: %w", err)
 	}
 	taskCreateDuration := time.Since(taskCreateStarted)
 
 	taskStartStarted := time.Now()
 	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
-	err = task.Start(taskStartContext)
+	err = ctx.Err()
+	if err == nil {
+		err = task.Start(taskStartContext)
+	}
 	finishTaskStart(err)
 	if err != nil {
 		logger.Error(err, "Failed to start containerd task")
-		logFile.Close()
-		if _, deleteErr := task.Delete(ctx, containerd.WithProcessKill); deleteErr != nil {
-			logger.V(2).Info("task cleanup on failed start leaked resources", "err", deleteErr)
-		}
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed start leaked resources", "err", deleteErr)
-		}
+		rollbackFailedContainerTask(ctx, container, task)
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("failed to start task: %w", err)
 	}
 	userProcessStartedAt, userProcessStartSource := userProcessStartAfterTaskStart(infraInstance, time.Now())
@@ -272,8 +272,67 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 		metadata.InfraServices = append([]infra.ServiceEndpoint(nil), infraInstance.Services...)
 	}
 	created = true
+	r.trackSandboxLogFile(containerID, logFile)
 	logger.Info("sandbox created successfully", "pid", task.Pid())
 	return metadata, nil
+}
+
+func (r *BackendRuntime) sandboxLogDir() string {
+	if r.logDir != "" {
+		return r.logDir
+	}
+	return defaultSandboxLogDir
+}
+
+func (r *BackendRuntime) trackSandboxLogFile(containerID string, file *os.File) {
+	if file == nil {
+		return
+	}
+	r.logFilesMu.Lock()
+	if r.logFiles == nil {
+		r.logFiles = make(map[string]*os.File)
+	}
+	prev := r.logFiles[containerID]
+	r.logFiles[containerID] = file
+	r.logFilesMu.Unlock()
+	if prev != nil && prev != file {
+		_ = prev.Close()
+	}
+}
+
+func (r *BackendRuntime) closeAndRemoveSandboxLog(containerID string) error {
+	r.logFilesMu.Lock()
+	file := r.logFiles[containerID]
+	delete(r.logFiles, containerID)
+	r.logFilesMu.Unlock()
+	var closeErr error
+	if file != nil {
+		if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			closeErr = err
+		}
+	}
+	if containerID == "" || filepath.Base(containerID) != containerID || containerID == "." || containerID == ".." {
+		return closeErr
+	}
+	logPath := filepath.Join(r.sandboxLogDir(), containerID+".log")
+	if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(closeErr, fmt.Errorf("remove sandbox log %q: %w", logPath, err))
+	}
+	return closeErr
+}
+
+func rollbackFailedContainerTask(ctx context.Context, container containerd.Container, task containerd.Task) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	logger := klog.FromContext(ctx).WithValues("sandboxID", container.ID())
+	if task != nil {
+		if _, err := task.Delete(ctx, containerd.WithProcessKill); err != nil {
+			logger.V(2).Info("task cleanup after failed create leaked resources", "err", err)
+		}
+	}
+	if err := container.Delete(ctx, containerd.WithSnapshotCleanup); err != nil {
+		logger.V(2).Info("container cleanup after failed create leaked resources", "err", err)
+	}
 }
 
 // ensureSandboxMetadata is idempotent for a Sandbox runtime identity. It
@@ -381,8 +440,7 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 		Identity: identity, Allocation: allocation,
 	}); err != nil {
-		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{sandboxID: identity.SandboxUID, owner: owner})
-		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), teardownErr)
+		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), r.teardownFailedCreateLocked(ctx, identity, owner))
 	}
 	hooks := runtimecontract.CreateHooksFromContext(ctx)
 	networkNotified := false
@@ -401,12 +459,17 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 				return nil, errors.Join(createErr, retireErr)
 			}
 		}
-		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{
-			sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
-		})
-		return nil, errors.Join(createErr, teardownErr)
+		return nil, errors.Join(createErr, r.teardownFailedCreateLocked(ctx, identity, owner))
 	}
 	return metadata, nil
+}
+
+func (r *BackendRuntime) teardownFailedCreateLocked(ctx context.Context, identity fastletapi.SandboxIdentity, owner fastletnetwork.Owner) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	return r.teardownSandboxLocked(cleanupCtx, &sandboxTeardown{
+		sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
+	})
 }
 
 // ensureOwnerAnchor aligns the durable owner anchor with an already-created
@@ -523,7 +586,7 @@ func (r *BackendRuntime) pullImage(ctx context.Context, imageName string) (conta
 func (r *BackendRuntime) prepareSpecOpts(ctx context.Context, config *fastletapi.RuntimeSandboxConfig, allocation fastletapi.RuntimeAllocation, image containerd.Image) ([]oci.SpecOpts, *infra.PreparedInstance, error) {
 	spec := &config.Desired
 	network := allocation.Network
-	originalArgs := append(spec.Command, spec.Args...)
+	originalArgs := slices.Concat(spec.Command, spec.Args)
 
 	var mounts []specs.Mount
 	var infraInstance *infra.PreparedInstance
@@ -876,10 +939,8 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 // teardown converge through the shared teardown chain before Reconcile, so
 // their bound slots are released by owner instead of being destroyed as
 // orphans; live attempts are only re-anchored, never cleaned up, during
-// recovery. It hands retireOwner every anchor whose container is confirmed
-// gone, so Action retirement completes before teardown releases any resource.
-// A retireOwner failure leaves the anchor and its resources intact for retry.
-func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
+// recovery.
+func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata) error {
 	store := r.anchorStore()
 	anchors, err := store.list()
 	if err != nil {
@@ -902,7 +963,7 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 		if err != nil {
 			return err
 		}
-		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID], retireOwner)
+		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID])
 		releaseLifecycle()
 		if err != nil {
 			return fmt.Errorf("recover owner anchor for sandbox %q: %w", sandboxUID, err)
@@ -962,25 +1023,17 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 // recoverAnchoredSandbox converges one persisted owner anchor against the
 // live containerd inventory. It reports whether the anchor's teardown
 // completed during recovery. The caller holds the Sandbox UID lifecycle lock.
-func (r *BackendRuntime) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata, retireOwner runtimecontract.RetireOwner) (bool, error) {
+func (r *BackendRuntime) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata) (bool, error) {
 	sandboxUID := anchor.Identity.SandboxUID
 	switch {
 	case live == nil:
 		// The containerd container is confirmed gone. A residual runtime
 		// process (kata-fc VMs) can still outlive its containerd objects, so
-		// confirm its exit before retiring the Action owner: retiring while
-		// the runtime can still serve would delete Actions for a live Sandbox.
-		// Then finish the recorded teardown by owner so the bound slot and
-		// per-UID resources are released by their owner instead of orphan
-		// reconciliation. A failure here or in retireOwner keeps the anchor
-		// and its resources intact for the next recovery.
+		// confirm its exit before releasing the bound slot and per-UID
+		// resources by owner instead of orphan reconciliation. A failure here
+		// keeps the anchor and its resources intact for the next recovery.
 		if err := r.ensureResidualProcessAbsent(ctx, sandboxUID); err != nil {
 			return false, err
-		}
-		if retireOwner != nil {
-			if err := retireOwner(ctx, sandboxFromAnchor(anchor)); err != nil {
-				return false, fmt.Errorf("retire Action owner before recovering resources of sandbox %q: %w", sandboxUID, err)
-			}
 		}
 		scope := &sandboxTeardown{sandboxID: sandboxUID, anchor: anchor, owner: r.ownerFromIdentity(anchor.Identity)}
 		if err := r.teardownSandboxLocked(ctx, scope); err != nil {

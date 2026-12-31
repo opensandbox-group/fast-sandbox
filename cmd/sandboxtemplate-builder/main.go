@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +31,8 @@ import (
 const (
 	specEnv                  = "SANDBOX_TEMPLATE_SPEC"
 	workDirEnv               = "SANDBOX_TEMPLATE_WORKDIR"
+	pciEnv                   = "FSB_PCI_ENABLED"
+	nativePCIEnv             = "FSB_NATIVE_PCI_ENABLED"
 	defaultWorkdir           = "/build"
 	publishCredentialsDirEnv = "SANDBOX_TEMPLATE_PUBLISH_SECRET_DIR"
 	allowNoPublishEnv        = "SANDBOX_TEMPLATE_ALLOW_NO_PUBLISH"
@@ -43,6 +47,15 @@ const (
 )
 
 var firecrackerBin = "firecracker"
+
+func buildPCIEnabled(spec apiv1alpha2.SandboxTemplateSpec) bool {
+	if os.Getenv(pciEnv) == "1" {
+		return true
+	}
+	// Existing native-only deployments must not opt OCI builds into PCI.
+	return os.Getenv(nativePCIEnv) == "1" && spec.Output.Format == apiv1alpha2.ArtifactFormatNative &&
+		!strings.HasPrefix(spec.Output.Publish, ocitemplate.Prefix)
+}
 
 func selectBuildVMM(ctx context.Context) error {
 	if binary := os.Getenv("FAST_SANDBOX_SELECTED_FIRECRACKER"); binary != "" {
@@ -62,8 +75,10 @@ func selectBuildVMM(ctx context.Context) error {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	if stageArgs, ok := snapshotStageArgs(os.Args); ok {
-		if err := runSnapshotStage(stageArgs); err != nil {
+		if err := runSnapshotStage(ctx, stageArgs); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, "snapshot stage failed:", err)
 			os.Exit(1)
 		}
@@ -78,7 +93,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer closeLogs()
-	if err := run(context.Background()); err != nil {
+	if err := run(ctx); err != nil {
 		klog.ErrorS(err, "sandbox template build failed")
 		klog.Flush()
 		os.Exit(1)
@@ -218,7 +233,11 @@ func parseMemoryMiB(quantity string) (int64, error) {
 }
 
 func runCmd(name string, args ...string) error {
-	if output, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+	return runCmdContext(context.Background(), name, args...)
+}
+
+func runCmdContext(ctx context.Context, name string, args ...string) error {
+	if output, err := exec.CommandContext(ctx, name, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
@@ -261,9 +280,15 @@ func patchPodAnnotations(ctx context.Context, manifestRef, digest string, mode a
 }
 
 func serviceAccountNamespace() string {
-	payload, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	return parseServiceAccountNamespace(os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"))
+}
+
+func parseServiceAccountNamespace(payload []byte, err error) string {
 	if err != nil {
 		return "default"
 	}
-	return string(payload)
+	if ns := strings.TrimSpace(string(payload)); ns != "" {
+		return ns
+	}
+	return "default"
 }

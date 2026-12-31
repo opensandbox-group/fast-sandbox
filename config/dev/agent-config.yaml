@@ -66,8 +66,12 @@ data:
       # The host-check / firecracker-asset-install / node-label loop.
       # Requires FAST_SANDBOX_NODE_NAME (injected by the DaemonSet).
       # The asset install prefers the release and guest kernels bundled in the
-      # agent image (installed under assetsDir and assetsDir/kernels); this
-      # pin routes VMM binaries to downloads when set away from it.
+      # agent image (installed under assetsDir and assetsDir/kernels). Keep the
+      # stock v1.16.1 pin so installVersionedBundle installs the managed
+      # multi-version catalog (currently 1.16.1 + 1.17.0, with new template
+      # builds selecting 1.17.0 which fixes CVE-2026-122192); setting fcVersion
+      # away from DefaultFCVersion skips the bundled versions/ catalog and
+      # downloads a single flat release instead.
       enabled: true
       assetsDir: /opt/fast-sandbox/firecracker
       fcVersion: v1.16.1

@@ -29,7 +29,11 @@ type Metadata struct {
 	// by an Action Handler FailSandbox policy (as opposed to an unexpected VMM
 	// or container exit), so CreateSandbox only returns ErrorActionFailed for
 	// true action failures.
-	ActionTerminalFailed   bool
+	ActionTerminalFailed bool
+	// CheckpointPreserved records that a background cold-resume attempt aborted
+	// strictly before VMM launch/thaw and cleaned up cleanly, leaving the
+	// one-shot checkpoint unconsumed and retryable.
+	CheckpointPreserved    bool
 	Config                 fastletapi.RuntimeSandboxConfig
 	Allocation             fastletapi.RuntimeAllocation
 	ContainerID            string
@@ -159,6 +163,10 @@ type SnapshotInput struct {
 	// locally consumable or durably published must still resume the source VM
 	// as part of rollback. Only valid with Full snapshots.
 	KeepPaused bool
+	// Optimize requests best-effort pre-pause checkpoint optimization for Full
+	// Checkpoint snapshots. Ignored by runtimes or templates that do not
+	// support it.
+	Optimize bool
 }
 
 // Snapshotter is the optional runtime extension for snapshotting a running
@@ -338,11 +346,14 @@ func SameRuntimeIdentity(existing, requested fastletapi.SandboxIdentity) bool {
 // reconstructed from durable staging metadata during same-Pod Fastlet startup
 // recovery.
 type RecoveredPublishingTask struct {
-	Identity         fastletapi.SnapshotIdentity
-	SnapshotID       string
-	Kind             fastletapi.SnapshotKind
-	Mode             fastletapi.SnapshotMode
-	TemplateName     string
+	Identity     fastletapi.SnapshotIdentity
+	SnapshotID   string
+	Kind         fastletapi.SnapshotKind
+	Mode         fastletapi.SnapshotMode
+	TemplateName string
+	// Optimize records the persisted pre-pause optimization intent when present
+	// in durable staging metadata; nil indicates legacy metadata without it.
+	Optimize         *bool
 	Result           SnapshotResult
 	LocalConsumable  bool
 	AlreadyPublished bool
@@ -362,4 +373,47 @@ type SnapshotPublishRecoverer interface {
 // terminal snapshot still holds post-publish local cache pins on disk.
 type SnapshotPinObserver interface {
 	HasRetainedPublishingPin(snapshotID string) bool
+}
+
+// SnapshotPublishDrainController is an optional SnapshotPublishRecoverer or
+// SnapshotPinObserver extension notified on Fastlet drain state transitions so
+// delayed checkpoint uploads flush immediately when draining begins and new
+// eviction pauses skip the upload grace window.
+type SnapshotPublishDrainController interface {
+	SetPublishingDraining(draining bool)
+}
+
+// BalloonConfig describes the active virtio-balloon configuration of a running
+// Sandbox runtime.
+type BalloonConfig struct {
+	AmountMiB             int
+	DeflateOnOOM          bool
+	StatsPollingIntervalS int
+	FreePageReporting     bool
+}
+
+// BalloonStats holds guest memory statistics reported by a running Sandbox's
+// virtio-balloon device.
+type BalloonStats struct {
+	TargetPages          uint32
+	ActualPages          uint32
+	TargetMiB            int
+	ActualMiB            int
+	AvailableMemoryBytes uint64
+	FreeMemoryBytes      uint64
+	TotalMemoryBytes     uint64
+	DiskCachesBytes      uint64
+	OOMKill              uint64
+	AllocStall           uint64
+}
+
+// MemoryBalloonController is the optional runtime extension for host-driven
+// soft memory reclamation via virtio-balloon. Runtimes without a balloon device
+// do not implement it; per-instance unsupported templates return
+// ErrBalloonUnsupported or ErrBalloonStatsDisabled.
+type MemoryBalloonController interface {
+	GetBalloonConfig(ctx context.Context, sandboxID string) (BalloonConfig, error)
+	UpdateBalloon(ctx context.Context, sandboxID string, amountMiB int) error
+	UpdateBalloonStatsInterval(ctx context.Context, sandboxID string, intervalSeconds int) error
+	GetBalloonStats(ctx context.Context, sandboxID string) (BalloonStats, error)
 }

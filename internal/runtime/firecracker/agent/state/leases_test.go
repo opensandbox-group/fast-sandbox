@@ -370,6 +370,35 @@ func TestRecoverTruncatesPartialTail(t *testing.T) {
 	require.Equal(t, complete, string(payload))
 }
 
+// A crash during the very first append leaves only a partial line. It is
+// truncated like any other torn tail, so later entries start on a clean line
+// and the journal still replays after the next restart.
+func TestRecoverTruncatesPartialFirstLine(t *testing.T) {
+	root := t.TempDir()
+	state, err := New(root)
+	require.NoError(t, err)
+	journalPath := filepath.Join(root, "agent", JournalFileName)
+	partial := `{"requestId":"req-1","op":"pin-image","podUid":"pod-1","args":{"image":"img-`
+	require.NoError(t, os.WriteFile(journalPath, []byte(partial), 0o640))
+	require.NoError(t, state.Close())
+
+	recovered, err := New(root)
+	require.NoError(t, err)
+	payload, err := os.ReadFile(journalPath)
+	require.NoError(t, err)
+	require.Empty(t, payload)
+	_, err = recovered.PinImage(identity("req-2", "pod-1"), "img-a", func() (string, error) {
+		return pinDigest("img-a"), nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, recovered.Close())
+
+	restarted, err := New(root)
+	require.NoError(t, err)
+	defer restarted.Close()
+	require.Equal(t, 1, restarted.Snapshot().PinCount)
+}
+
 func TestRecoverFailsOnMidFileCorruption(t *testing.T) {
 	root := t.TempDir()
 	state, err := New(root)
@@ -453,4 +482,77 @@ func TestJournalReplayOrderingAcrossOps(t *testing.T) {
 	snapshot := recovered.Snapshot()
 	require.Equal(t, 0, snapshot.LeaseCount)
 	require.Equal(t, 1, snapshot.PinCount)
+}
+
+func TestInflightRejectsMismatchedOpAndPodUID(t *testing.T) {
+	state := newTestState(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := state.PinImage(identity("req-inflight", "pod-1"), "img-a", func() (string, error) {
+			close(started)
+			<-release
+			return pinDigest("img-a"), nil
+		})
+		done <- err
+	}()
+	<-started
+
+	// Different op reusing the in-flight RequestID must fail immediately with ErrConflict.
+	require.ErrorIs(t, state.UnpinImage(identity("req-inflight", "pod-1"), "img-a"), ErrConflict)
+
+	// Different PodUID reusing the in-flight RequestID must fail immediately with ErrConflict.
+	_, err := state.PinImage(identity("req-inflight", "pod-2"), "img-a", func() (string, error) {
+		t.Fatal("cross-pod collision must not execute side effect")
+		return "", nil
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	close(release)
+	require.NoError(t, <-done)
+}
+
+func TestCheckpointZeroRefEntriesPrunedAndCompletedBounded(t *testing.T) {
+	root := t.TempDir()
+	st, err := New(root, WithNow(func() time.Time { return fixedTime }), WithCompletedCap(3))
+	require.NoError(t, err)
+
+	ckpt := "checkpoint:sha256:0123456789abcdef"
+	_, err = st.PinImage(identity("req-1", "pod-1"), ckpt, func() (string, error) {
+		return "0123456789abcdef", nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, st.Snapshot().ImageCount)
+
+	lease, err := st.LeaseDevices(identity("req-2", "pod-1"), "sb-ckpt", ckpt, 1024, false, func(leaseID string) (agentprotocol.Lease, error) {
+		return agentprotocol.Lease{
+			LeaseID: leaseID, SandboxID: "sb-ckpt", Image: ckpt, PodUID: "pod-1", RootfsDev: "/r", CreatedAt: fixedTime,
+		}, nil
+	})
+	require.NoError(t, err)
+
+	// Unpinning while lease is still active retains the checkpoint entry.
+	require.NoError(t, st.UnpinImage(identity("req-3", "pod-1"), ckpt))
+	require.Equal(t, 1, st.Snapshot().ImageCount)
+
+	// Releasing the last lease drops refs to 0/0 and prunes the checkpoint entry,
+	// while also pushing completed entries past cap=3 (evicting req-1).
+	require.NoError(t, st.ReleaseDevices(identity("req-4", "pod-1"), lease.LeaseID))
+	require.Equal(t, 0, st.Snapshot().ImageCount, "zero-ref checkpoint entries must be pruned from s.images")
+
+	st.mu.Lock()
+	completedLen := len(st.completed)
+	_, hasOldest := st.completed["req-1"]
+	_, hasNewest := st.completed["req-4"]
+	st.mu.Unlock()
+	require.Equal(t, 3, completedLen)
+	require.False(t, hasOldest, "oldest completed request must be evicted once FIFO cap is exceeded")
+	require.True(t, hasNewest)
+
+	require.NoError(t, st.Close())
+	recovered, err := New(root, WithCompletedCap(3))
+	require.NoError(t, err)
+	defer recovered.Close()
+	require.Equal(t, 0, recovered.Snapshot().ImageCount, "journal replay must also prune zero-ref checkpoint entries")
 }

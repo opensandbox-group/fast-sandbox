@@ -425,6 +425,13 @@ func TestDeliverCheckpointMaterializesAndReportsDelivered(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 	require.Equal(t, 1, agent.deliveredPins(), "a committed checkpoint cache is not pinned again")
+
+	require.Eventually(t, func() bool {
+		services.mu.RLock()
+		defer services.mu.RUnlock()
+		_, tracked := services.imageDeliveries[imageKey(reference)]
+		return !tracked
+	}, time.Second, 5*time.Millisecond, "completed one-shot checkpoint entries must be evicted from imageDeliveries")
 }
 
 func TestDeliverCheckpointRejectsIncompleteAddress(t *testing.T) {

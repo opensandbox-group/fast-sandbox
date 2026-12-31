@@ -665,6 +665,7 @@ type dumpPlan struct {
 	spillDir             string
 	ociSnapshot          bool
 	keepPaused           bool
+	freezeRWVolumes      bool
 	spilled              bool
 	diffMemory           bool
 	diffFallbackReason   string
@@ -860,6 +861,9 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 	if plan.sharedDir == "" {
 		return plan.importIt(plan.path)
 	}
+	if err := os.MkdirAll(plan.sharedDir, 0o755); err != nil {
+		return fmt.Errorf("create shared state import directory: %w", err)
+	}
 	staging, err := os.MkdirTemp(plan.sharedDir, "state-import-")
 	if err != nil {
 		return fmt.Errorf("stage verified state for handler: %w", err)
@@ -991,7 +995,11 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	if !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("staged %s is not a regular file", name)
 	}
-	return info.Size(), nil
+	_, allocated, err := artifacts.AllocatedFileBytes(fullPath)
+	if err != nil {
+		return 0, err
+	}
+	return allocated, nil
 }
 
 func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
@@ -1038,7 +1046,16 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 			return snapshotManifestEntries{}, err
 		}
 		rootfsSize = upper.VirtualSizeBytes
-		sizeBytes += rootfsSize
+		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			_, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return snapshotManifestEntries{}, fmt.Errorf("stat staged %s: %w", name, statErr)
+			}
+			sizeBytes += allocated
+		}
 	}
 	return snapshotManifestEntries{
 		Files:          files,
@@ -1067,11 +1084,12 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	}
 	rootfsSize := entries.RootfsSize
 	stateFiles := entries.StateFiles
-	// Modify only the actual disk capacity, preserving unknown machine fields.
+	// Preserve unknown machine fields while recording the running VM configuration.
 	machine, err := manifestSection(document, "machine")
 	if err != nil {
 		return 0, err
 	}
+	setMachinePCI(machine, state.BootPCIEnabled)
 	if rootfsSize > 0 {
 		machine["rootfsSizeMiB"], err = json.Marshal((rootfsSize + (1 << 20) - 1) >> 20)
 		if err != nil {
@@ -1105,6 +1123,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	}
 	delete(platform, "snapshotMode")
 	delete(platform, "checkpoint")
+	delete(platform, "pausedVolumes")
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		platform["checkpoint"], err = json.Marshal(artifacts.CheckpointOwner{SandboxUID: state.Config.Identity.SandboxUID, Namespace: state.Config.Identity.Namespace})
 		if err != nil {
@@ -1370,9 +1389,6 @@ func pinAndVerifyDiffParent(
 	candidate resolvedDiffCandidate,
 	probeRemote func(context.Context, string, []oci.Descriptor) (bool, error),
 ) (bool, string) {
-	if !candidate.fromBaseline {
-		return true, ""
-	}
 	blobCacheRoot := filepath.Join(stateRoot, "oci/blobs")
 	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
 	pinDir := filepath.Join(staging, parentBlobPinsDirName)
@@ -1407,7 +1423,7 @@ func pinAndVerifyDiffParent(
 			cleanupPins()
 			return false, "parent_pin_failed"
 		}
-		if pinned {
+		if pinned || !candidate.fromBaseline {
 			continue
 		}
 		isProtectedBootBase := i < candidate.parent.BaseLayers && candidate.sameRepoAsBoot
@@ -1571,7 +1587,7 @@ func probeRemoteSnapfilesBlobs(ctx context.Context, repository string, blobs []o
 	return ocitemplate.ProbeRemoteBlobsExist(ctx, repository, blobs, credFn, opts...)
 }
 
-func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
+func resolveDiffSnapshotParentFor(plan *dumpPlan, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}
@@ -1670,7 +1686,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 		return nil, "", err
 	}
 	// Never upgrade an old live instance from a template inspected only now.
-	if err := setSnapshotKernelDigest(document, state.BootKernelSHA256); err != nil {
+	if err := setSnapshotKernelProvenance(document, state.BootKernelSHA256, state.bootKernelCmdline()); err != nil {
 		return nil, "", err
 	}
 	if state.Config.Desired.RootfsBootDigest != "" {
@@ -1691,7 +1707,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 }
 
 // Preserve kernel extension fields while carrying the running VM's provenance.
-func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) error {
+func setSnapshotKernelProvenance(document map[string]json.RawMessage, sum, cmdline string) error {
 	var kernel map[string]json.RawMessage
 	if err := json.Unmarshal(document["kernel"], &kernel); err != nil {
 		return err
@@ -1703,6 +1719,9 @@ func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) er
 	if sum != "" {
 		kernel["sha256"], _ = json.Marshal(sum)
 	}
+	if cmdline != "" {
+		kernel["cmdline"], _ = json.Marshal(cmdline)
+	}
 	encoded, err := json.Marshal(kernel)
 	if err != nil {
 		return err
@@ -1711,11 +1730,22 @@ func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) er
 	return nil
 }
 
+// A mutable source tag can now name a different template. Publish the transport
+// used at launch, including MMIO for instances started before PCI was recorded.
+func setMachinePCI(machine map[string]json.RawMessage, enabled bool) {
+	if enabled {
+		machine["pciEnabled"] = json.RawMessage("true")
+	} else {
+		delete(machine, "pciEnabled")
+	}
+}
+
 func setSnapshotMachineShape(document map[string]json.RawMessage, machine artifacts.VMMachine) error {
 	fields, err := manifestSection(document, "machine")
 	if err != nil {
 		return err
 	}
+	setMachinePCI(fields, machine.PCIEnabled)
 	fields["vcpuCount"], err = json.Marshal(machine.VCPUCount)
 	if err != nil {
 		return err

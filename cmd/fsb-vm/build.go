@@ -47,6 +47,7 @@ type buildOptions struct {
 	diskSizeGiB         int
 	snapfilesSizeMB     int
 	rootfsDriveID       string
+	pciEnabled          bool
 	bootArgs            string
 	initPath            string
 	initScriptFile      string
@@ -104,6 +105,11 @@ func newBuildCommand() *cobra.Command {
 			return runBuild(cmd.Context(), options)
 		},
 	}
+	options.bindBuildFlags(command)
+	return command
+}
+
+func (options *buildOptions) bindBuildFlags(command *cobra.Command) {
 	flags := command.Flags()
 	flags.Uint32Var(&options.guestControlPort, "guest-control-port", 0, "validate an injected root filesystem helper on the reserved vsock port 1234")
 	flags.StringVar(&options.manifestExtraFile, "manifest-extra-file", "", "optional guestNetwork, lineage and platform fields to supplement the VM manifest")
@@ -119,6 +125,7 @@ func newBuildCommand() *cobra.Command {
 	flags.IntVar(&options.diskSizeGiB, "disk-size-gb", defaultBuildDiskSizeGiB, "rootfs virtual disk size in GiB")
 	flags.IntVar(&options.snapfilesSizeMB, "snapfiles-size-mb", 0, "snapfiles virtual disk size in MiB (default: derived from memfile + vmstate + headroom)")
 	flags.StringVar(&options.rootfsDriveID, "rootfs-drive-id", defaultRootfsDriveID, "drive_id the rootfs is attached with (baked into the snapshot)")
+	flags.BoolVar(&options.pciEnabled, "enable-pci", false, "use VirtIO-PCI instead of MMIO for the guest devices")
 	flags.StringVar(&options.bootArgs, "boot-args", "", "full kernel boot-args override (default: console=ttyS0 ... init=<init-path>)")
 	flags.StringVar(&options.initPath, "init-path", defaultInitPath, "guest path of the injected init script")
 	flags.StringVar(&options.initScriptFile, "init-script-file", "", "custom init script file (default: built-in redis script)")
@@ -131,7 +138,6 @@ func newBuildCommand() *cobra.Command {
 	_ = command.MarkFlagRequired("source")
 	_ = command.MarkFlagRequired("output")
 	_ = command.MarkFlagRequired("kernel")
-	return command
 }
 
 // outputNames splits --output (<name>:<tag>) and derives the logical image
@@ -627,7 +633,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	progress.start("injecting guest runtime")
 	if options.injectDir != "" {
-		if err := injectDirectory(rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
+		if err := injectDirectory(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
 			return err
 		}
 	}
@@ -638,7 +644,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 			return fmt.Errorf("read init script %s: %w", options.initScriptFile, err)
 		}
 	}
-	if err := injectInitScript(rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
+	if err := injectInitScript(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
 		return err
 	}
 
@@ -648,17 +654,18 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 		return err
 	}
 
-	// Step 6: build the snapfiles device from a blank ublk disk.
-	progress.start("packaging snapshot files")
-	snapVsizeBytes, err := captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo)
-	if err != nil {
-		return err
-	}
-
-	// Step 7: seal both uppers into read-only layer blobs.
 	compress := !options.noCompress
-	progress.start("sealing snapshot layer")
-	snapDesc, err := sealUpper(ctx, layout, workDir, "snapfiles", compress)
+	snapDesc, snapVsizeBytes, err := buildSnapshot(workDir, vmstatePath, memfilePath, options.keepWorkDir, buildSnapshotOps{
+		capture: func() (int64, error) {
+			progress.start("packaging snapshot files")
+			return captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo)
+		},
+		seal: func() (ocispec.Descriptor, error) {
+			progress.start("sealing snapshot layer")
+			return sealUpper(ctx, layout, workDir, "snapfiles", compress)
+		},
+		warnings: os.Stderr,
+	})
 	if err != nil {
 		return err
 	}
@@ -735,6 +742,40 @@ func createBuildWorkDir(artifactName string, keep bool, undo *rollback) (string,
 	return workDir, nil
 }
 
+type buildSnapshotOps struct {
+	capture  func() (int64, error)
+	seal     func() (ocispec.Descriptor, error)
+	warnings io.Writer
+}
+
+// Only build owns the snapshot inputs. Pack can pass caller-owned files to captureSnapfiles.
+func buildSnapshot(workDir, vmstatePath, memfilePath string, keepWorkDir bool, ops buildSnapshotOps) (ocispec.Descriptor, int64, error) {
+	release := func(stage string, paths ...string) {
+		if keepWorkDir {
+			return
+		}
+		for _, path := range paths {
+			if err := os.Remove(path); err != nil {
+				fmt.Fprintf(ops.warnings, "warning: cleanup after %s: %v\n", stage, err)
+			}
+		}
+	}
+
+	size, err := ops.capture()
+	if err != nil {
+		return ocispec.Descriptor{}, 0, err
+	}
+	// The detached upper now holds both files. Free their blocks before the compressor writes the layer.
+	release("snapshot capture", memfilePath, vmstatePath)
+	desc, err := ops.seal()
+	if err != nil {
+		return ocispec.Descriptor{}, 0, err
+	}
+	data, index := buildUpperPaths(workDir, "snapfiles")
+	release("snapshot sealing", data, index)
+	return desc, size, nil
+}
+
 // captureSnapfiles formats a blank ublk disk, copies the snapshot files and
 // manifest.json onto it, then unmounts and detaches it so its upper can be
 // sealed.
@@ -769,10 +810,10 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return 0, err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
+	mounted, err := mountWritable(snapfiles.devPath, snapMount, mountSnapfilesReadWrite, undo)
+	if err != nil {
 		return 0, err
 	}
-	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
 		return 0, err
 	}
@@ -799,7 +840,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return 0, err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := mounted.release(ctx); err != nil {
 		return 0, err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

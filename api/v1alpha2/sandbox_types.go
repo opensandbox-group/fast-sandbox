@@ -57,6 +57,123 @@ const (
 	SandboxStatePaused SandboxState = "Paused"
 )
 
+// PausedRetentionMode defines how a paused Sandbox and its checkpoint are
+// retained before automatic expiration.
+// +kubebuilder:validation:Enum=Duration;Unlimited
+type PausedRetentionMode string
+
+const (
+	// PausedRetentionModeDuration retains a paused Sandbox checkpoint for a
+	// bounded duration starting at pause acceptance.
+	PausedRetentionModeDuration PausedRetentionMode = "Duration"
+	// PausedRetentionModeUnlimited retains a paused Sandbox checkpoint until an
+	// explicit delete, reset, or resume.
+	PausedRetentionModeUnlimited PausedRetentionMode = "Unlimited"
+)
+
+// PausedRetentionPolicy configures how long a paused Sandbox remains resumable.
+// Cross-field validation runs in Go (FastPath and lifecycle control plane) so
+// these CRDs ship without CEL (x-kubernetes-validations) for Kubernetes 1.22+
+// compatibility.
+type PausedRetentionPolicy struct {
+	Mode PausedRetentionMode `json:"mode"`
+
+	// Duration is the retention window applied from pause acceptance when Mode
+	// is Duration. Must be positive for Duration and omitted for Unlimited.
+	// +optional
+	Duration *metav1.Duration `json:"duration,omitempty"`
+}
+
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+// +kubebuilder:validation:Enum=Unsafe;Writeback
+type VolumeCacheMode string
+
+const (
+	// VolumeCacheModeUnsafe corresponds to the default "fsb-blk" tier
+	// (guest/host page-cache coalescing with boundary fdatasync).
+	VolumeCacheModeUnsafe VolumeCacheMode = "Unsafe"
+	// VolumeCacheModeWriteback corresponds to the "fsb-blk-sync" tier
+	// (per-flush durable writes to the backing store).
+	VolumeCacheModeWriteback VolumeCacheMode = "Writeback"
+)
+
+// NormalizeVolumeCacheMode resolves an omitted cache mode to Unsafe.
+func NormalizeVolumeCacheMode(mode VolumeCacheMode) VolumeCacheMode {
+	if mode == "" {
+		return VolumeCacheModeUnsafe
+	}
+	return mode
+}
+
+// SandboxVolumeMountSpec maps one directory inside a SandboxVolumeSpec onto a
+// guest mount path.
+type SandboxVolumeMountSpec struct {
+	// MountPath is the normalized absolute guest path (e.g. "/mnt/workspace").
+	// +kubebuilder:validation:MinLength=2
+	MountPath string `json:"mountPath"`
+
+	// SubPath is an optional relative subdirectory inside the volume.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+
+	// ReadOnly mounts this target read-only inside the guest even when the
+	// underlying drive is attached read-write.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+}
+
+// SandboxVolumeSpec describes one persistent shared-filesystem virtio-blk
+// volume attached to a Sandbox.
+type SandboxVolumeSpec struct {
+	// Name uniquely identifies this volume within the Sandbox.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// ClaimName identifies the persistent volume claim scoped to Sandbox.Namespace.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ClaimName string `json:"claimName"`
+
+	// FSUUID is the initial default RFC 4122 UUIDv5 stamped on first creation;
+	// existing claims use the authoritative fsUuid persisted in meta.json.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
+	FSUUID string `json:"fsUuid,omitempty"`
+
+	// SizeBytes is the requested capacity in bytes (whole MiB multiple, >= 64 MiB).
+	// +kubebuilder:validation:Minimum=67108864
+	SizeBytes int64 `json:"sizeBytes"`
+
+	// ReadOnly selects drive-level read-only attachment (ROX shared reader) when
+	// true, or exclusive read-write attachment (RWO writer) when false.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+
+	// CreateIfNotExists provisions a new sparse ext4 image when the claim does
+	// not yet exist.
+	// +optional
+	CreateIfNotExists bool `json:"createIfNotExists,omitempty"`
+
+	// DeleteOnTermination reclaims the claim when the Sandbox terminates if this
+	// Sandbox created it and no active leases remain.
+	// +optional
+	DeleteOnTermination bool `json:"deleteOnTermination,omitempty"`
+
+	// CacheMode selects the virtio-blk cache policy. Defaults to Unsafe.
+	// +optional
+	// +kubebuilder:default="Unsafe"
+	CacheMode VolumeCacheMode `json:"cacheMode,omitempty"`
+
+	// Mounts lists the 1..N guest mount targets backed by this drive.
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	Mounts []SandboxVolumeMountSpec `json:"mounts"`
+}
+
 // SandboxSpec defines the desired state of Sandbox.
 type SandboxSpec struct {
 	// +kubebuilder:validation:MinLength=1
@@ -71,9 +188,18 @@ type SandboxSpec struct {
 	// omitted, the Pool's sandboxResources CPU and memory limits are used.
 	Resources *SandboxResourceRequirements `json:"resources,omitempty"`
 
-	// ExpireTime specifies when this sandbox should expire and be garbage collected.
-	// If not set, the sandbox will not expire automatically.
+	// ExpireTime specifies the active runtime deadline while the Sandbox is
+	// Running or Resuming. Pause suspends this deadline, and Resume replaces it
+	// atomically. If not set, the runtime does not expire automatically.
 	ExpireTime *metav1.Time `json:"expireTime,omitempty"`
+
+	// PausedRetention controls how long a paused Sandbox and its checkpoint
+	// remain resumable after each Pause is accepted. Immutable after creation
+	// by convention (enforced on FastPath; CRDs ship without CEL for Kubernetes
+	// 1.22+ compatibility). When omitted on create, the control plane applies
+	// the cluster default.
+	// +optional
+	PausedRetention *PausedRetentionPolicy `json:"pausedRetention,omitempty"`
 
 	// FailurePolicy defines the recovery strategy when the fastlet is lost.
 	// Defaults to "Manual".
@@ -107,6 +233,14 @@ type SandboxSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=16
 	ActionBindings []ActionBinding `json:"actionBindings,omitempty"`
+
+	// Volumes attaches up to 8 persistent virtio-blk drives (/dev/vdb../dev/vdi).
+	// Immutable after creation (enforced in Go; CRDs ship without CEL for
+	// Kubernetes 1.22+ compatibility).
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=8
+	Volumes []SandboxVolumeSpec `json:"volumes,omitempty"`
 }
 
 // SandboxResourceRequirements deliberately exposes only runtime limits.
@@ -182,6 +316,13 @@ type RuntimeStatus struct {
 	// Sandbox without a checkpoint cannot be resumed and must be reset.
 	// +optional
 	Checkpoint *CheckpointStatus `json:"checkpoint,omitempty"`
+
+	// PausedExpireTime is the active paused-retention deadline for the current
+	// pause period (pauseAcceptedAt + pausedRetention.duration). It is set
+	// while Pausing, Publishing, or Paused under Duration retention and nil
+	// when Unlimited or not paused.
+	// +optional
+	PausedExpireTime *metav1.Time `json:"pausedExpireTime,omitempty"`
 }
 
 // CheckpointPublishState reports whether a recorded checkpoint is still

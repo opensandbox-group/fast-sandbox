@@ -574,14 +574,26 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 	if err := revalidateInheritedBlobs(ctx, repo, dir, prepared.images, prepared.sources, state); err != nil {
 		return err
 	}
-	var stats ociPushStats
-	for _, image := range prepared.images {
-		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, state, &stats); err != nil {
-			if len(skippedExists) > 0 && isBlobOrManifestRejected(err) {
-				for _, sum := range skippedExists {
-					defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, sum))
-				}
+	invalidateRejected := func(pushErr error) {
+		if len(skippedExists) > 0 && isBlobOrManifestRejected(pushErr) {
+			for _, sum := range skippedExists {
+				defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, sum))
 			}
+		}
+	}
+	var stats ociPushStats
+	// Upload all config and layer blobs across every image before committing
+	// any manifest tag so canceling mid-upload (e.g. during a large snapfiles
+	// memory blob) never leaves an orphan <id>_rootfs tag behind.
+	for _, image := range prepared.images {
+		if err := pushPreparedImageBlobs(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, state, &stats); err != nil {
+			invalidateRejected(err)
+			return err
+		}
+	}
+	for _, image := range prepared.images {
+		if err := pushImmutableManifest(ctx, repo, image.tag, image.desc, image.raw); err != nil {
+			invalidateRejected(err)
 			return err
 		}
 	}
@@ -1421,7 +1433,7 @@ func existsProbeOutcome(exists bool) existsProbeState {
 	return existsProbeMissing
 }
 
-func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, state *pushBlobState, stats *ociPushStats) error {
+func pushPreparedImageBlobs(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, state *pushBlobState, stats *ociPushStats) error {
 	for _, desc := range append([]oci.Descriptor{image.manifest.Config}, image.manifest.Layers...) {
 		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, image.role, sources, credentials, localBlobCacheDir, state)
 		if pushErr != nil {
@@ -1439,7 +1451,7 @@ func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string,
 			}
 		}
 	}
-	return pushImmutableManifest(ctx, repo, image.tag, image.desc, image.raw)
+	return nil
 }
 
 type blobPushOutcome uint8

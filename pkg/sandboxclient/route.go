@@ -155,6 +155,8 @@ func replaceRouteAuthority(route *url.URL, proxyBaseURL string) (*url.URL, error
 	rewritten.User = base.User
 	rewritten.Path = strings.TrimRight(base.Path, "/") + route.Path
 	rewritten.RawPath = ""
+	rewritten.Fragment = ""
+	rewritten.RawFragment = ""
 	return &rewritten, nil
 }
 

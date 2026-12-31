@@ -2,6 +2,8 @@ package fixtures
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -237,6 +239,68 @@ func TestWaitForReadyFastletPodsFallsBackToReadyFastletPods(t *testing.T) {
 	}
 	if got.Name != "pool-fallback" {
 		t.Fatalf("expected fallback wait to return the pool object, got %q", got.Name)
+	}
+}
+
+func TestWaitForSandboxTimeoutIncludesObservationDetails(t *testing.T) {
+	fixture := newFixtureHarness(t)
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "switch-work-3", Namespace: "tenant-a"},
+		Spec: apiv1alpha2.SandboxSpec{
+			Image:   "alpine:latest",
+			PoolRef: "resource-drain-pool",
+		},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePending, Message: "waiting for candidate"},
+			Conditions: []metav1.Condition{{
+				Type:    "Ready",
+				Status:  metav1.ConditionFalse,
+				Reason:  "NoCandidate",
+				Message: "No Ready Fastlet currently accepts this Pool/profile",
+			}},
+		},
+	}
+	if err := fixture.client.Create(context.Background(), sb); err != nil {
+		t.Fatalf("create sandbox: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := fixture.WaitForSandbox(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "switch-work-3"}, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Status.Runtime.State == apiv1alpha2.RuntimeReady
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	for _, want := range []string{"tenant-a/switch-work-3", "placement=unassigned", "runtime=Pending", "NoCandidate"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("timeout error %q missing %q", err.Error(), want)
+		}
+	}
+}
+
+func TestWaitForReadyFastletPodsTimeoutIncludesCounts(t *testing.T) {
+	fixture := newFixtureHarness(t)
+	pool := &apiv1alpha2.SandboxPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-short", Namespace: "tenant-a"},
+		Status:     apiv1alpha2.SandboxPoolStatus{ReadyPods: 1},
+	}
+	if err := fixture.client.Create(context.Background(), pool); err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := fixture.WaitForReadyFastletPods(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "pool-short"}, 3)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	for _, want := range []string{"tenant-a/pool-short", "statusReady=1", "podReady=0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("timeout error %q missing %q", err.Error(), want)
+		}
 	}
 }
 

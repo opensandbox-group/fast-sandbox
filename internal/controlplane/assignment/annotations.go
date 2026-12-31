@@ -20,6 +20,16 @@ const (
 	SnapshotCleanupFinalizer = "sandbox.fast.io/snapshot-cleanup"
 	// AnnotationSnapshotPoolRef pins the credential scope independently of the source Sandbox.
 	AnnotationSnapshotPoolRef = "sandbox.fast.io/snapshot-pool-ref"
+	// AnnotationSnapshotSourceImage pins the source Sandbox's spec.image onto a
+	// child SandboxSnapshot so detached Publishing snapshots continue guarding
+	// their parent OCI manifestRef after the source Sandbox is deleted.
+	AnnotationSnapshotSourceImage = "sandbox.fast.io/snapshot-source-image"
+	// AnnotationSnapshotRetainArtifact, when set to "true", instructs
+	// SandboxSnapshot deletion to remove the CR and best-effort node-local
+	// state without deleting the published remote OCI manifest.
+	AnnotationSnapshotRetainArtifact = "sandbox.fast.io/snapshot-retain-artifact"
+	// SnapshotRetainArtifactTrue is the enabled value for AnnotationSnapshotRetainArtifact.
+	SnapshotRetainArtifactTrue = "true"
 	// LabelCreatedBy records which component created the sandbox.
 	LabelCreatedBy = "sandbox.fast.io/created-by"
 	// AnnotationRequestID stores the FastPath Create idempotency key.

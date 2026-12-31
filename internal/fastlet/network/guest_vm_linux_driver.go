@@ -106,13 +106,18 @@ func (d *GuestVMNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
 	); err != nil {
 		return fmt.Errorf("prepare guest-VM namespace tap: %w", err)
 	}
-	// Faster ARP re-resolution inside the namespace (guest gateway via the
-	// proxy-ARP tap, host gateway via eth0); the default 1 s retransmit
-	// stalls the first guest packets after every restore. Best-effort: the
-	// tuning is a latency optimization and must never fail preparation.
+	// Faster ARP re-resolution inside the namespace: after Firecracker snapshot
+	// restore, ~1-2% of first inbound frames on vmtap0 are dropped while the
+	// guest virtio-net RX ring wakes. Keeping dynamic ARP (rather than a
+	// permanent neighbour entry) absorbs that drop in the ARP queue instead of
+	// exposing the first TCP SYN to a 1s RTO; retrans_time_ms=15 with
+	// mcast_solicit=20 keeps the same 300ms total solicitation budget as
+	// 100ms*3 while cutting recovery from 100ms to 15ms. Best-effort: tuning
+	// is a latency optimization and must never fail preparation.
 	_, _ = d.runner.Run(ctx, d.ipCommand, ipObjectNetns, execSubcommand, slot.NetNSName,
 		d.sysctlCommand, "-w",
-		"net.ipv4.neigh."+guestVMDefaultTapName+".retrans_time_ms=100",
+		"net.ipv4.neigh."+guestVMDefaultTapName+".retrans_time_ms=15",
+		"net.ipv4.neigh."+guestVMDefaultTapName+".mcast_solicit=20",
 		"net.ipv4.neigh."+eth0Name+".retrans_time_ms=100",
 	)
 	if d.restoreRunner != nil {
@@ -357,24 +362,4 @@ func checkThenAdd(ctx context.Context, runner CommandRunner, command string, add
 	}
 	_, err := runner.Run(ctx, command, add...)
 	return err
-}
-
-// GuestVMIP returns the guest address directly after the slot IP.
-func GuestVMIP(slot *Slot) (string, error) {
-	if slot == nil || slot.IP == "" || slot.PrivateCIDR == "" {
-		return "", fmt.Errorf("slot IP and private CIDR are required")
-	}
-	address, err := netip.ParseAddr(slot.IP)
-	if err != nil || !address.Is4() {
-		return "", fmt.Errorf("invalid slot IP %q", slot.IP)
-	}
-	prefix, err := netip.ParsePrefix(slot.PrivateCIDR)
-	if err != nil || !prefix.Contains(address) {
-		return "", fmt.Errorf("slot IP %q is outside private CIDR %q", slot.IP, slot.PrivateCIDR)
-	}
-	guest := address.Next()
-	if !prefix.Contains(guest) {
-		return "", fmt.Errorf("no guest address after %q in %q", slot.IP, slot.PrivateCIDR)
-	}
-	return guest.String(), nil
 }

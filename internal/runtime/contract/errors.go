@@ -38,4 +38,17 @@ var (
 	// process is shutting down; drivers preserve staging and cache pins on disk
 	// so same-Pod restart recovery can resume publication.
 	ErrFastletShutdown = errors.New("fastlet process is shutting down")
+	// ErrCheckpointPreserved marks a checkpoint-resume failure that aborted
+	// strictly before guest vCPUs thawed and rolled back all local and volume
+	// state cleanly (e.g., pre-launch VAULT_IMPORT failure), so the control
+	// plane may return the Sandbox to Paused/Publishing with its one-shot
+	// checkpoint intact for retry after remediation.
+	ErrCheckpointPreserved = errors.New("checkpoint preserved before VM resume")
+	// ErrBalloonUnsupported reports that the runtime instance has no configured
+	// virtio-balloon device or the runtime does not expose balloon control.
+	ErrBalloonUnsupported = errors.New("sandbox runtime does not support memory ballooning")
+	// ErrBalloonStatsDisabled reports that the virtio-balloon device was
+	// configured without statistics polling at boot (stats_polling_interval_s=0)
+	// and therefore cannot toggle or report guest memory statistics at runtime.
+	ErrBalloonStatsDisabled = errors.New("sandbox balloon statistics are disabled")
 )

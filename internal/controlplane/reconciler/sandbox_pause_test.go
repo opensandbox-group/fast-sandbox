@@ -27,6 +27,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/ocitemplate"
@@ -36,33 +37,66 @@ import (
 
 func TestStablePausedSandboxScheduling(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	deadline := metav1.NewTime(now.Add(2 * time.Minute))
-	nearDeadline := metav1.NewTime(now.Add(time.Second))
-	newerReset := metav1.NewTime(deadline.Add(time.Second))
+	pastRuntime := metav1.NewTime(now.Add(-time.Hour))
+	pausedAt := metav1.NewTime(now)
 	for _, tc := range []struct {
-		name          string
-		publishState  apiv1alpha2.CheckpointPublishState
-		expireTime    *metav1.Time
-		acceptedReset *metav1.Time
-		clock         time.Time
-		want          ctrl.Result
-		expired       bool
+		name         string
+		publishState apiv1alpha2.CheckpointPublishState
+		retention    *apiv1alpha2.PausedRetentionPolicy
+		expireTime   *metav1.Time
+		clock        time.Time
+		want         ctrl.Result
+		expired      bool
 	}{
-		{name: "no TTL", publishState: apiv1alpha2.CheckpointPublishStatePublished, clock: now},
-		{name: "legacy checkpoint", clock: now},
-		{name: "future TTL", expireTime: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "imminent TTL", expireTime: &nearDeadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "accepted reset overrides TTL", expireTime: &deadline, acceptedReset: &newerReset, clock: newerReset.Time},
-		{name: "equal reset keeps future TTL", expireTime: &deadline, acceptedReset: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "equal reset keeps due TTL", expireTime: &deadline, acceptedReset: &deadline, clock: deadline.Time, expired: true},
-		{name: "TTL already expired", expireTime: &deadline, clock: deadline.Add(time.Second), expired: true},
+		{
+			name:         "unlimited retention stays idle",
+			publishState: apiv1alpha2.CheckpointPublishStatePublished,
+			retention:    &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited},
+			clock:        now,
+		},
+		{
+			name:       "unlimited ignores past runtime expireTime",
+			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited},
+			expireTime: &pastRuntime,
+			clock:      now,
+		},
+		{
+			name:       "duration retention future deadline caps requeue at PausedRequeueInterval",
+			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Hour}},
+			expireTime: &pastRuntime,
+			clock:      now,
+			want:       ctrl.Result{RequeueAfter: PausedRequeueInterval},
+		},
+		{
+			name:      "duration retention imminent deadline wakes on exact remaining duration",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2*time.Minute - time.Second),
+			want:      ctrl.Result{RequeueAfter: time.Second},
+		},
+		{
+			name:      "duration retention due expires checkpoint",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2 * time.Minute),
+			expired:   true,
+		},
+		{
+			name:      "duration retention past expires checkpoint",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2*time.Minute + time.Second),
+			expired:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
 				sandbox.Spec.ExpireTime = tc.expireTime
-				sandbox.Spec.ResetRevision = tc.acceptedReset
-				sandbox.Status.Runtime.AcceptedResetRevision = tc.acceptedReset
+				sandbox.Spec.PausedRetention = tc.retention
 				sandbox.Status.Runtime.Checkpoint.PublishState = tc.publishState
+				sandbox.Status.Runtime.Checkpoint.PausedAt = &pausedAt
+				_, err := lifecycle.AcceptPause(sandbox, "", now, reconcilerRetentionConfig(nil))
+				require.NoError(t, err)
+				if pause, readErr := lifecycle.ReadPause(sandbox); readErr == nil && pause != nil {
+					sandbox.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
+				}
 			})
 			reconciler.Now = func() time.Time { return tc.clock }
 
@@ -78,73 +112,38 @@ func TestStablePausedSandboxScheduling(t *testing.T) {
 	}
 }
 
-func TestPausedSandboxUsesUpdatedTTLOnRecheck(t *testing.T) {
-	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	original := metav1.NewTime(start.Add(ReadyRequeueInterval))
-	extended := metav1.NewTime(original.Add(time.Minute))
-	shortened := metav1.NewTime(original.Add(-time.Second))
-	for _, tc := range []struct {
-		name             string
-		expire           *metav1.Time
-		expiresOnRecheck bool
-	}{
-		{name: "extended", expire: &extended},
-		{name: "shortened", expire: &shortened, expiresOnRecheck: true},
-		{name: "cleared"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
-				sandbox.Spec.ExpireTime = &original
-			})
-			now := start
-			reconciler.Now = func() time.Time { return now }
-			request := requestFor(current.Name)
-			result, err := reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
-
-			now = original.Add(-2 * time.Second)
-			current.Spec.ExpireTime = tc.expire
-			require.NoError(t, reconciler.Update(t.Context(), current))
-			result, err = reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			var want ctrl.Result
-			if tc.expire != nil {
-				want.RequeueAfter = ReadyRequeueInterval
-			}
-			require.Equal(t, want, result)
-			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
-
-			now = original.Time
-			result, err = reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			if tc.expiresOnRecheck {
-				require.Equal(t, ctrl.Result{}, result)
-				requirePausedSandboxExpired(t, reconciler, current.Name)
-				return
-			}
-			require.Equal(t, want, result)
-			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
-		})
+func reconcilerRetentionConfig(r *SandboxReconciler) lifecycle.RetentionConfig {
+	if r == nil {
+		return lifecycle.DefaultRetentionConfig()
 	}
+	return r.retentionConfig()
 }
 
-func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
+func TestPausedSandboxRechecksRetentionAfterWallClockJump(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	deadline := metav1.NewTime(now.Add(4 * time.Hour))
+	pausedAt := metav1.NewTime(now)
 	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
-		sandbox.Spec.ExpireTime = &deadline
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 4 * time.Hour},
+		}
+		sandbox.Status.Runtime.Checkpoint.PausedAt = &pausedAt
+		_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+		require.NoError(t, err)
+		if pause, readErr := lifecycle.ReadPause(sandbox); readErr == nil && pause != nil {
+			sandbox.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
+		}
 	})
 	reconciler.Now = func() time.Time { return now }
 
 	request := requestFor(current.Name)
 	result, err := reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
+	require.Equal(t, ctrl.Result{RequeueAfter: PausedRequeueInterval}, result)
 	require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
 
-	// Run the scheduled recheck with the wall clock now past the deadline.
-	now = deadline.Add(time.Second)
+	// Run the scheduled recheck with the wall clock now past paused retention.
+	now = now.Add(4*time.Hour + time.Second)
 	result, err = reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
@@ -152,6 +151,7 @@ func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
 }
 
 func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name      string
 		configure func(*apiv1alpha2.Sandbox)
@@ -169,14 +169,20 @@ func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
 			sandbox.Status.Placement.Recovery = &apiv1alpha2.RecoveryStatus{}
 		}},
 		{name: "assignment annotation remains", configure: func(sandbox *apiv1alpha2.Sandbox) {
-			sandbox.Annotations = map[string]string{assignment.AnnotationAssignment: `{"fastletName":"fastlet-a"}`}
+			sandbox.Annotations[assignment.AnnotationAssignment] = `{"fastletName":"fastlet-a"}`
 		}},
 		{name: "bootstrap affinity remains", configure: func(sandbox *apiv1alpha2.Sandbox) {
-			sandbox.Annotations = map[string]string{assignment.AnnotationPlacementAffinity: `{"mode":"Required","fastletName":"fastlet-a","fastletPodUid":"pod-a","sourceSnapshotName":"publishing-source"}`}
+			sandbox.Annotations[assignment.AnnotationPlacementAffinity] = `{"mode":"Required","fastletName":"fastlet-a","fastletPodUid":"pod-a","sourceSnapshotName":"publishing-source"}`
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reconciler, current := seedPausedControllerSandbox(t, tc.configure)
+			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
+				sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+				_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+				require.NoError(t, err)
+				tc.configure(sandbox)
+			})
+			reconciler.Now = func() time.Time { return now }
 			result, err := reconciler.Reconcile(t.Context(), requestFor(current.Name))
 			require.NoError(t, err)
 			require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
@@ -186,10 +192,15 @@ func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
 }
 
 func TestPausedSandboxRetriesPlacementRepair(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+		_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+		require.NoError(t, err)
 		sandbox.Status.Placement.FastletName = "fastlet-a"
 		sandbox.Status.Placement.FastletPodUID = "pod-a"
 	})
+	reconciler.Now = func() time.Time { return now }
 	base := reconciler.Orchestrator.Client
 	writeErr := errors.New("cannot persist placement repair")
 	reconciler.Orchestrator.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
@@ -266,6 +277,7 @@ func TestPauseEntersRuntimePublishingOnLocalConsumableAndKeepsUploadTask(t *test
 	}
 	current.Finalizers = []string{FinalizerName}
 	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
 	require.NoError(t, reconciler.Update(context.Background(), current))
 
 	// First reconcile captures Publishing+LocalConsumable, persists checkpoint
@@ -401,7 +413,7 @@ func TestPauseLocalConsumableFalseWaitsForSucceededBeforeRelease(t *testing.T) {
 
 	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, res)
+	require.Equal(t, ctrl.Result{RequeueAfter: PausedRequeueInterval}, res)
 }
 
 func TestReconcilePublishingPauseFailureAndPodLossModes(t *testing.T) {
@@ -735,6 +747,7 @@ func TestFastPathPauseActiveYieldsReconcileUntilRelease(t *testing.T) {
 	fastlet.runtimes[string(current.UID)] = "running"
 	current.Finalizers = []string{FinalizerName}
 	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
 	require.NoError(t, reconciler.Update(context.Background(), current))
 
 	release := reconciler.Orchestrator.BeginFastPathPause(client.ObjectKeyFromObject(current))
@@ -993,9 +1006,15 @@ func TestLifecycleTerminationCancelsPublishingCheckpointUpload(t *testing.T) {
 
 	t.Run("expiration", func(t *testing.T) {
 		reconciler, fastlet, sandbox := seedPublishing(t)
-		past := metav1.NewTime(time.Now().Add(-time.Minute))
-		sandbox.Spec.ExpireTime = &past
+		past := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: time.Minute},
+		}
 		require.NoError(t, reconciler.Update(context.Background(), sandbox))
+		sandbox = getControllerSandbox(t, reconciler, sandbox.Name)
+		sandbox.Status.Runtime.Checkpoint.PausedAt = &past
+		require.NoError(t, reconciler.Status().Update(context.Background(), sandbox))
 		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 		require.NoError(t, err)
 		fastlet.mu.Lock()
@@ -1138,6 +1157,38 @@ func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
 	busyResp.ActivePublishingTasks = 1
 	require.False(t, drainResponseEmpty(&busyResp, false), "active publishing tasks/pins must block Pod deletion during drain")
 
+	terminalFailed := apiv1alpha2.Sandbox{
+		Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+		Status: apiv1alpha2.SandboxStatus{
+			Placement: apiv1alpha2.PlacementStatus{
+				FastletName:   "fastlet-d",
+				FastletPodUID: "pod-d",
+				Attempt:       1,
+			},
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:      apiv1alpha2.RuntimeFailed,
+				Generation: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					FastletName:   "fastlet-d",
+					FastletPodUID: "pod-d",
+					PublishState:  apiv1alpha2.CheckpointPublishStatePublishing,
+				},
+			},
+		},
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(&terminalFailed, assignment.AssignmentEnvelope{
+		Version:             assignment.AssignmentEnvelopeVersion,
+		FastletName:         "fastlet-d",
+		FastletPodUID:       "pod-d",
+		Attempt:             1,
+		InstanceGeneration:  1,
+		RouteGeneration:     1,
+		RuntimeInstanceID:   "inst-d",
+		RuntimeProfileHash:  "runtime",
+		ResourceProfileHash: "resources",
+		InfraRevision:       "infra",
+	}))
+
 	counts := publishingCheckpointsByPod([]apiv1alpha2.Sandbox{
 		{
 			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
@@ -1159,9 +1210,30 @@ func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
 				},
 			}},
 		},
+		{
+			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+			Status: apiv1alpha2.SandboxStatus{
+				Runtime: apiv1alpha2.RuntimeStatus{
+					State: apiv1alpha2.RuntimeFailed,
+					Checkpoint: &apiv1alpha2.CheckpointStatus{
+						FastletName:   "fastlet-c",
+						FastletPodUID: "pod-c",
+						PublishState:  apiv1alpha2.CheckpointPublishStatePublishing,
+					},
+				},
+				Conditions: []metav1.Condition{{
+					Type:   apiv1alpha2.SandboxConditionReady,
+					Status: metav1.ConditionFalse,
+					Reason: ReasonCheckpointPublishLost,
+				}},
+			},
+		},
+		terminalFailed,
 	}, "pool-a")
 	require.Equal(t, 1, counts["fastlet-a/pod-a"])
 	require.Zero(t, counts["fastlet-b/pod-b"])
+	require.Zero(t, counts["fastlet-c/pod-c"])
+	require.Zero(t, counts["fastlet-d/pod-d"])
 }
 
 func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
@@ -2813,4 +2885,290 @@ func TestMarkCheckpointPublishLostResolvesActiveRestoreAssignment(t *testing.T) 
 		require.GreaterOrEqual(t, fastlet.deleteCall, 1, "markCheckpointPublishLost must tombstone/delete assignment on Fastlet before clearing")
 		fastlet.mu.Unlock()
 	})
+}
+
+func TestPublishingPollIntervalBackoff(t *testing.T) {
+	now := time.Now()
+	recent := metav1.NewTime(now.Add(-5 * time.Second))
+	aged := metav1.NewTime(now.Add(-15 * time.Second))
+
+	require.Equal(t, 500*time.Millisecond, publishingPollInterval(&recent, now, time.Second))
+	require.Equal(t, 3*time.Second, publishingPollInterval(&aged, now, time.Second))
+	require.Equal(t, 5*time.Second, publishingPollInterval(&aged, now, 2*time.Second))
+	// Fast sub-second test overrides stay unthrottled.
+	require.Equal(t, 50*time.Millisecond, publishingPollInterval(&aged, now, 50*time.Millisecond))
+}
+
+func TestProjectResumeFromCheckpointTerminalFailureSurfacesRuntimeFailed(t *testing.T) {
+	now := metav1.Now()
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-resume-fail", Namespace: "default", UID: "uid-resume-fail", Generation: 3},
+		Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStateRunning},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:            apiv1alpha2.RuntimeResuming,
+				PausedExpireTime: &now,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:   "ckpt-1",
+					ManifestRef:    "s3://bucket/ckpt-1/manifest.json",
+					ArtifactDigest: "sha256:ckpt1",
+					PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+				},
+			},
+		},
+	}
+	observed := &fastletapi.SandboxStatus{
+		SandboxID: string(sbx.UID),
+		Runtime: fastletapi.RuntimeObservation{
+			State:   fastletapi.RuntimeStateFailed,
+			Message: "import vault state: unknown vault key id",
+		},
+	}
+
+	orchestration.ProjectObservedStatus(&sbx.Status, sbx, observed)
+	projectResumeFromCheckpoint(&sbx.Status, sbx, observed)
+
+	require.Equal(t, apiv1alpha2.RuntimeFailed, sbx.Status.Runtime.State, "terminal resume failure must not be overwritten back to RuntimeResuming")
+	require.Nil(t, sbx.Status.Runtime.Checkpoint, "terminal RuntimeFailed must clear Checkpoint to stay consistent with CheckpointActive()")
+	require.Nil(t, sbx.Status.Runtime.PausedExpireTime)
+	require.Zero(t, sbx.Status.Runtime.PauseAttempt)
+	require.True(t, sbx.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
+}
+
+func TestReconcileEnsureRollsBackPreLaunchColdResumeFailurePreservingCheckpoint(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	// First let controller reconcile once to populate resolved resources & assignment.
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	assign, err := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, err)
+	require.NotNil(t, assign)
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[lifecycle.AnnotationResume] = `{"pauseID":"p1","checkpointID":"ckpt-cold-vault"}`
+	require.NoError(t, reconciler.Update(ctx, current))
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	now := metav1.Now()
+	current.Status.Placement = assign.StatusPlacement()
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimeResuming,
+		Generation: assign.InstanceGeneration,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-cold-vault",
+			ManifestRef:    "s3://bucket/ckpt-cold-vault/manifest.json",
+			ArtifactDigest: "sha256:coldvault1",
+			PausedAt:       &now,
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+		},
+	}
+	current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+
+	fastlet.mu.Lock()
+	fastlet.ensurePhase = "failed-checkpoint-preserved"
+	fastlet.runtimes[string(current.UID)] = "failed-checkpoint-preserved"
+	fastlet.mu.Unlock()
+
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.True(t, res.Requeue || res.RequeueAfter == 0)
+
+	updated := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, updated.Spec.State, "pre-launch cold resume failure must revert spec.state to Paused for retry")
+	require.Equal(t, apiv1alpha2.RuntimePaused, updated.Status.Runtime.State)
+	require.True(t, updated.Status.Runtime.CheckpointActive(), "checkpoint must remain active and protected from GC")
+	require.NotNil(t, updated.Status.Runtime.Checkpoint)
+	require.Equal(t, "ckpt-cold-vault", updated.Status.Runtime.Checkpoint.CheckpointID)
+	require.Empty(t, updated.Status.Placement.FastletName)
+	require.Equal(t, assign.Attempt, updated.Status.Placement.Attempt)
+	require.Equal(t, assign.RouteGeneration+1, updated.Status.DataPlane.RouteGeneration, "consumed route generation must advance")
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "ResumeFailed"))
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "ResumeFailed"))
+	env, envErr := assignment.AssignmentFromAnnotation(updated)
+	require.NoError(t, envErr)
+	require.Nil(t, env, "consumed assignment annotation must be cleared")
+	require.Empty(t, updated.Annotations[lifecycle.AnnotationResume], "resume annotation must be cleared for clean retry")
+
+	fastlet.mu.Lock()
+	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "failed pre-launch attempt must be deleted/tombstoned on Fastlet")
+	require.Zero(t, fastlet.snapshotDeleteCall, "preserved checkpoint must not be canceled or deleted")
+	fastlet.mu.Unlock()
+}
+
+func TestRollbackPreLaunchColdResumePersistsBeforeAsyncDeleteAndFencesConcurrentReset(t *testing.T) {
+	t.Run("async Stopping poll after Delete continues rollback via reconcilePause without losing checkpoint", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := newControllerHarness(t)
+		ctx := context.Background()
+
+		reconcileTwice(t, reconciler, sandbox.Name)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		assign, err := assignment.AssignmentFromAnnotation(current)
+		require.NoError(t, err)
+		require.NotNil(t, assign)
+
+		now := metav1.Now()
+		current.Status.Placement = assign.StatusPlacement()
+		current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:      apiv1alpha2.RuntimeResuming,
+			Generation: assign.InstanceGeneration,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-cold-async-del",
+				ManifestRef:    "s3://bucket/ckpt-cold-async-del/manifest.json",
+				ArtifactDigest: "sha256:coldasync1",
+				PausedAt:       &now,
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+		require.NoError(t, reconciler.Status().Update(ctx, current))
+
+		// Simulate Fastlet Delete failing transiently on the first call (runtime still present,
+		// so RuntimeGone would be false / Stopping on subsequent polls).
+		fastlet.mu.Lock()
+		fastlet.ensurePhase = "failed-checkpoint-preserved"
+		fastlet.runtimes[string(current.UID)] = "failed-checkpoint-preserved"
+		fastlet.deleteErr = errors.New("async delete still stopping")
+		fastlet.mu.Unlock()
+
+		res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+		require.ErrorContains(t, err, "async delete still stopping")
+		require.Equal(t, DeletionPollInterval, res.RequeueAfter)
+
+		// Durable rollback intent is ALREADY persisted before deletion finished!
+		mid := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, mid.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimePaused, mid.Status.Runtime.State)
+		require.NotNil(t, mid.Status.Runtime.Checkpoint)
+		midEnv, envErr := assignment.AssignmentFromAnnotation(mid)
+		require.NoError(t, envErr)
+		require.NotNil(t, midEnv, "assignment annotation must stay persisted until async delete confirms gone")
+
+		// Even if Fastlet now reports Stopping (no CheckpointPreserved), the next
+		// reconcile enters reconcilePause -> cleanupSupersededResumeAssignment and completes cleanly.
+		fastlet.mu.Lock()
+		fastlet.deleteErr = nil
+		fastlet.runtimes[string(current.UID)] = "stopping"
+		fastlet.mu.Unlock()
+
+		_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+		require.NoError(t, err)
+		final := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, final.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimePaused, final.Status.Runtime.State)
+		require.True(t, final.Status.Runtime.CheckpointActive())
+		require.NotNil(t, final.Status.Runtime.Checkpoint)
+		require.Equal(t, "ckpt-cold-async-del", final.Status.Runtime.Checkpoint.CheckpointID)
+		require.Empty(t, final.Status.Placement.FastletName)
+		finalEnv, envErr := assignment.AssignmentFromAnnotation(final)
+		require.NoError(t, envErr)
+		require.Nil(t, finalEnv)
+	})
+
+	t.Run("concurrent spec.resetRevision fences both rollback CAS writes", func(t *testing.T) {
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		ctx := context.Background()
+
+		reconcileTwice(t, reconciler, sandbox.Name)
+		assigned := getControllerSandbox(t, reconciler, sandbox.Name)
+		assign, err := assignment.AssignmentFromAnnotation(assigned)
+		require.NoError(t, err)
+		require.NotNil(t, assign)
+
+		now := metav1.Now()
+		assigned.Status.Placement = assign.StatusPlacement()
+		assigned.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:      apiv1alpha2.RuntimeResuming,
+			Generation: assign.InstanceGeneration,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-cold-reset-race",
+				ManifestRef:    "s3://bucket/ckpt-cold-reset-race/manifest.json",
+				ArtifactDigest: "sha256:coldreset1",
+				PausedAt:       &now,
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, reconciler.Status().Update(ctx, assigned))
+		assignedSnapshot := getControllerSandbox(t, reconciler, sandbox.Name)
+
+		// Concurrently advance spec.resetRevision while the old failed resume is observed.
+		resetAt := metav1.NewTime(time.Now().Add(time.Second))
+		live := assignedSnapshot.DeepCopy()
+		live.Spec.State = apiv1alpha2.SandboxStateRunning
+		live.Spec.ResetRevision = &resetAt
+		require.NoError(t, reconciler.Update(ctx, live))
+
+		obs := controllerObservation(string(assignedSnapshot.UID), "failed-checkpoint-preserved")
+		setControllerObservationIdentity(obs, fastletapi.SandboxIdentity{
+			SandboxUID:         string(assignedSnapshot.UID),
+			InstanceGeneration: assign.InstanceGeneration,
+			RuntimeInstanceID:  assign.RuntimeInstanceID,
+			AssignmentAttempt:  assign.Attempt,
+			RouteGeneration:    assign.RouteGeneration,
+		})
+
+		rolledBack, err := reconciler.rollbackPreLaunchColdResumeStatus(ctx, assignedSnapshot, obs, obs.Runtime.Message)
+		require.NoError(t, err)
+		require.False(t, rolledBack, "status rollback must abort when spec.resetRevision advanced")
+
+		paused, err := reconciler.rollbackPreLaunchColdResumeSpec(ctx, assignedSnapshot, obs)
+		require.NoError(t, err)
+		require.Nil(t, paused, "spec rollback must not overwrite Running reset intent with Paused")
+
+		after := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.SandboxStateRunning, after.Spec.State)
+		require.Equal(t, apiv1alpha2.RuntimeResuming, after.Status.Runtime.State)
+	})
+}
+
+func TestReconcileEnsureCancelsPublishingUploadOnTerminalResumeFailure(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	assign, err := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, err)
+	require.NotNil(t, assign)
+
+	now := metav1.Now()
+	current.Status.Placement = assign.StatusPlacement()
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimeResuming,
+		Generation: assign.InstanceGeneration,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-pub-term",
+			ManifestRef:    "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("e", 64),
+			ArtifactDigest: strings.Repeat("e", 64),
+			PausedAt:       &now,
+			FastletName:    "fastlet-a",
+			FastletPodUID:  "pod-a",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+		},
+	}
+	current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlanePending, RouteGeneration: assign.RouteGeneration}
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectPhase = fastletapi.SnapshotPhasePublishing
+	fastlet.ensurePhase = "failed"
+	fastlet.runtimes[string(current.UID)] = "failed"
+	fastlet.mu.Unlock()
+
+	_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	updated := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
+	require.Nil(t, updated.Status.Runtime.Checkpoint, "terminal resume failure must clear Checkpoint")
+
+	fastlet.mu.Lock()
+	require.GreaterOrEqual(t, fastlet.snapshotDeleteCall, 1, "terminal resume failure must cancel superseded Publishing upload")
+	require.NotNil(t, fastlet.lastSnapshotDelete)
+	require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "ckpt-pub-term", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+	fastlet.mu.Unlock()
 }

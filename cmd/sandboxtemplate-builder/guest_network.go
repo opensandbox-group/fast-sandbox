@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -21,10 +22,6 @@ const (
 	bakedGuestGateway = "172.30.0.1"
 	bakedGuestNetmask = "255.255.255.0"
 	bakedGuestMTU     = 1500
-
-	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
-	// callers (e.g. execd) do not block after restore.
-	baseGuestBootArgs = "console=ttyS0 reboot=k panic=1 pci=off nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
 )
 
 type bakedGuestNetwork struct {
@@ -76,8 +73,15 @@ func resolveBakedGuestNetworkFromCIDR(raw string) (bakedGuestNetwork, error) {
 	}, nil
 }
 
-func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec) (string, error) {
-	return bakedNetworkBootArgs(baseGuestBootArgs + " init=" + guestInitPath(spec))
+func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (string, error) {
+	args := "console=ttyS0 reboot=k panic=1"
+	if !pciEnabled {
+		args += " pci=off"
+	}
+	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
+	// callers (e.g. execd) do not block after restore.
+	args += " nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
+	return bakedNetworkBootArgs(args + " init=" + guestInitPath(spec))
 }
 
 func bakedNetworkBootArgs(base string) (string, error) {
@@ -94,13 +98,17 @@ func bakedNetworkBootArgs(base string) (string, error) {
 // ensureBuildTap creates the transient host TAP and brings it up so guest TX
 // does not fail with EIO while the build VM runs.
 func ensureBuildTap() error {
-	if err := runCmd("ip", "tuntap", "add", "dev", buildTap, "mode", "tap"); err != nil {
+	return ensureBuildTapContext(context.Background())
+}
+
+func ensureBuildTapContext(ctx context.Context) error {
+	if err := runCmdContext(ctx, "ip", "tuntap", "add", "dev", buildTap, "mode", "tap"); err != nil {
 		return fmt.Errorf("create build tap %s: %w", buildTap, err)
 	}
-	if err := runCmd("ip", "link", "set", "dev", buildTap, "address", guestnetwork.GatewayMAC); err != nil {
+	if err := runCmdContext(ctx, "ip", "link", "set", "dev", buildTap, "address", guestnetwork.GatewayMAC); err != nil {
 		return fmt.Errorf("set build tap %s gateway MAC: %w", buildTap, err)
 	}
-	if err := runCmd("ip", "link", "set", "dev", buildTap, "up"); err != nil {
+	if err := runCmdContext(ctx, "ip", "link", "set", "dev", buildTap, "up"); err != nil {
 		return fmt.Errorf("bring build tap %s up: %w", buildTap, err)
 	}
 	return nil

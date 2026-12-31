@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -48,18 +47,18 @@ const (
 	maxRelayResponseSize = 128 << 10
 )
 
-// ErrOwnerRetired means this identity cannot be admitted again. Retrying the
-// same owner cannot make progress; a new runtime generation is required.
-var ErrOwnerRetired = errors.New("Sandbox owner is retired")
+// ErrAttachmentTerminal reports that the runtime attachment has already been
+// deleted and cannot be re-admitted; a newer runtime generation is required.
+var ErrAttachmentTerminal = errors.New("Action Binding state is terminal for this runtime attachment")
 
 type Caller interface {
-	Status(context.Context, int32, string) (actionapi.HandlerStatus, error)
+	Status(context.Context, int32) (actionapi.HandlerStatus, error)
 	Invoke(context.Context, int32, actionapi.Request) error
 	// Relay delivers one opaque payload to a Handler's loopback port on
 	// behalf of a fence-validated Sandbox and returns the Handler's HTTP
 	// status and body verbatim: any response status is a result, and only
 	// transport failures are errors.
-	Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (int, []byte, error)
+	Relay(ctx context.Context, port int32, sandboxUID, method, path string, body []byte) (int, []byte, error)
 }
 
 type HTTPCaller struct{ client *http.Client }
@@ -82,12 +81,41 @@ func NewHTTPCaller() *HTTPCaller {
 	}}
 }
 
-func (c *HTTPCaller) Status(ctx context.Context, port int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	path, err := statusEndpoint(apiVersion)
-	if err != nil {
-		return actionapi.HandlerStatus{}, err
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(port, path), nil)
+// HandlerHTTPError records a non-200 HTTP response from a Pod-local Action
+// Handler. 5xx, 408, and 429 responses are classified as transient so startup
+// recovery retries rather than tearing down healthy VMs; 4xx failures (e.g.,
+// 400/404/409 vault decrypt/AAD/unknown-kid errors) are deterministic.
+type HandlerHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HandlerHTTPError) Error() string {
+	return fmt.Sprintf("action Handler returned HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+func (e *HandlerHTTPError) IsTransient() bool {
+	return e.StatusCode >= http.StatusInternalServerError ||
+		e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests
+}
+
+// HandlerNotReadyError indicates the Action Handler responded to /status with
+// ready=false (e.g., still initializing during a concurrent Pod restart).
+type HandlerNotReadyError struct {
+	Message string
+}
+
+func (e *HandlerNotReadyError) Error() string {
+	return fmt.Sprintf("action Handler is not ready: %s", e.Message)
+}
+
+func (e *HandlerNotReadyError) IsTransient() bool {
+	return true
+}
+
+func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerStatus, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(port, statusPath), nil)
 	if err != nil {
 		return actionapi.HandlerStatus{}, err
 	}
@@ -101,14 +129,20 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32, apiVersion string) 
 		return actionapi.HandlerStatus{}, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return actionapi.HandlerStatus{}, fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(body)), 512))
+		return actionapi.HandlerStatus{}, &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(body)), 512),
+		}
 	}
 	var result actionapi.HandlerStatus
 	if err := json.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("decode Action Handler status: %w", err)
 	}
-	if result.APIVersion != apiVersion || result.InstanceID == "" || !result.Ready || apiVersion == actionapi.APIVersionV2 && !result.OwnerStatus {
-		return result, fmt.Errorf("action Handler is not ready: %s", result.Message)
+	if result.APIVersion != actionapi.APIVersion {
+		return result, fmt.Errorf("action Handler returned unsupported apiVersion %q (want %q)", result.APIVersion, actionapi.APIVersion)
+	}
+	if strings.TrimSpace(result.InstanceID) == "" || !result.Ready {
+		return result, &HandlerNotReadyError{Message: result.Message}
 	}
 	return result, nil
 }
@@ -118,18 +152,14 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 	if err != nil {
 		return err
 	}
-	path, err := actionEndpoint(invocation.APIVersion)
-	if err != nil {
-		return err
-	}
 	ctx, span := observability.StartClient(ctx, "action.handler.invoke",
 		attribute.String("http.request.method", http.MethodPost),
-		attribute.String("url.path", path),
+		attribute.String("url.path", requestPath),
 		attribute.String("fast_sandbox.action_operation", string(invocation.Operation)),
 		attribute.Int64("fast_sandbox.target_port", int64(port)),
 	)
 	defer func() { observability.End(span, resultErr) }()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(port, path), bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(port, requestPath), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -146,7 +176,10 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 		return err
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("action Handler returned HTTP %d: %s", response.StatusCode, truncate(strings.TrimSpace(string(responseBody)), 512))
+		return &HandlerHTTPError{
+			StatusCode: response.StatusCode,
+			Message:    truncate(strings.TrimSpace(string(responseBody)), 512),
+		}
 	}
 	return nil
 }
@@ -163,15 +196,8 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 // actionapi.HeaderSandboxUID header so the Handler can scope per-subject
 // state by the fence-validated identity instead of caller-controlled path
 // segments.
-func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (_ int, _ []byte, resultErr error) {
-	if apiVersion == actionapi.APIVersionV2 {
-		if !owner.Valid() {
-			return 0, nil, errors.New("Actions v2 relay requires a complete Sandbox owner")
-		}
-		path = v2RelayPath(path)
-	} else if apiVersion != actionapi.APIVersion {
-		return 0, nil, fmt.Errorf("unsupported Action apiVersion %q", apiVersion)
-	} else if owner.SandboxUID == "" {
+func (c *HTTPCaller) Relay(ctx context.Context, port int32, sandboxUID, method, path string, body []byte) (_ int, _ []byte, resultErr error) {
+	if sandboxUID == "" {
 		return 0, nil, errors.New("Action relay requires a Sandbox UID")
 	}
 	if method == "" {
@@ -187,14 +213,7 @@ func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, o
 	if err != nil {
 		return 0, nil, err
 	}
-	request.Header.Set(actionapi.HeaderSandboxUID, owner.SandboxUID)
-	if apiVersion == actionapi.APIVersionV2 {
-		encoded, err := json.Marshal(owner)
-		if err != nil {
-			return 0, nil, err
-		}
-		request.Header.Set(actionapi.HeaderOwner, base64.RawURLEncoding.EncodeToString(encoded))
-	}
+	request.Header.Set(actionapi.HeaderSandboxUID, sandboxUID)
 	if len(body) > 0 {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -227,35 +246,6 @@ func readBoundedLimit(reader io.Reader, limit int64) ([]byte, error) {
 	return body, nil
 }
 
-func statusEndpoint(apiVersion string) (string, error) {
-	switch apiVersion {
-	case actionapi.APIVersion:
-		return statusPath, nil
-	case actionapi.APIVersionV2:
-		return "/_fastlet/v2/actions/status", nil
-	default:
-		return "", fmt.Errorf("unsupported Action apiVersion %q", apiVersion)
-	}
-}
-
-func actionEndpoint(apiVersion string) (string, error) {
-	switch apiVersion {
-	case actionapi.APIVersion:
-		return requestPath, nil
-	case actionapi.APIVersionV2:
-		return "/_fastlet/v2/actions", nil
-	default:
-		return "", fmt.Errorf("unsupported Action apiVersion %q", apiVersion)
-	}
-}
-
-func v2RelayPath(path string) string {
-	if strings.HasPrefix(path, "/_fastlet/v2/") {
-		return path
-	}
-	return "/_fastlet/v2/relay" + path
-}
-
 func endpoint(port int32, path string) string {
 	return fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
 }
@@ -269,7 +259,6 @@ type DesiredInput struct {
 
 type Attachment struct {
 	ID                 string
-	APIVersion         string
 	SandboxUID         string
 	FastletPodUID      string
 	SandboxName        string
@@ -306,6 +295,17 @@ type bindingState struct {
 	readyMessage        string
 }
 
+type deleteWaiter struct {
+	id    uint64
+	owner Attachment
+}
+
+type activeExecHandle struct {
+	generation int64
+	attachment Attachment
+	cancel     context.CancelCauseFunc
+}
+
 type sandboxState struct {
 	op chan struct{}
 	mu sync.RWMutex
@@ -319,6 +319,10 @@ type sandboxState struct {
 	attachment        Attachment
 	reachedHooks      []HookCheckpoint
 	terminating       bool
+
+	nextDeleteWaiterID uint64
+	deleteWaiters      []deleteWaiter
+	activeExec         *activeExecHandle
 
 	retryInFlight bool
 	retryDirty    bool
@@ -344,6 +348,72 @@ func (s *sandboxState) lockOperations(ctx context.Context) bool {
 
 func (s *sandboxState) unlockOperations() { s.op <- struct{}{} }
 
+func (s *sandboxState) hasDeleteWaiterLocked(attachment Attachment) bool {
+	for _, waiter := range s.deleteWaiters {
+		if sameOwner(waiter.owner, attachment) {
+			return true
+		}
+	}
+	return false
+}
+
+// beginDeleteWait records delete intent under state.mu before waiting on
+// state.op and preempts any in-flight exec invocation for the same owner so
+// long-lived retry loops cannot starve Delete.
+func (s *sandboxState) beginDeleteWait(expected Attachment) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !sameOwner(s.attachment, expected) {
+		return 0, false
+	}
+	s.nextDeleteWaiterID++
+	id := s.nextDeleteWaiterID
+	s.deleteWaiters = append(s.deleteWaiters, deleteWaiter{id: id, owner: expected})
+	if s.activeExec != nil && sameOwner(s.activeExec.attachment, expected) {
+		s.activeExec.cancel(errExecRevisionObsolete)
+	}
+	return id, true
+}
+
+func (s *sandboxState) endDeleteWait(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.deleteWaiters {
+		if s.deleteWaiters[index].id == id {
+			s.deleteWaiters = append(s.deleteWaiters[:index], s.deleteWaiters[index+1:]...)
+			return
+		}
+	}
+}
+
+func (s *sandboxState) registerActiveExec(generation int64, attachment Attachment, cancel context.CancelCauseFunc) (*activeExecHandle, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if execRevisionObsoleteLocked(s, generation, attachment) {
+		return nil, false
+	}
+	handle := &activeExecHandle{generation: generation, attachment: attachment, cancel: cancel}
+	s.activeExec = handle
+	return handle, true
+}
+
+func (s *sandboxState) unregisterActiveExec(handle *activeExecHandle) {
+	if handle == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.activeExec == handle {
+		s.activeExec = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *sandboxState) preemptObsoleteExecLocked() {
+	if s.activeExec != nil && execRevisionObsoleteLocked(s, s.activeExec.generation, s.activeExec.attachment) {
+		s.activeExec.cancel(errExecRevisionObsolete)
+	}
+}
+
 type handlerObservation struct {
 	instanceID string
 	err        error
@@ -352,7 +422,6 @@ type handlerObservation struct {
 type Manager struct {
 	mu         sync.RWMutex
 	handlers   []apiv1alpha2.ActionHandler
-	apiVersion string
 	byName     map[string]apiv1alpha2.ActionHandler
 	caller     Caller
 	execRunner ExecRunner
@@ -381,22 +450,9 @@ type Manager struct {
 }
 
 func NewManager(handlers []apiv1alpha2.ActionHandler, caller Caller) (*Manager, error) {
-	return NewManagerWithAPIVersion(handlers, actionapi.APIVersion, caller)
-}
-
-// NewManagerWithAPIVersion configures the loopback protocol from the
-// controller-owned runtime plan. The Pool's public ActionHandler list only
-// declares ports and names; it cannot select or override the protocol.
-func NewManagerWithAPIVersion(handlers []apiv1alpha2.ActionHandler, apiVersion string, caller Caller) (*Manager, error) {
 	spec := apiv1alpha2.SandboxPoolSpec{ActionHandlers: handlers}
 	if err := spec.ValidateActionHandlers(); err != nil {
 		return nil, err
-	}
-	if apiVersion == "" {
-		return nil, errors.New("Actions apiVersion is required by the runtime plan")
-	}
-	if apiVersion != actionapi.APIVersion && apiVersion != actionapi.APIVersionV2 {
-		return nil, fmt.Errorf("unsupported Actions apiVersion %q", apiVersion)
 	}
 	if caller == nil {
 		caller = NewHTTPCaller()
@@ -413,19 +469,12 @@ func NewManagerWithAPIVersion(handlers []apiv1alpha2.ActionHandler, apiVersion s
 		}
 	}
 	return &Manager{
-		handlers:   append([]apiv1alpha2.ActionHandler(nil), handlers...),
-		apiVersion: apiVersion, byName: byName, caller: caller, execRunner: OSExecRunner{},
+		handlers: append([]apiv1alpha2.ActionHandler(nil), handlers...),
+		byName:   byName, caller: caller, execRunner: OSExecRunner{},
 		states:   make(map[string]*sandboxState),
 		terminal: make(map[string]Attachment),
 		observed: observed, ready: httpHandlers == 0,
 	}, nil
-}
-
-func (m *Manager) APIVersion() string {
-	if m == nil || m.apiVersion == "" {
-		return actionapi.APIVersion
-	}
-	return m.apiVersion
 }
 
 // HasHooklessExecHandler reports whether any of the named Handlers is an exec
@@ -470,7 +519,7 @@ func (m *Manager) SetExecBackoff(initial, maxWait time.Duration) {
 }
 
 // SetTerminalFailureCallback registers the SandboxManager callback invoked when
-// an exec Action Handler with failurePolicy=FailSandbox fails terminally.
+// an exec Action Handler exhausts its retries and fails terminally.
 func (m *Manager) SetTerminalFailureCallback(fn func(sandboxUID string, attachment Attachment, handlerName, message string)) {
 	m.terminalFailureMu.Lock()
 	m.onTerminalFailure = fn
@@ -497,11 +546,10 @@ var ErrUnknownHandler = errors.New("Action Handler is not declared by the Fastle
 // trusted actionapi.HeaderSandboxUID header on the loopback request. The
 // relay does not touch per-Sandbox Binding state, so a slow Handler never
 // delays Binding reconciliation.
-func (m *Manager) RelayHandler(ctx context.Context, attachment Attachment, name, method, path string, payload []byte) (int, []byte, error) {
+func (m *Manager) RelayHandler(ctx context.Context, sandboxUID, name, method, path string, payload []byte) (int, []byte, error) {
 	m.mu.RLock()
 	handler, found := m.byName[name]
 	caller := m.caller
-	apiVersion := m.apiVersion
 	m.mu.RUnlock()
 	if !found {
 		return 0, nil, ErrUnknownHandler
@@ -509,26 +557,7 @@ func (m *Manager) RelayHandler(ctx context.Context, attachment Attachment, name,
 	if handler.Exec != nil {
 		return 0, nil, fmt.Errorf("exec Action Handler %q does not support HTTP relay", name)
 	}
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return 0, nil, err
-	}
-	if apiVersion == actionapi.APIVersion {
-		return caller.Relay(ctx, handler.TargetHTTPPort, apiVersion, actionapi.Owner{SandboxUID: attachment.SandboxUID}, method, path, payload)
-	}
-	if apiVersion != actionapi.APIVersionV2 {
-		return 0, nil, fmt.Errorf("unsupported Actions apiVersion %q", apiVersion)
-	}
-	state := m.getState(attachment.SandboxUID)
-	if state == nil {
-		return 0, nil, errors.New("Sandbox Action owner is not registered")
-	}
-	state.mu.RLock()
-	current := state.attachment
-	state.mu.RUnlock()
-	if !sameOwner(current, attachment) {
-		return 0, nil, errors.New("handler relay targets a stale Sandbox owner")
-	}
-	return caller.Relay(ctx, handler.TargetHTTPPort, m.apiVersion, ownerFromAttachment(attachment), method, path, payload)
+	return caller.Relay(ctx, handler.TargetHTTPPort, sandboxUID, method, path, payload)
 }
 
 func (m *Manager) notifyChanged(sandboxUID string) {
@@ -572,18 +601,6 @@ func (m *Manager) Ready() bool {
 
 func (m *Manager) Required() bool { return len(m.handlers) > 0 }
 
-func (m *Manager) ValidateAPIVersion(version string) error {
-	version = effectiveAPIVersion(version)
-	want := m.apiVersion
-	if want == "" {
-		want = actionapi.APIVersion
-	}
-	if version != want {
-		return fmt.Errorf("Sandbox Action apiVersion %q does not match Fastlet Handler apiVersion %q", version, want)
-	}
-	return nil
-}
-
 type handlerProbeResult struct {
 	handler apiv1alpha2.ActionHandler
 	status  actionapi.HandlerStatus
@@ -596,29 +613,29 @@ func (m *Manager) probeHandlers(ctx context.Context) []handlerProbeResult {
 		if handler.Exec != nil {
 			results = append(results, handlerProbeResult{
 				handler: handler,
-				status:  actionapi.HandlerStatus{APIVersion: m.apiVersion, InstanceID: execLocalInstanceID, Ready: true, OwnerStatus: true},
+				status:  actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, InstanceID: execLocalInstanceID, Ready: true},
 			})
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
-		status, err := m.caller.Status(probeCtx, handler.TargetHTTPPort, m.apiVersion)
+		status, err := m.caller.Status(probeCtx, handler.TargetHTTPPort)
 		cancel()
 		if err == nil {
-			err = m.validateHandlerStatus(status)
+			err = validateHandlerStatus(status)
 		}
 		results = append(results, handlerProbeResult{handler: handler, status: status, err: err})
 	}
 	return results
 }
 
-func (m *Manager) validateHandlerStatus(status actionapi.HandlerStatus) error {
+func validateHandlerStatus(status actionapi.HandlerStatus) error {
 	switch {
-	case status.APIVersion != m.apiVersion:
-		return fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
+	case status.APIVersion != actionapi.APIVersion:
+		return fmt.Errorf("Action Handler apiVersion %q does not match %q", status.APIVersion, actionapi.APIVersion)
 	case !status.Ready:
 		return errors.New("Action Handler is not ready")
-	case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
-		return errors.New("Action Handler does not support owner-aware Actions v2")
+	case strings.TrimSpace(status.InstanceID) == "":
+		return errors.New("Action Handler did not report an instanceId")
 	default:
 		return nil
 	}
@@ -700,9 +717,6 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 	if specGeneration <= 0 || attachment.SandboxUID == "" || attachment.ID == "" || attachment.RuntimeInstanceID == "" {
 		return nil, 0, errors.New("positive specGeneration, Sandbox UID, attachment ID, and runtime instance ID are required")
 	}
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return nil, 0, err
-	}
 	canonical, signature, err := m.validateDesired(desired)
 	if err != nil {
 		return nil, 0, err
@@ -721,7 +735,7 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 
 	err = m.convergeLocked(ctx, state)
 	statuses, generation := m.Statuses(attachment.SandboxUID)
-	return statusesForDesired(statuses, canonical), generation, err
+	return statuses, generation, err
 }
 
 // RegisterDesired records a complete ordered Binding list without waiting for
@@ -737,9 +751,6 @@ func (m *Manager) RegisterDesired(attachment Attachment, specGeneration int64, d
 func (m *Manager) RegisterDesiredContext(ctx context.Context, attachment Attachment, specGeneration int64, desired []DesiredInput) error {
 	if specGeneration <= 0 || attachment.SandboxUID == "" || attachment.ID == "" || attachment.RuntimeInstanceID == "" {
 		return errors.New("positive specGeneration, Sandbox UID, attachment ID, and runtime instance ID are required")
-	}
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return err
 	}
 	canonical, signature, err := m.validateDesired(desired)
 	if err != nil {
@@ -777,7 +788,7 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 		}
 	}
 	sameAttachment := state.attachment.ID == attachment.ID
-	nextDesired := appendDesired(nil, desired)
+	nextDesired := append([]DesiredInput(nil), desired...)
 	if sameAttachment && len(state.desired) > 0 {
 		prevSensitive := make(map[string]string)
 		for _, prev := range state.desired {
@@ -802,6 +813,7 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 	state.attachment = attachment
 	state.desired = nextDesired
 	state.desiredGeneration, state.desiredSignature = generation, signature
+	state.preemptObsoleteExecLocked()
 	return nil
 }
 
@@ -850,9 +862,6 @@ func (m *Manager) recordHook(sandboxUID string, attachment Attachment, hook acti
 	}
 	if sandboxUID == "" || attachment.SandboxUID != sandboxUID || attachment.ID == "" {
 		return nil, errors.New("Sandbox UID and attachment ID are required for lifecycle Hook")
-	}
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return nil, err
 	}
 	if hook != actionapi.LifecycleHookRuntimeReady && hook != actionapi.LifecycleHookDataPlaneReady {
 		return nil, fmt.Errorf("unsupported lifecycle Hook %q", hook)
@@ -910,7 +919,7 @@ const unattachedBindingMessage = "network attachment has no IP; SetBinding is de
 
 func (m *Manager) convergeLocked(ctx context.Context, state *sandboxState) error { //nolint:gocognit // pre-existing convergence loop; refactor tracked separately
 	state.mu.RLock()
-	desired := appendDesired(nil, state.desired)
+	desired := append([]DesiredInput(nil), state.desired...)
 	generation := state.desiredGeneration
 	attachment := state.attachment
 	oldOrder := append([]string(nil), state.order...)
@@ -1209,97 +1218,16 @@ func (m *Manager) Delete(ctx context.Context, sandboxUID string) error {
 	return m.deleteState(ctx, state, attachment)
 }
 
-// DeleteOwned is the strict Actions v2 path. It preserves the local owner and
-// blocks runtime/slot teardown until each Handler either acknowledges exact
-// owner removal or a read-back proves that exact owner is already retired.
-func (m *Manager) DeleteOwned(ctx context.Context, attachment Attachment) error {
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return err
-	}
-	if m.APIVersion() == actionapi.APIVersion {
-		return m.Delete(ctx, attachment.SandboxUID)
-	}
-	if m.APIVersion() != actionapi.APIVersionV2 {
-		return fmt.Errorf("unsupported Actions apiVersion %q", m.APIVersion())
-	}
-	if !ownerFromAttachment(attachment).Valid() {
-		return errors.New("Actions v2 Delete requires a complete Sandbox owner")
-	}
-	state := m.getState(attachment.SandboxUID)
-	if state == nil {
-		return m.deleteRemoteOwner(ctx, attachment, 0)
-	}
-	state.mu.RLock()
-	current := state.attachment
-	state.mu.RUnlock()
-	if !sameOwner(current, attachment) {
-		return errors.New("Delete targets a stale Sandbox owner")
-	}
-	return m.deleteState(ctx, state, attachment)
-}
-
-// ConfirmOwnerRetired performs a read-only confirmation that every configured
-// Handler has retired the exact Actions v2 owner. Runtime teardown uses this
-// after asynchronous lifecycle paths, where a previous REMOVE may have failed
-// or its result may be unknown.
-func (m *Manager) ConfirmOwnerRetired(ctx context.Context, attachment Attachment) error {
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return err
-	}
-	if m.APIVersion() != actionapi.APIVersionV2 || !ownerFromAttachment(attachment).Valid() {
-		return errors.New("Actions v2 retirement confirmation requires a complete owner")
-	}
-	owner := ownerFromAttachment(attachment)
-	for _, handler := range m.handlers {
-		if handler.Exec != nil {
-			continue
-		}
-		observed, err := m.observeOwner(ctx, handler.TargetHTTPPort, owner)
-		if err != nil {
-			return fmt.Errorf("confirm Action Handler %s owner retirement: %w", handler.Name, err)
-		}
-		if observed.State != actionapi.OwnerStateRetired {
-			return fmt.Errorf("Action Handler %s still owns the Sandbox", handler.Name)
-		}
-	}
-	return nil
-}
-
-// CheckCreateOwner consumes the durable retirement fence before runtime boot.
-// A current observation is not a claim that retirement is not in progress.
-func (m *Manager) CheckCreateOwner(ctx context.Context, attachment Attachment) error {
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
-		return err
-	}
-	if m.APIVersion() != actionapi.APIVersionV2 || !ownerFromAttachment(attachment).Valid() {
-		return errors.New("Actions v2 create fence requires a complete Sandbox owner")
-	}
-	probeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var probes sync.WaitGroup
-	errs := make([]error, len(m.handlers))
-	for index, handler := range m.handlers {
-		if handler.Exec != nil {
-			continue
-		}
-		probes.Go(func() {
-			observed, err := m.observeOwner(probeCtx, handler.TargetHTTPPort, ownerFromAttachment(attachment))
-			if err != nil {
-				errs[index] = fmt.Errorf("check Action Handler %s owner retirement fence: %w", handler.Name, err)
-			} else if observed.State == actionapi.OwnerStateRetired {
-				errs[index] = ErrOwnerRetired
-			}
-			if errs[index] != nil {
-				cancel()
-			}
-		})
-	}
-	probes.Wait()
-	return errors.Join(errs...)
-}
-
 func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected Attachment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sandboxUID := expected.SandboxUID
+	waiterID, ok := state.beginDeleteWait(expected)
+	if !ok {
+		return errors.New("Delete owner changed while waiting for Action operations")
+	}
+	defer state.endDeleteWait(waiterID)
 	if !state.lockOperations(ctx) {
 		return ctx.Err()
 	}
@@ -1310,7 +1238,7 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 		state.mu.Unlock()
 		return errors.New("Delete owner changed while waiting for Action operations")
 	}
-	if state.terminating && effectiveAPIVersion(expected.APIVersion) != actionapi.APIVersionV2 {
+	if state.terminating {
 		state.mu.Unlock()
 		return nil
 	}
@@ -1330,15 +1258,6 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 		}
 	}
 	state.mu.Unlock()
-	if effectiveAPIVersion(attachment.APIVersion) == actionapi.APIVersionV2 {
-		// Retirement and its confirmation cover every declared Handler, including
-		// unbound Handlers and SETs whose ACK was lost before local recording.
-		if err := m.deleteRemoteOwner(ctx, attachment, generation); err != nil {
-			return err
-		}
-		m.finishDelete(sandboxUID, state, attachment)
-		return nil
-	}
 	// REMOVE_BINDING is sequenced best-effort: this Delete forgets the state
 	// and the terminal fence prevents any re-send, so a lost call leaves a
 	// stale subject (policy + credential vault) registered on the Handler
@@ -1370,73 +1289,6 @@ func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected
 	}
 	m.finishDelete(sandboxUID, state, attachment)
 	return result
-}
-
-func (m *Manager) deleteRemoteOwner(ctx context.Context, attachment Attachment, generation int64) error {
-	for index := len(m.handlers) - 1; index >= 0; index-- {
-		if err := m.deleteRemoteHandler(ctx, m.handlers[index].Name, attachment, generation); err != nil {
-			return err
-		}
-	}
-	m.mu.Lock()
-	current, found := m.terminal[attachment.SandboxUID]
-	if !found || attachmentAfter(attachment, current) {
-		m.terminal[attachment.SandboxUID] = attachment
-	}
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *Manager) deleteRemoteHandler(ctx context.Context, name string, attachment Attachment, generation int64) error {
-	handler := m.byName[name]
-	if handler.Exec != nil {
-		return nil
-	}
-	owner := ownerFromAttachment(attachment)
-	observed, err := m.observeOwner(ctx, handler.TargetHTTPPort, owner)
-	if err != nil {
-		return fmt.Errorf("read back Action Handler %s owner before REMOVE: %w", name, err)
-	}
-	if observed.State == actionapi.OwnerStateRetired {
-		return nil
-	}
-	if (observed.State != actionapi.OwnerStateCurrent && observed.State != actionapi.OwnerStateAbsent) || !observed.Owner.Matches(owner) {
-		return fmt.Errorf("Action Handler %s reports an unknown or mismatched owner", name)
-	}
-	instanceID, _ := m.handlerInstance(name)
-	request := buildRequest(actionapi.OperationRemoveBinding, stableInvocationID(actionapi.OperationRemoveBinding, name, instanceID, generation, attachment, "", "terminal"), generation, attachment)
-	if err := m.caller.Invoke(ctx, handler.TargetHTTPPort, request); err == nil {
-		return nil
-	} else {
-		// A transport error or non-2xx may be an ACK loss. Read back before
-		// any later explicit retry; never replay REMOVE blindly.
-		observed, readErr := m.observeOwner(ctx, handler.TargetHTTPPort, owner)
-		if readErr == nil && observed.State == actionapi.OwnerStateRetired && observed.Owner.Matches(owner) {
-			return nil
-		}
-		if readErr != nil {
-			return errors.Join(fmt.Errorf("REMOVE_BINDING for %s has unknown outcome: %w", name, err), readErr)
-		}
-		return fmt.Errorf("REMOVE_BINDING for %s remains pending after owner read-back: %w", name, err)
-	}
-}
-
-func (m *Manager) observeOwner(ctx context.Context, port int32, owner actionapi.Owner) (actionapi.OwnerObservation, error) {
-	status, body, err := m.caller.Relay(ctx, port, actionapi.APIVersionV2, owner, http.MethodGet, "/_fastlet/v2/owners/"+owner.SandboxUID, nil)
-	if err != nil {
-		return actionapi.OwnerObservation{}, err
-	}
-	if status != http.StatusOK {
-		return actionapi.OwnerObservation{}, fmt.Errorf("owner read-back returned HTTP %d: %s", status, truncate(strings.TrimSpace(string(body)), 512))
-	}
-	var observation actionapi.OwnerObservation
-	if err := json.Unmarshal(body, &observation); err != nil {
-		return observation, fmt.Errorf("decode owner read-back: %w", err)
-	}
-	if observation.State != actionapi.OwnerStateCurrent && observation.State != actionapi.OwnerStateRetired && observation.State != actionapi.OwnerStateAbsent || !observation.Owner.Matches(owner) {
-		return observation, errors.New("owner read-back did not confirm the requested owner")
-	}
-	return observation, nil
 }
 
 func (m *Manager) finishDelete(sandboxUID string, state *sandboxState, attachment Attachment) {
@@ -1712,7 +1564,7 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 	// deadline so a retry waiting behind another operation gets a full timeout
 	// rather than waking up with milliseconds remaining. Scope state.op to one
 	// attempt: deferred unlock runs before the deferred rescheduler above so
-	// queued operations (such as DeleteOwned) acquire state.op before any
+	// queued operations (such as Delete) acquire state.op before any
 	// retryDirty follow-up attempt starts.
 	if !state.lockOperations(parent) {
 		return
@@ -1721,16 +1573,19 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 
 	state.mu.Lock()
 	terminating := state.terminating
+	deletePending := state.hasDeleteWaiterLocked(state.attachment)
 	sandboxUID := state.attachment.SandboxUID
-	needsWork := !terminating && m.stateNeedsConvergenceLocked(state)
-	state.retryDirty = false
-	if !terminating && !needsWork {
-		state.retryAttempt = 0
-		state.nextRetryAt = time.Time{}
+	needsWork := !terminating && !deletePending && m.stateNeedsConvergenceLocked(state)
+	if !deletePending {
+		state.retryDirty = false
+		if !terminating && !needsWork {
+			state.retryAttempt = 0
+			state.nextRetryAt = time.Time{}
+		}
 	}
 	state.mu.Unlock()
 
-	if terminating || !needsWork {
+	if terminating || deletePending || !needsWork {
 		return
 	}
 
@@ -1748,7 +1603,7 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 	now := m.nowTime()
 	initialBackoff, maxBackoff := m.retryBackoffBounds()
 	state.mu.Lock()
-	if state.terminating || parent.Err() != nil {
+	if state.terminating || state.hasDeleteWaiterLocked(state.attachment) || parent.Err() != nil {
 		state.mu.Unlock()
 		return
 	}
@@ -1870,7 +1725,7 @@ func (m *Manager) getOrCreateState(attachment Attachment) (*sandboxState, error)
 	defer m.mu.Unlock()
 	if terminalAttachment, found := m.terminal[attachment.SandboxUID]; found {
 		if !attachmentAfter(attachment, terminalAttachment) {
-			return nil, fmt.Errorf("Action Binding state is terminal for this runtime attachment: %w", ErrOwnerRetired)
+			return nil, ErrAttachmentTerminal
 		}
 	}
 	state := m.states[attachment.SandboxUID]
@@ -1894,25 +1749,14 @@ func attachmentAfter(candidate, current Attachment) bool {
 	return false
 }
 
-func effectiveAPIVersion(version string) string {
-	if version == "" {
-		return actionapi.APIVersion
-	}
-	return version
-}
-
-func ownerFromAttachment(attachment Attachment) actionapi.Owner {
-	return actionapi.Owner{
-		SandboxUID: attachment.SandboxUID, FastletPodUID: attachment.FastletPodUID,
-		RuntimeInstanceID: attachment.RuntimeInstanceID, InstanceGeneration: attachment.InstanceGeneration,
-		AssignmentAttempt: attachment.AssignmentAttempt, RouteGeneration: attachment.RouteGeneration,
-		AttachmentID: attachment.ID,
-	}
-}
-
 func sameOwner(left, right Attachment) bool {
-	return effectiveAPIVersion(left.APIVersion) == effectiveAPIVersion(right.APIVersion) &&
-		ownerFromAttachment(left).Matches(ownerFromAttachment(right))
+	return left.SandboxUID == right.SandboxUID &&
+		left.FastletPodUID == right.FastletPodUID &&
+		left.RuntimeInstanceID == right.RuntimeInstanceID &&
+		left.InstanceGeneration == right.InstanceGeneration &&
+		left.AssignmentAttempt == right.AssignmentAttempt &&
+		left.RouteGeneration == right.RouteGeneration &&
+		left.ID == right.ID
 }
 
 func (m *Manager) getState(uid string) *sandboxState {
@@ -1949,17 +1793,6 @@ func statusesLocked(state *sandboxState, desired []DesiredInput) []fastletapi.Ac
 	return result
 }
 
-func statusesForDesired(statuses []fastletapi.ActionBindingStatus, _ []DesiredInput) []fastletapi.ActionBindingStatus {
-	return statuses
-}
-
-func appendDesired(destination, source []DesiredInput) []DesiredInput {
-	for _, input := range source {
-		destination = append(destination, input)
-	}
-	return destination
-}
-
 func bindingOrder(desired []DesiredInput) []string {
 	result := make([]string, 0, len(desired))
 	for _, input := range desired {
@@ -1977,9 +1810,8 @@ func setBindingStatus(binding *bindingState, state apiv1alpha2.ActionState, mess
 }
 
 func buildRequest(operation actionapi.Operation, invocationID string, generation int64, attachment Attachment) actionapi.Request {
-	apiVersion := effectiveAPIVersion(attachment.APIVersion)
-	request := actionapi.Request{
-		APIVersion: apiVersion, Operation: operation, InvocationID: invocationID,
+	return actionapi.Request{
+		APIVersion: actionapi.APIVersion, Operation: operation, InvocationID: invocationID,
 		Sandbox: actionapi.SandboxIdentity{UID: attachment.SandboxUID, Name: attachment.SandboxName, Namespace: attachment.Namespace},
 		Revision: actionapi.Revision{
 			SpecGeneration: generation, RuntimeInstanceID: attachment.RuntimeInstanceID,
@@ -1989,12 +1821,6 @@ func buildRequest(operation actionapi.Operation, invocationID string, generation
 			IP: attachment.IP, Gateway: attachment.Gateway, PrivateCIDR: attachment.PrivateCIDR, HostVeth: attachment.HostVeth,
 		}},
 	}
-	if apiVersion == actionapi.APIVersionV2 {
-		owner := ownerFromAttachment(attachment)
-		request.Owner = &owner
-		request.Mode = "legacy"
-	}
-	return request
 }
 
 func stableInvocationID(operation actionapi.Operation, handler, handlerInstance string, generation int64, attachment Attachment, digest, extra string) string {

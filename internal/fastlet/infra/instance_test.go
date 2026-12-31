@@ -52,6 +52,27 @@ func TestPrepareAndRecoverInstanceUsesFencedPrivateConfigWithoutComponentToken(t
 	require.Error(t, err)
 }
 
+func TestRemoveInstanceRemovesEmptySandboxDirectory(t *testing.T) {
+	manager, _ := testManager(t, apiv1alpha2.RuntimeContainer)
+	require.NoError(t, manager.Prepare(context.Background()))
+	older := &fastletapi.RuntimeSandboxConfig{
+		Desired:  fastletapi.SandboxDesiredSpec{InfraRevision: manager.Revision()},
+		Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-a", InstanceGeneration: 1, AssignmentAttempt: 1},
+	}
+	newer := *older
+	newer.Identity.AssignmentAttempt = 2
+	instance, err := manager.PrepareInstance(context.Background(), older)
+	require.NoError(t, err)
+	_, err = manager.PrepareInstance(context.Background(), &newer)
+	require.NoError(t, err)
+	sandboxDir := filepath.Dir(filepath.Dir(instance.ConfigPodPath))
+
+	require.NoError(t, manager.RemoveInstance(older))
+	require.DirExists(t, sandboxDir, "another attempt still owns the Sandbox directory")
+	require.NoError(t, manager.RemoveInstance(&newer))
+	require.NoDirExists(t, sandboxDir)
+}
+
 func TestPrepareInstanceExcludesHostProcessComponentFromSupervisorConfig(t *testing.T) {
 	manager, _ := testHostProcessManager(t)
 	require.NoError(t, manager.Prepare(context.Background()))

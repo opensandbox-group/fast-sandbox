@@ -13,9 +13,10 @@ import (
 	"time"
 )
 
-// DefaultDialRetryBudget covers an overlaybd-ublkd restart/recovery window
-// (graceful detach is typically <2s; Linux 6.6 SIGKILL idle quiesce takes ~5s).
-const DefaultDialRetryBudget = 10 * time.Second
+// DefaultDialRetryBudget matches overlaybd-node's default startup recovery +
+// pool prewarm window (60s recovery timeout + 30s headroom) so node-pinned
+// device operations ride out a firecracker-runtime DaemonSet rolling restart.
+const DefaultDialRetryBudget = 90 * time.Second
 
 // PingInfo is the response returned by GET /v1/ping.
 type PingInfo struct {
@@ -126,9 +127,12 @@ func List(ctx context.Context, client *http.Client) ([]Device, error) {
 }
 
 func ListSocket(ctx context.Context, socket string) ([]Device, error) {
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
 	var devices []Device
@@ -173,16 +177,40 @@ func Ping(ctx context.Context, client *http.Client) (PingInfo, error) {
 	return info, nil
 }
 
-func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
+// PingSocketOnce sends a single fail-fast ping without dial retries so
+// periodic health monitors observe a missing or restarting ublkd immediately.
+func PingSocketOnce(ctx context.Context, socket string) (PingInfo, error) {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	return Ping(ctx, client)
+}
+
+func pingDialRetryBudget(ctx context.Context) time.Duration {
 	budget := DefaultDialRetryBudget
 	if deadline, ok := ctx.Deadline(); ok {
-		budget = time.Until(deadline)
+		if remaining := time.Until(deadline); remaining < budget {
+			budget = remaining
+		}
 	}
+	return budget
+}
+
+func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	budget := pingDialRetryBudget(ctx)
 	var info PingInfo
 	err := RetryDial(ctx, budget, func() error {
 		var callErr error

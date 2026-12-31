@@ -3,6 +3,7 @@ package drain
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestPoolScaleDownUsesDurableDrain(t *testing.T) {
 			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
 			namespace := testSuite.AllocateNamespace("drain")
 			requireNoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create namespace")
-			defer suiteenv.DeleteNamespace(ctx, t, k8sClient, namespace)
+			defer cleanupDrainNamespace(ctx, t, k8sClient, namespace)
 
 			pool := drainPool(namespace)
 			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
@@ -124,7 +125,7 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
 			namespace := testSuite.AllocateNamespace("resource-drain")
 			requireNoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create namespace")
-			defer suiteenv.DeleteNamespace(ctx, t, k8sClient, namespace)
+			defer cleanupDrainNamespace(ctx, t, k8sClient, namespace)
 
 			pool := resourceAwareDrainPool(namespace)
 			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
@@ -239,7 +240,7 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
 			namespace := testSuite.AllocateNamespace("upgrade")
 			requireNoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create namespace")
-			defer suiteenv.DeleteNamespace(ctx, t, k8sClient, namespace)
+			defer cleanupDrainNamespace(ctx, t, k8sClient, namespace)
 
 			pool := drainPool(namespace)
 			pool.Name = "upgrade-pool"
@@ -356,7 +357,7 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	namespace := testSuite.AllocateNamespace(fmt.Sprintf("upgrade-%d", size))
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create upgrade namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: size, PoolMax: size, BufferMin: 1, BufferMax: 4}
 	pool.Spec.FastletTemplate.Labels = map[string]string{gateLabel: "held"}
@@ -381,22 +382,18 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 	}
 	var nodes corev1.NodeList
 	requireNoError(t, kube.List(ctx, &nodes), "list nodes for the scheduler gate")
-	occupied := make(map[string]bool)
-	for _, pod := range oldPods.Items {
-		occupied[pod.Spec.NodeName] = true
-	}
+	// Gate every node with a dedicated Pod so releasing it emits an
+	// AssignedPodDelete event. In Kubernetes 1.27, AssignedPodUpdated only
+	// requeues pods matching PodAffinity, not PodAntiAffinity label removals.
 	var gates []*corev1.Pod
 	for i, node := range nodes.Items {
-		if occupied[node.Name] {
-			continue
-		}
 		gate := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: fmt.Sprintf("scheduler-gate-%d", i), Labels: map[string]string{gateLabel: "held"}},
 			Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{
-				Name: "gate", Image: suiteenv.FastletImage(), Command: []string{"/bin/sleep", "300"},
+				Name: "gate", Image: suiteenv.FastletImage(), ImagePullPolicy: corev1.PullIfNotPresent, Command: []string{"/bin/sleep", "300"},
 			}}},
 		}
-		requireNoError(t, kube.Create(ctx, gate), "close gate on an unoccupied node")
+		requireNoError(t, kube.Create(ctx, gate), "close scheduler gate on node")
 		gates = append(gates, gate)
 	}
 	oldRevision := oldPods.Items[0].Annotations[placement.AnnotationPodTemplateHash]
@@ -477,7 +474,7 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 		requireNoError(t, kube.Patch(ctx, old, client.MergeFrom(beforeLabel)), "release the scheduler gate")
 	}
 	for _, gate := range gates {
-		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the gate on an unoccupied node")
+		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the scheduler gate Pod")
 	}
 
 	var draining corev1.Pod
@@ -550,6 +547,74 @@ func drainSandbox(namespace, name, pool, image string) *apiv1alpha2.Sandbox {
 		TypeMeta:   metav1.TypeMeta{APIVersion: apiv1alpha2.GroupVersion.String(), Kind: "Sandbox"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec:       apiv1alpha2.SandboxSpec{Image: image, Command: []string{"/bin/sleep", "3600"}, PoolRef: pool},
+	}
+}
+
+func cleanupDrainNamespace(ctx context.Context, t *testing.T, kube client.Client, namespace string) {
+	t.Helper()
+	if t.Failed() {
+		suiteenv.DumpNamespaceDiagnostics(ctx, t, kube, namespace)
+	}
+	if strings.TrimSpace(os.Getenv("FAST_SANDBOX_E2E_PRESERVE_NAMESPACE")) == "1" {
+		t.Logf("preserving e2e namespace %s because FAST_SANDBOX_E2E_PRESERVE_NAMESPACE=1", namespace)
+		return
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+
+	// Delete remaining Sandboxes while their Fastlets are still serving so
+	// runtimes acknowledge deletion before namespace teardown removes Pods.
+	var sandboxes apiv1alpha2.SandboxList
+	if err := kube.List(cleanupCtx, &sandboxes, client.InNamespace(namespace)); err == nil {
+		for i := range sandboxes.Items {
+			sb := &sandboxes.Items[i]
+			if err := kube.Delete(cleanupCtx, sb); err != nil && !apierrors.IsNotFound(err) {
+				t.Logf("cleanup drain namespace %s: delete sandbox %s: %v", namespace, sb.Name, err)
+			}
+		}
+		if len(sandboxes.Items) > 0 {
+			if err := wait.PollUntilContextTimeout(cleanupCtx, 250*time.Millisecond, 45*time.Second, true, func(ctx context.Context) (bool, error) {
+				var remaining apiv1alpha2.SandboxList
+				if err := kube.List(ctx, &remaining, client.InNamespace(namespace)); err != nil {
+					return false, err
+				}
+				return len(remaining.Items) == 0, nil
+			}); err != nil {
+				t.Logf("cleanup drain namespace %s: wait for sandboxes deleted: %v", namespace, err)
+			}
+		}
+	}
+
+	var pools apiv1alpha2.SandboxPoolList
+	if err := kube.List(cleanupCtx, &pools, client.InNamespace(namespace)); err == nil {
+		for i := range pools.Items {
+			pool := &pools.Items[i]
+			if err := kube.Delete(cleanupCtx, pool); err != nil && !apierrors.IsNotFound(err) {
+				t.Logf("cleanup drain namespace %s: delete pool %s: %v", namespace, pool.Name, err)
+			}
+		}
+	}
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
+	if err := kube.Delete(cleanupCtx, ns); err != nil && !apierrors.IsNotFound(err) {
+		if !t.Failed() {
+			t.Fatalf("delete namespace %s: %v", namespace, err)
+		}
+		t.Logf("cleanup drain namespace %s: delete namespace: %v", namespace, err)
+		return
+	}
+
+	// Wait for Fastlet Pods in this namespace to finish terminating before the
+	// next test starts another ResourceAware pool on the same single-node cluster.
+	if err := wait.PollUntilContextTimeout(cleanupCtx, 250*time.Millisecond, 45*time.Second, true, func(ctx context.Context) (bool, error) {
+		var pods corev1.PodList
+		if err := kube.List(ctx, &pods, client.InNamespace(namespace), client.HasLabels{"fast-sandbox.io/pool"}); err != nil {
+			return false, err
+		}
+		return len(pods.Items) == 0, nil
+	}); err != nil {
+		t.Logf("cleanup drain namespace %s: wait for fastlet pods terminated: %v", namespace, err)
 	}
 }
 

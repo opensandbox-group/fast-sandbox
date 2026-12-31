@@ -99,6 +99,11 @@ class FastPathServiceStub(object):
                 request_serializer=fastpath__pb2.DeleteSandboxSnapshotRequest.SerializeToString,
                 response_deserializer=fastpath__pb2.DeleteSandboxSnapshotResponse.FromString,
                 _registered_method=True)
+        self.DeleteSnapshotManifest = channel.unary_unary(
+                '/fastpath.v2.FastPathService/DeleteSnapshotManifest',
+                request_serializer=fastpath__pb2.DeleteSnapshotManifestRequest.SerializeToString,
+                response_deserializer=fastpath__pb2.DeleteSnapshotManifestResponse.FromString,
+                _registered_method=True)
         self.PauseSandbox = channel.unary_unary(
                 '/fastpath.v2.FastPathService/PauseSandbox',
                 request_serializer=fastpath__pb2.PauseSandboxRequest.SerializeToString,
@@ -197,6 +202,18 @@ class FastPathServiceServicer(object):
 
     def DeleteSandboxSnapshot(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteSnapshotManifest(self, request, context):
+        """DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+        manifest (or pair) directly without requiring a SandboxSnapshot CR in
+        etcd. The call is idempotent (already-deleted remote manifests succeed),
+        requires manifest_ref to match the Pool's compiled registry allowlist,
+        and fails closed with FailedPrecondition while any active Sandbox or
+        in-flight child SandboxSnapshot still depends on manifest_ref.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -304,6 +321,11 @@ def add_FastPathServiceServicer_to_server(servicer, server):
                     servicer.DeleteSandboxSnapshot,
                     request_deserializer=fastpath__pb2.DeleteSandboxSnapshotRequest.FromString,
                     response_serializer=fastpath__pb2.DeleteSandboxSnapshotResponse.SerializeToString,
+            ),
+            'DeleteSnapshotManifest': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteSnapshotManifest,
+                    request_deserializer=fastpath__pb2.DeleteSnapshotManifestRequest.FromString,
+                    response_serializer=fastpath__pb2.DeleteSnapshotManifestResponse.SerializeToString,
             ),
             'PauseSandbox': grpc.unary_unary_rpc_method_handler(
                     servicer.PauseSandbox,
@@ -672,6 +694,33 @@ class FastPathService(object):
             '/fastpath.v2.FastPathService/DeleteSandboxSnapshot',
             fastpath__pb2.DeleteSandboxSnapshotRequest.SerializeToString,
             fastpath__pb2.DeleteSandboxSnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteSnapshotManifest(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/fastpath.v2.FastPathService/DeleteSnapshotManifest',
+            fastpath__pb2.DeleteSnapshotManifestRequest.SerializeToString,
+            fastpath__pb2.DeleteSnapshotManifestResponse.FromString,
             options,
             channel_credentials,
             insecure,

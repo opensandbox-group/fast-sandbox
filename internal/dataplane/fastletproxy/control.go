@@ -2,6 +2,7 @@ package fastletproxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -34,7 +34,10 @@ func (s *ControlServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/routes/{sandboxUID}/draining", s.markDraining)
 	mux.HandleFunc("POST /v1/routes/{sandboxUID}/availability", s.setAvailability)
 	mux.HandleFunc("GET /v1/routes", s.snapshotRoutes)
+	mux.HandleFunc("GET /v1/routes/revision", s.routeRevision)
 	mux.HandleFunc("GET /v1/routes/watch", s.watchRoutes)
+	mux.HandleFunc("GET /v1/activity/watch", s.watchActivity)
+	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusOK) })
 	return mux
 }
@@ -142,6 +145,10 @@ func (s *ControlServer) snapshotRoutes(writer http.ResponseWriter, _ *http.Reque
 	writeJSON(writer, http.StatusOK, s.Store.Snapshot())
 }
 
+func (s *ControlServer) routeRevision(writer http.ResponseWriter, _ *http.Request) {
+	writeJSON(writer, http.StatusOK, revisionResponse{Revision: s.Store.Revision()})
+}
+
 func (s *ControlServer) watchRoutes(writer http.ResponseWriter, request *http.Request) {
 	flusher, ok := writer.(http.Flusher)
 	if !ok {
@@ -153,6 +160,34 @@ func (s *ControlServer) watchRoutes(writer http.ResponseWriter, request *http.Re
 	flusher.Flush()
 	events, cancel := s.Store.Subscribe()
 	defer cancel()
+	encoder := json.NewEncoder(writer)
+	for {
+		select {
+		case <-request.Context().Done():
+			return
+		case event, open := <-events:
+			if !open {
+				return
+			}
+			if err := encoder.Encode(event); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *ControlServer) watchActivity(writer http.ResponseWriter, request *http.Request) {
+	flusher, ok := writer.(http.Flusher)
+	if !ok {
+		http.Error(writer, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	events, cancel := s.Store.SubscribeActivity()
+	defer cancel()
+	writer.Header().Set("Content-Type", "application/x-ndjson")
+	writer.WriteHeader(http.StatusOK)
+	flusher.Flush()
 	encoder := json.NewEncoder(writer)
 	for {
 		select {
@@ -228,23 +263,63 @@ func NewControlClient(socketPath string) *ControlClient {
 	return &ControlClient{httpClient: &http.Client{Transport: transport, Timeout: 10 * time.Second}}
 }
 
+type revisionResponse struct {
+	Revision uint64 `json:"revision"`
+}
+
 func (c *ControlClient) Apply(ctx context.Context, route Route) error {
+	_, err := c.applyWithRevision(ctx, route)
+	return err
+}
+
+func (c *ControlClient) applyWithRevision(ctx context.Context, route Route) (uint64, error) {
 	body, err := json.Marshal(route.RouteSpec)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	path := "/v1/routes/" + url.PathEscape(route.SandboxUID) + "?routeGeneration=" + strconv.FormatInt(route.RouteGeneration, 10)
-	return c.do(ctx, http.MethodPut, path, body, nil)
+	var resp revisionResponse
+	err = c.do(ctx, http.MethodPut, path, body, &resp)
+	return resp.Revision, err
 }
 
 func (c *ControlClient) Delete(ctx context.Context, sandboxUID string, generation int64) error {
+	_, err := c.deleteWithRevision(ctx, sandboxUID, generation)
+	return err
+}
+
+func (c *ControlClient) deleteWithRevision(ctx context.Context, sandboxUID string, generation int64) (uint64, error) {
 	path := "/v1/routes/" + url.PathEscape(sandboxUID) + "?routeGeneration=" + strconv.FormatInt(generation, 10)
-	return c.do(ctx, http.MethodDelete, path, nil, nil)
+	var resp revisionResponse
+	err := c.do(ctx, http.MethodDelete, path, nil, &resp)
+	return resp.Revision, err
 }
 
 func (c *ControlClient) MarkDraining(ctx context.Context, sandboxUID string, generation int64) error {
+	_, err := c.markDrainingWithRevision(ctx, sandboxUID, generation)
+	return err
+}
+
+func (c *ControlClient) markDrainingWithRevision(ctx context.Context, sandboxUID string, generation int64) (uint64, error) {
 	path := "/v1/routes/" + url.PathEscape(sandboxUID) + "/draining?routeGeneration=" + strconv.FormatInt(generation, 10)
-	return c.do(ctx, http.MethodPost, path, nil, nil)
+	var resp revisionResponse
+	err := c.do(ctx, http.MethodPost, path, nil, &resp)
+	return resp.Revision, err
+}
+
+func (c *ControlClient) Revision(ctx context.Context) (uint64, error) {
+	var resp revisionResponse
+	err := c.do(ctx, http.MethodGet, "/v1/routes/revision", nil, &resp)
+	if err == nil {
+		return resp.Revision, nil
+	}
+	var controlErr *ControlError
+	if errors.As(err, &controlErr) &&
+		(controlErr.StatusCode == http.StatusNotFound || controlErr.StatusCode == http.StatusMethodNotAllowed) {
+		snapshot, snapErr := c.Snapshot(ctx)
+		return snapshot.Revision, snapErr
+	}
+	return 0, err
 }
 
 func (c *ControlClient) Snapshot(ctx context.Context) (Snapshot, error) {
@@ -266,7 +341,7 @@ func (c *ControlClient) Watch(ctx context.Context, consume func(Event) error) er
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("fastlet Proxy control returned %s", response.Status)
+		return &ControlError{StatusCode: response.StatusCode, Message: response.Status}
 	}
 	scanner := bufio.NewScanner(response.Body)
 	for scanner.Scan() {
@@ -281,14 +356,43 @@ func (c *ControlClient) Watch(ctx context.Context, consume func(Event) error) er
 	return scanner.Err()
 }
 
-func (c *ControlClient) do(ctx context.Context, method, path string, body []byte, result any) error {
-	var reader *strings.Reader
-	if body == nil {
-		reader = strings.NewReader("")
-	} else {
-		reader = strings.NewReader(string(body))
+// WatchActivity streams coalesced inbound request activity events over the
+// proxy control UDS. Callers can inspect *ControlError for HTTP 404 to fall
+// back cleanly when paired with an older fastlet-proxy sidecar.
+func (c *ControlClient) WatchActivity(ctx context.Context, consume func(ActivityEvent) error) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://fastlet-proxy/v1/activity/watch", nil)
+	if err != nil {
+		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://fastlet-proxy"+path, reader)
+	watchClient := *c.httpClient
+	watchClient.Timeout = 0
+	response, err := watchClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return &ControlError{StatusCode: response.StatusCode, Message: response.Status}
+	}
+	scanner := bufio.NewScanner(response.Body)
+	for scanner.Scan() {
+		var event ActivityEvent
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			return err
+		}
+		if err := consume(event); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func (c *ControlClient) do(ctx context.Context, method, path string, body []byte, result any) error {
+	var requestBody io.Reader = http.NoBody
+	if body != nil {
+		requestBody = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, "http://fastlet-proxy"+path, requestBody)
 	if err != nil {
 		return err
 	}
@@ -299,7 +403,10 @@ func (c *ControlClient) do(ctx context.Context, method, path string, body []byte
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var failure map[string]string
 		_ = json.NewDecoder(response.Body).Decode(&failure)
@@ -334,13 +441,20 @@ func (s *ControlServer) setAvailability(w http.ResponseWriter, r *http.Request) 
 }
 
 func (c *ControlClient) SetSuspended(ctx context.Context, uid string, generation int64, revision uint64, suspended bool) error {
+	_, err := c.setSuspendedWithRevision(ctx, uid, generation, revision, suspended)
+	return err
+}
+
+func (c *ControlClient) setSuspendedWithRevision(ctx context.Context, uid string, generation int64, revision uint64, suspended bool) (uint64, error) {
 	body, err := json.Marshal(struct {
 		Revision  uint64 `json:"revision"`
 		Suspended bool   `json:"suspended"`
 	}{revision, suspended})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	path := "/v1/routes/" + url.PathEscape(uid) + "/availability?routeGeneration=" + strconv.FormatInt(generation, 10)
-	return c.do(ctx, http.MethodPost, path, body, nil)
+	var resp revisionResponse
+	err = c.do(ctx, http.MethodPost, path, body, &resp)
+	return resp.Revision, err
 }

@@ -37,16 +37,26 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 | `--health-probe-bind-address` | `:5758` | Health endpoint |
 | `--fastpath-bind-address` | `:9090` | FastPath gRPC listener |
 | `--fastpath-http-port` | `0` (disabled) | TCP port for the optional [gRPC-Web listener](api.md#grpc-web-over-http11) in the `fastpath` and `all` roles |
+| `--fastpath-auth-enabled` | `false` | Enable FastPath caller authentication and verified TLS |
+| `--fastpath-auth-policy-file` | *(empty)* | Required FastPath caller authorization policy JSON file when `--fastpath-auth-enabled` is `true` |
+| `--fastpath-tls-cert-file` | *(empty)* | Required FastPath serving certificate PEM file when `--fastpath-auth-enabled` is `true` |
+| `--fastpath-tls-key-file` | *(empty)* | Required FastPath serving private key PEM file when `--fastpath-auth-enabled` is `true` |
 | `--fastlet-port` | `5758` | Fastlet control port |
 | `--fastlet-heartbeat-interval` | `20s` | Jittered heartbeat base interval |
 | `--fastlet-heartbeat-timeout` | `5s` | One heartbeat timeout |
 | `--fastlet-heartbeat-concurrency` | `8` | Heartbeat concurrency limit |
 | `--fastlet-drain-timeout` | `5m` | Drain deadline before failure policy |
+| `--fastlet-proxy-image` | `fast-sandbox/fastlet-proxy:dev` | Image injected as the platform-owned Fastlet Proxy sidecar (env fallback `FASTLET_PROXY_IMAGE`) |
 | `--fastlet-proxy-request-cpu` | `50m` | CPU request for the injected Fastlet Proxy sidecar |
 | `--fastlet-proxy-request-memory` | `64Mi` | Memory request for the injected Fastlet Proxy sidecar |
 | `--fastlet-proxy-limit-cpu` | `250m` | CPU limit for the injected Fastlet Proxy sidecar |
 | `--fastlet-proxy-limit-memory` | `256Mi` | Memory limit for the injected Fastlet Proxy sidecar |
+| `--sandboxtemplate-builder-image` | `fast-sandbox/sandboxtemplate-builder:dev` | Image that executes `SandboxTemplate` golden-image builds |
+| `--sandbox-reconcile-workers` | `32` | Concurrent `Sandbox` reconcilers (per-key serialization is guaranteed by the workqueue) |
+| `--snapshot-reconcile-workers` | `8` | Concurrent `SandboxSnapshot` reconcilers (per-key serialization is guaranteed by the workqueue) |
 | `--route-credential-ttl` | `5m` | Caller route credential lifetime |
+| `--route-verify-public-key` | *(empty)* | Comma-separated base64 Ed25519 public keys injected into data-plane proxies (env fallback `FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY`) |
+| `--route-signing-private-key` | *(empty)* | Base64 Ed25519 seed/private key used only by FastPath (env fallback `FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY`) |
 | `--sandbox-proxy-base-url` | cluster Service URL | Client-visible proxy base URL |
 | `--runtime-environment-namespace` | `fast-sandbox-system` | Namespace of the platform runtime environment ConfigMap |
 | `--runtime-environment-configmap` | `fast-sandbox-runtime-environments` | Platform runtime environment ConfigMap name |
@@ -57,9 +67,16 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 | `--resource-aware-fastlet-startup-grace` | `2m` | Time a new Fastlet without a heartbeat contributes nominal capacity |
 | `--resource-aware-scale-down-stabilization` | `1m` | Continuous excess-capacity period required before scale-down |
 | `--namespaces` | *(empty = whole cluster)* | Comma-separated namespaces the informer cache watches |
-| `--kube-client-qps` | *(client-go default)* | API-server client rate limit in queries per second |
-| `--kube-client-burst` | *(client-go default)* | API-server client burst budget for the rate limiter |
+| `--kube-client-qps` | `100` | API-server client rate limit in queries per second (`0` keeps the `controller-runtime` default) |
+| `--kube-client-burst` | `200` | API-server client burst budget for the rate limiter (`0` keeps the `controller-runtime` default) |
+| `--default-paused-retention` | `2160h` (90 days) | Default paused checkpoint retention materialized on `CreateSandbox` when `paused_retention` is omitted (`0` selects `Unlimited`) |
+| `--max-paused-retention` | `0` (uncapped) | Cluster maximum paused retention; when `> 0`, rejects `Unlimited` and oversized `Duration` on FastPath `CreateSandbox` and clamps direct-CRD policies to the cap (keep strictly below artifact-store GC TTL) |
+| `--default-resume-timeout` | `30m` | Fresh runtime window granted when `ResumeSandbox` omits `expires_at_unix_seconds` on a Sandbox with a prior runtime deadline |
+| `--pause-timeout` | `5m` | Maximum time a pre-release `PAUSING` Sandbox may retry before rolling back `spec.state` to `Running` |
+| `--pause-rollback-grace` | `2m` | One-shot recovery grace window applied when a `PAUSING` failure or timeout rolls back past or near the original runtime `expireTime` (`0` disables grace) |
 | `--fastlet-auth-subjects` | *(platform ServiceAccounts in the control plane's own namespace)* | Comma-separated ServiceAccount subjects allowed to call the Fastlet control API, injected into Fastlet Pods; set it only when the deployment uses identities that do not follow the platform naming convention (env fallback `FASTLET_AUTH_SUBJECTS`) |
+
+Configure `--default-paused-retention`, `--max-paused-retention`, `--default-resume-timeout`, `--pause-timeout`, and `--pause-rollback-grace` identically across all Controller and FastPath replicas. Existing Sandboxes created without `spec.pausedRetention` dynamically follow `--default-paused-retention`, direct-CRD policies exceeding `--max-paused-retention` (including `Unlimited`) are clamped to `--max-paused-retention` at enforcement time, and `--default-paused-retention` / `--max-paused-retention` must remain strictly below the backing OCI/S3 store's GC TTL; see [Pause, Resume, and Snapshot Integration](../guides/pause-resume-snapshot-integration.md#upgrade-and-compatibility) for upgrade, behavioral-change, and rollback details.
 
 Fastlet control authentication is always enabled: every call to the Fastlet
 control API carries an audience-bound ServiceAccount token minted through the
@@ -260,7 +277,7 @@ cluster-internal ones.
 `/livez`, `/readyz`, `/metrics`, and `/api/v2/fastlet/heartbeat` endpoints
 stay unauthenticated; every other control endpoint requires a valid token.
 For the required release sequence when upgrading a mixed-version cluster, see
-[Deployment](deployment.md#control-authentication-rollout).
+[Deployment](../guides/deployment.md#control-authentication-rollout).
 
 The control channel itself is plaintext HTTP on the Fastlet control port.
 NetworkPolicy strictness is a required compensating control, not an
@@ -290,13 +307,24 @@ Data and metrics listeners are separate.
 
 | Flag | Default |
 |---|---|
+| `--kubeconfig` | *(empty = in-cluster)* |
 | `--node-name` | `NODE_NAME` |
 | `--containerd-socket` | `/run/containerd/containerd.sock` |
+| `--control-socket` | `/run/fast-sandbox/janitor/control.sock` |
 | `--orphan-timeout` | `30s` |
 | `--scan-interval` | `2m` |
 | `--network-state-root` | `/run/fast-sandbox/network` |
+| `--oci-state-root` | *(empty = disabled)* |
+| `--volume-mount-path` | *(empty = disabled)* |
+| `--volume-driver` | *(empty; `auto`, `nfs4`, `juicefs`, `cephfs`, or `posix`)* |
+| `--volume-delivery-mode` | *(empty; `hostpath` or `csi-pvc`)* |
+| `--volume-sweep-interval` | `5m` |
 | `--metrics-address` | `:9092` |
 | `--runtime-environments-file` | `/etc/fast-sandbox/runtime-environments/runtime-environments.yaml` |
+| `--kube-client-qps` | `50` |
+| `--kube-client-burst` | `100` |
+
+`--kube-client-qps` and `--kube-client-burst` must be set together (`0` keeps the `client-go` default).
 
 ## OpenTelemetry
 

@@ -18,6 +18,7 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -497,6 +498,61 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	var persistedPub apiv1alpha2.Sandbox
 	require.NoError(t, k8sClient.Get(context.Background(), pubKey, &persistedPub))
 	require.Equal(t, "fastlet-other", persistedPub.Status.Placement.FastletName)
+}
+
+func TestResumeSandboxReplayCannotCancelNewPauseDuringCapture(t *testing.T) {
+	server, _, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(t.Context(), createRequest("re-pause"))
+	require.NoError(t, err)
+	ref := expectedReference("re-pause", "default")
+	fastlet.createSnapFn = succeededCheckpointFn("first")
+	first, err := server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	resume := &fastpathv2.ResumeSandboxRequest{
+		RequestId:            "resume-first",
+		Sandbox:              ref,
+		ExpectedCheckpointId: first.Sandbox.GetCheckpoint().GetCheckpointId(),
+	}
+	require.NotEmpty(t, resume.ExpectedCheckpointId)
+	_, err = server.ResumeSandbox(t.Context(), resume)
+	require.NoError(t, err)
+
+	// Replay after the new pause is accepted but before its checkpoint is recorded.
+	var replayErr error
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		_, replayErr = server.ResumeSandbox(t.Context(), resume)
+		return succeededCheckpointFn("second")(req)
+	}
+	second, err := server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.Equal(t, codes.Aborted, status.Code(replayErr), "second pause returned %v", err)
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_PAUSED, second.Sandbox.State)
+	require.Equal(t, "sha256:second", second.Sandbox.GetCheckpoint().GetArtifactDigest())
+}
+
+func TestResumeCommitRechecksExpectedCheckpoint(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	current := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pause-in-progress", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStatePaused},
+	}
+	current.Status.Runtime.State = apiv1alpha2.RuntimeReady
+	require.NoError(t, k8sClient.Create(t.Context(), current))
+
+	// The initial read saw a matching checkpoint, but a new pause won the race to commit.
+	initial := current.DeepCopy()
+	initial.Status.Runtime.State = apiv1alpha2.RuntimePausing
+	initial.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{CheckpointID: "previous"}
+	_, err := server.commitResumeSandbox(t.Context(), initial, &fastpathv2.ResumeSandboxRequest{
+		Sandbox:              expectedReference(initial.Name, initial.Namespace),
+		ExpectedCheckpointId: "previous",
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	key := types.NamespacedName{Namespace: current.Namespace, Name: current.Name}
+	require.NoError(t, k8sClient.Get(t.Context(), key, &persisted))
+	require.Equal(t, current.ResourceVersion, persisted.ResourceVersion)
 }
 
 func TestPauseSandboxAbortsWithoutReleasingVMOnConcurrentResume(t *testing.T) {
@@ -2010,13 +2066,13 @@ func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "sbx-expired-paused", Namespace: "default", UID: types.UID("uid-expired-paused"), Generation: 2},
 			Spec: apiv1alpha2.SandboxSpec{
 				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
-				ExpireTime: &expiredAt,
 			},
 		}
 		require.NoError(t, k8sClient.Create(context.Background(), sbx))
 		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
 		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
-			State: apiv1alpha2.RuntimePaused,
+			State:            apiv1alpha2.RuntimePaused,
+			PausedExpireTime: &expiredAt,
 			Checkpoint: &apiv1alpha2.CheckpointStatus{
 				CheckpointID:   "ckpt-expired",
 				ManifestRef:    "oci://registry.example/checkpoints/exp@sha256:e1",
@@ -2111,8 +2167,10 @@ func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
 			currentNow = now.Add(time.Minute)
 		}
 
+		expireUnix := expireAt.Unix()
 		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
-			Sandbox: expectedReference("sbx-expire-inflight", "default"),
+			Sandbox:              expectedReference("sbx-expire-inflight", "default"),
+			ExpiresAtUnixSeconds: &expireUnix,
 		})
 		require.Equal(t, codes.Aborted, status.Code(err))
 		require.Contains(t, err.Error(), "expired")
@@ -2374,4 +2432,134 @@ func TestResumeSandboxRollbackDefersWhenFastletFenceFails(t *testing.T) {
 	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
 	require.NoError(t, envErr)
 	require.NotNil(t, env, "assignment annotation must remain intact for controller recovery when Fastlet fence fails")
+}
+
+func TestProjectFastPathResumeStatusTerminalFailureSurfacesRuntimeFailed(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-fp-resume-fail"}
+	now := metav1.Now()
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: types.UID("uid-fp-resume-fail"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStateRunning},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:            apiv1alpha2.RuntimeResuming,
+		PausedExpireTime: &now,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-fp-fail",
+			ManifestRef:    "s3://bucket/ckpt-fp-fail/manifest.json",
+			ArtifactDigest: "sha256:fpf1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+
+	assign, err := orchestration.AssignmentForCandidate(testCandidate("fastlet-a", "pod-a", "10.0.0.1"), 2, 2, 2, "rt-2")
+	require.NoError(t, err)
+	require.NoError(t, assignment.SetAssignmentAnnotation(sbx, assign))
+	require.NoError(t, k8sClient.Update(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+
+	observed := &fastletapi.SandboxStatus{
+		SandboxID:          string(sbx.UID),
+		InstanceGeneration: assign.InstanceGeneration,
+		RuntimeInstanceID:  assign.RuntimeInstanceID,
+		AssignmentAttempt:  assign.Attempt,
+		RouteGeneration:    assign.RouteGeneration,
+		Runtime: fastletapi.RuntimeObservation{
+			State:   fastletapi.RuntimeStateFailed,
+			Message: "import vault state: unknown vault key id",
+		},
+	}
+	updated, prevPub, err := server.projectFastPathResumeStatus(context.Background(), nil, sbx, assign, observed)
+	require.NoError(t, err)
+	require.NotNil(t, prevPub, "Publishing checkpoint must be returned for upload cancellation on terminal RuntimeFailed")
+	require.Equal(t, "ckpt-fp-fail", prevPub.CheckpointID)
+	require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
+	require.Nil(t, updated.Status.Runtime.Checkpoint, "terminal RuntimeFailed must clear Checkpoint to match CheckpointActive()")
+	require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "ResumeFailed"))
+}
+
+func TestPauseSandboxOptimizeForwardingAndNonStickiness(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-opt-cycle"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-opt-cycle"}
+
+	var recordedOptimize []bool
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		require.Equal(t, fastletapi.SnapshotKindCheckpoint, req.Snapshot.Kind)
+		recordedOptimize = append(recordedOptimize, req.Snapshot.Optimize)
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/opt@sha256:111",
+				ArtifactDigest:  "sha256:111",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	// Pause 1 with Optimize=true forwards Optimize=true to Fastlet and persists it in PauseRecord.
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-opt-1",
+		Sandbox:   &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-opt-cycle"}, ExpectedUid: created.Sandbox.Identity.Uid},
+		Optimize:  true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, recordedOptimize)
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	pauseRec, err := lifecycle.ReadPause(&persisted)
+	require.NoError(t, err)
+	require.NotNil(t, pauseRec)
+	require.True(t, pauseRec.Optimize)
+
+	// Reconciler handoff reading the same CR via Orchestrator.CreateCheckpoint also sees Optimize=true.
+	handoffSB := persisted.DeepCopy()
+	env := assignment.AssignmentEnvelope{
+		Version:             assignment.AssignmentEnvelopeVersion,
+		FastletName:         persisted.Status.Runtime.Checkpoint.FastletName,
+		FastletPodUID:       string(persisted.Status.Runtime.Checkpoint.FastletPodUID),
+		Attempt:             persisted.Status.Runtime.Checkpoint.AssignmentAttempt,
+		InstanceGeneration:  persisted.Status.Runtime.Checkpoint.InstanceGeneration,
+		RouteGeneration:     persisted.Status.DataPlane.RouteGeneration,
+		RuntimeInstanceID:   persisted.Status.Runtime.Checkpoint.RuntimeInstanceID,
+		RuntimeProfileHash:  "rt-hash",
+		ResourceProfileHash: "res-hash",
+		InfraRevision:       "rev-1",
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(handoffSB, env))
+	handoffSB.Status.Placement = env.StatusPlacement()
+	handoffSB.Status.Runtime.Generation = env.InstanceGeneration
+	handoffSB.Status.DataPlane.RouteGeneration = env.RouteGeneration
+	_, err = server.Orchestrator.CreateCheckpoint(context.Background(), handoffSB, "ckpt-handoff")
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, true}, recordedOptimize)
+
+	// Resume clears PauseRecord, and a subsequent default Pause sends Optimize=false (non-sticky).
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		RequestId: "resume-opt-1",
+		Sandbox:   expectedReference("sandbox-opt-cycle", "default"),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	afterResumePause, err := lifecycle.ReadPause(&persisted)
+	require.NoError(t, err)
+	require.Nil(t, afterResumePause)
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-default-2",
+		Sandbox:   expectedReference("sandbox-opt-cycle", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, true, false}, recordedOptimize)
 }

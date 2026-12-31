@@ -88,9 +88,6 @@ func (m *Manager) PrepareInstance(ctx context.Context, config *fastletapi.Runtim
 	}
 
 	result := PreparedInstance{SandboxUID: config.Identity.SandboxUID}
-	if len(plan.Components) == 0 {
-		return result, nil
-	}
 	hasGuestComponents := false
 	for _, prepared := range plan.Components {
 		if prepared.Plan.Delivery != runtimecatalog.InfraDeliveryHostProcess {
@@ -214,7 +211,13 @@ func (m *Manager) RemoveInstance(config *fastletapi.RuntimeSandboxConfig) error 
 		return nil
 	}
 	podPath, _ := m.instancePaths(config.Identity.SandboxUID, config.Identity.InstanceGeneration, config.Identity.AssignmentAttempt)
-	return os.RemoveAll(filepath.Dir(podPath))
+	instanceDir := filepath.Dir(podPath)
+	if err := os.RemoveAll(instanceDir); err != nil {
+		return err
+	}
+	// Best effort: drop the per-Sandbox directory after its last attempt; another attempt keeps it non-empty.
+	_ = os.Remove(filepath.Dir(instanceDir))
+	return nil
 }
 
 func (m *Manager) RemoveSandboxInstances(sandboxUID string) error {

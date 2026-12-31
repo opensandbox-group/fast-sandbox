@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
@@ -19,6 +18,7 @@ import (
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type Clock interface {
@@ -97,7 +97,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	bindingFailure, currentAdmission := m.registerDesiredBindings(ctx, placeholder, req)
 	if bindingFailure != nil {
 		finishBindings(bindingFailure)
-		return createFailureWithDisposition(bindingFailure, currentAdmission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
+		disposition := fastletapi.CreateDispositionRejectedBeforeSideEffects
+		if bindingFailure.Code == fastletapi.ErrorGenerationFenced {
+			disposition = fastletapi.CreateDispositionGenerationFenced
+		}
+		return createFailureWithDisposition(bindingFailure, currentAdmission, disposition)
 	}
 	finishBindings(nil)
 	// Async artifact delivery: when the runtime supports it (Firecracker),
@@ -175,14 +179,6 @@ func (m *SandboxManager) prepareCreateInput(req *fastletapi.CreateSandboxRequest
 	if err := m.validateProfiles(&req.Sandbox); err != nil {
 		return fastletapi.EnsureSandboxInput{}, apiv1alpha2.SandboxComputeResources{}, fastletError(fastletapi.ErrorProfileMismatch, err.Error(), false)
 	}
-	actionsAPIVersion := actionapi.APIVersion
-	if m.actionManager != nil {
-		actionsAPIVersion = m.actionManager.APIVersion()
-	}
-	if actionsAPIVersion == actionapi.APIVersionV2 && req.Sandbox.Restore != nil {
-		return fastletapi.EnsureSandboxInput{}, apiv1alpha2.SandboxComputeResources{}, fastletError(fastletapi.ErrorSnapshotUnsupported,
-			"Actions v2 management does not support snapshot restore in this release", false)
-	}
 	limits, requests, err := m.resolveCreateResources(req.Resources)
 	if err != nil {
 		return fastletapi.EnsureSandboxInput{}, apiv1alpha2.SandboxComputeResources{}, fastletError(fastletapi.ErrorProfileMismatch, err.Error(), false)
@@ -190,9 +186,10 @@ func (m *SandboxManager) prepareCreateInput(req *fastletapi.CreateSandboxRequest
 	input := fastletapi.EnsureSandboxInput{
 		RequestID: req.RequestID,
 		Sandbox: fastletapi.RuntimeSandboxConfig{
-			Identity: identity, ActionsAPIVersion: actionsAPIVersion,
-			Desired: req.Sandbox.DeepCopy(), Limits: limits,
+			Identity: identity,
+			Desired:  req.Sandbox.DeepCopy(), Limits: limits,
 		},
+		ExpectEntrypointRestart: req.ExpectEntrypointRestart,
 	}
 	if req.Resources != nil && m.resourceAdmission != nil && m.resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion {
 		input.Sandbox.CPURequest = req.Resources.Requests.CPU
@@ -209,6 +206,9 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 		result.disposition = disposition
 		return result, failure
 	}
+	if m.closing {
+		return reject(fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet is shutting down", true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
 	if m.recovering || !m.runtimeReady {
 		return reject(fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet runtime recovery/capability probe is incomplete", true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
@@ -221,9 +221,6 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 	}
 	if len(req.ActionBindings) > 0 && m.actionManager == nil {
 		return reject(fastletError(fastletapi.ErrorActionUnavailable, "Fastlet has no Action Handler configuration", false), fastletapi.CreateDispositionRejectedBeforeSideEffects)
-	}
-	if m.actionManager != nil && m.actionManager.APIVersion() != actionapi.APIVersion && m.actionManager.Required() && !m.actionManager.Ready() {
-		return reject(fastletError(fastletapi.ErrorActionUnavailable, "configured Action Handler protocol is not ready", true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
 	identity := input.Sandbox.Identity
 	if existing := m.sandboxes[identity.SandboxUID]; existing != nil {
@@ -240,6 +237,18 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 	}
 	if m.draining && !req.Sandbox.LocalOnly {
 		return reject(fastletError(fastletapi.ErrorDraining, m.drainReason, true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
+	if m.nodeRuntimeUnavailable && !req.Sandbox.LocalOnly {
+		message := "node runtime dependencies are temporarily unavailable"
+		if m.nodeRuntimeReason != "" {
+			message = m.nodeRuntimeReason
+		}
+		return reject(&fastletapi.FastletError{
+			Code:      fastletapi.ErrorRuntimeUnavailable,
+			Reason:    fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+			Message:   message,
+			Retryable: true,
+		}, fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
 	if result.admission.Used >= m.capacity {
 		return reject(admissionError(fastletapi.AdmissionReasonSlotFull, "Fastlet admission capacity is exhausted"), fastletapi.CreateDispositionRejectedBeforeSideEffects)
@@ -263,29 +272,18 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 }
 
 func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) (*fastletapi.FastletError, fastletapi.AdmissionStatus) {
-	var err error
-	strict := m.requiresStrictActionHandling(placeholder.Config.ActionsAPIVersion)
-	if strict && m.actionManager != nil {
-		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = m.actionManager.CheckCreateOwner(checkCtx, actionAttachment(placeholder))
-		cancel()
-	}
-	if err == nil {
-		err = m.registerDesiredActions(ctx, placeholder, req.SpecGeneration, req.ActionBindings)
-	}
-	if err != nil {
+	if err := m.registerDesiredActions(ctx, placeholder, req.SpecGeneration, req.ActionBindings); err != nil {
 		m.mu.Lock()
 		sandboxUID := placeholder.Config.Identity.SandboxUID
 		if m.sandboxes[sandboxUID] == placeholder {
 			m.removeSandboxLocked(sandboxUID)
-			delete(m.createDeletePending, sandboxUID)
 		}
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
-		if errors.Is(err, fastletaction.ErrOwnerRetired) {
+		if errors.Is(err, fastletaction.ErrAttachmentTerminal) {
 			return fastletErrorWithCause(fastletapi.ErrorGenerationFenced, err.Error(), false, err), admission
 		}
-		return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, err.Error(), strict, err), admission
+		return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, err.Error(), false, err), admission
 	}
 	return nil, fastletapi.AdmissionStatus{}
 }
@@ -307,40 +305,37 @@ func (m *SandboxManager) ensureRuntimeForCreate(ctx context.Context, createStart
 	return metadata, nil
 }
 
+func (m *SandboxManager) cleanupFailedCreate(ctx context.Context, metadata *SandboxMetadata) error {
+	// A canceled create RPC can leave runtime resources that still need cleanup.
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancelCleanup()
+	// Retire any early-dispatched Action bindings before DeleteSandbox can release the slot IP.
+	if m.actionManager != nil {
+		actionCtx, cancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+		cleanupErr := m.actionManager.Delete(actionCtx, metadata.Config.Identity.SandboxUID)
+		cancel()
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+	}
+	return m.runtime.DeleteSandbox(cleanupCtx, metadata.Config.Identity)
+}
+
 func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, runtimeErr error) (*fastletapi.CreateSandboxResponse, error) {
 	sandboxUID := input.Sandbox.Identity.SandboxUID
 	m.cacheProtection.ProtectHotUntil(input.Sandbox.Desired.Image, m.clock.Now().Add(time.Hour))
-	strictActions := m.requiresStrictActionHandling(input.Sandbox.ActionsAPIVersion)
-	var cleanupErr error
-	if strictActions {
-		if m.actionManager == nil {
-			cleanupErr = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
-		} else {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = m.actionManager.DeleteOwned(cleanupCtx, actionAttachment(placeholder))
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
-		}
-	} else {
-		if m.actionManager != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
-		}
-	}
+	cleanupErr := m.cleanupFailedCreate(ctx, placeholder)
 	m.mu.Lock()
 	disposition := fastletapi.CreateDispositionRejectedBeforeSideEffects
 	if cleanupErr == nil && m.sandboxes[sandboxUID] == placeholder {
 		m.removeSandboxLocked(sandboxUID)
 		delete(m.runtimeMessages, sandboxUID)
-		delete(m.createDeletePending, sandboxUID)
 	} else if m.sandboxes[sandboxUID] == placeholder {
-		placeholder.Phase = sandboxStateCreateCleanupFailed
+		if placeholder.Phase == sandboxStateTerminating {
+			m.setCommitmentPhaseLocked(placeholder, sandboxStateDeleteFailed)
+		} else {
+			m.setCommitmentPhaseLocked(placeholder, sandboxStateCreateCleanupFailed)
+		}
 		disposition = fastletapi.CreateDispositionFailedNeedsCleanup
 	}
 	admission := m.admissionStatusLocked()
@@ -350,15 +345,29 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 	// node for the same image.
 	code := fastletapi.ErrorRuntimeUnavailable
 	retryable := true
-	if errors.Is(runtimeErr, ErrNetworkUnavailable) {
+	switch {
+	case errors.Is(runtimeErr, ErrNetworkUnavailable):
 		code = fastletapi.ErrorNetworkUnavailable
-	} else if errors.Is(runtimeErr, ErrInfraUnavailable) {
+	case errors.Is(runtimeErr, ErrInfraUnavailable):
 		code = fastletapi.ErrorInfraUnavailable
-	} else if errors.Is(runtimeErr, ErrIncompatibleArtifact) {
+	case errors.Is(runtimeErr, ErrIncompatibleArtifact):
 		code = fastletapi.ErrorProfileMismatch
 		retryable = false
-	} else if errors.Is(runtimeErr, ErrLocalArtifactUnavailable) {
+	case errors.Is(runtimeErr, ErrLocalArtifactUnavailable):
 		code = fastletapi.ErrorLocalArtifactUnavailable
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeInUse),
+		errors.Is(runtimeErr, volumecontract.ErrVolumeRecoveryRequired):
+		code = fastletapi.ErrorVolumeInUse
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeCapacityMismatch):
+		code = fastletapi.ErrorVolumeCapacityMismatch
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeNotFound):
+		code = fastletapi.ErrorVolumeNotFound
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrInvalidVolumeRequest):
+		code = fastletapi.ErrorProfileMismatch
 		retryable = false
 	}
 	message := runtimeErr.Error()
@@ -387,14 +396,8 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 	if placeholder.Phase == sandboxStateTerminating {
 		metadata.Phase = sandboxStateTerminating
 		m.sandboxes[sandboxUID] = metadata
-		strictActions := m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion)
-		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
-		if strictActions {
-			go m.finishStrictCreateDelete(metadata)
-		} else {
-			go m.asyncDelete(context.Background(), sandboxUID, metadata)
-		}
+		go m.asyncDelete(context.Background(), sandboxUID, metadata)
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
 	m.sandboxes[sandboxUID] = metadata
@@ -405,38 +408,6 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 	}
 	status := m.sandboxStatusLocked(metadata)
 	return status, m.admissionStatusLocked(), noAsyncDataPlane, nil
-}
-
-func (m *SandboxManager) finishStrictCreateDelete(metadata *SandboxMetadata) {
-	if m.actionManager == nil {
-		m.mu.Lock()
-		if m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata {
-			metadata.Phase = sandboxStateTerminating
-			m.recordDiagnosticLocked(metadata.Config.Identity.SandboxUID, "error", "action", "delete-pending", "strict Action Handler is unavailable; runtime cleanup remains blocked")
-		}
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err := m.actionManager.DeleteOwned(ctx, actionAttachment(metadata))
-	cancel()
-	if err != nil {
-		m.mu.Lock()
-		if m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata {
-			metadata.Phase = sandboxStateTerminating
-			m.recordDiagnosticLocked(metadata.Config.Identity.SandboxUID, "error", "action", "delete-pending", err.Error())
-		}
-		m.mu.Unlock()
-		return
-	}
-	m.mu.Lock()
-	if m.sandboxes[metadata.Config.Identity.SandboxUID] != metadata {
-		m.mu.Unlock()
-		return
-	}
-	metadata.Phase = sandboxStateDeleting
-	m.mu.Unlock()
-	m.asyncDelete(context.Background(), metadata.Config.Identity.SandboxUID, metadata)
 }
 
 func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(ctx context.Context, metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, dataPlaneReady bool) {
@@ -514,7 +485,7 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	requested := &input.Sandbox
 	sandboxUID := requested.Identity.SandboxUID
 	m.mu.Lock()
-	if m.sandboxes[sandboxUID] != existing {
+	if m.sandboxes[sandboxUID] != existing || existing.Phase != sandboxStateCreateCleanupFailed {
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed before failed Create cleanup retry", true), admission)
@@ -532,31 +503,9 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	existing.Phase = sandboxStateCreateCleanup
 	m.mu.Unlock()
 
-	var cleanupErr error
-	strictActions := m.requiresStrictActionHandling(requested.ActionsAPIVersion)
-	if strictActions {
-		if m.actionManager == nil {
-			cleanupErr = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
-		} else {
-			deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = m.actionManager.DeleteOwned(deleteCtx, actionAttachment(existing))
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
-		}
-	} else {
-		if m.actionManager != nil {
-			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
-		}
-	}
+	cleanupErr := m.cleanupFailedCreate(ctx, existing)
 	m.mu.Lock()
-	if m.sandboxes[sandboxUID] != existing {
+	if m.sandboxes[sandboxUID] != existing || existing.Phase != sandboxStateCreateCleanup {
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed while failed Create cleanup was retried", true), admission)
@@ -571,8 +520,16 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	}
 	m.removeSandboxLocked(sandboxUID)
 	delete(m.runtimeMessages, sandboxUID)
-	delete(m.createDeletePending, sandboxUID)
+	admission := m.admissionStatusLocked()
 	m.mu.Unlock()
+	// cleanupFailedCreate ignores RPC cancellation, so stop before starting a new Create on a canceled request.
+	if err := ctx.Err(); err != nil {
+		return createFailureWithDisposition(
+			fastletErrorWithCause(fastletapi.ErrorRuntimeUnavailable, err.Error(), true, err),
+			admission,
+			fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		)
+	}
 	m.recordDiagnostic(sandboxUID, "info", "runtime", "cleanup-recovered", "failed Create cleanup converged; retrying the same runtime identity")
 	return m.CreateSandbox(ctx, req)
 }
@@ -634,8 +591,8 @@ func (m *SandboxManager) DeleteSandbox(req *fastletapi.DeleteSandboxRequest) (*f
 	return m.DeleteSandboxContext(context.Background(), req)
 }
 
-// DeleteSandboxContext retires strict Action owners before runtime teardown.
-// Legacy Handler cleanup remains bounded and best-effort.
+// DeleteSandboxContext initiates bounded best-effort Action cleanup and
+// asynchronous runtime teardown.
 func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
 	if req != nil {
 		ctx = observability.WithIdentity(ctx, runtimeIdentity(req.Identity))
@@ -653,80 +610,60 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 	}
 	metadata := m.sandboxes[req.Identity.SandboxUID]
 	wasCreating := false
-	strictActions := m.requiresStrictActionHandling("")
-	if metadata != nil {
-		strictActions = m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion)
-	}
-	ownerMetadata := metadata
-	if metadata == nil && strictActions {
-		ownerMetadata = absentDeleteOwner(req.Identity, m.actionManager.APIVersion())
-	}
 	if metadata != nil {
 		if failure := validateIdentityFence(m.fastletPodUID, metadata, req.Identity); failure != nil {
 			admission := m.admissionStatusLocked()
 			m.mu.Unlock()
 			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 		}
-		if strictActions && m.actionManager == nil {
-			admission := m.admissionStatusLocked()
-			m.mu.Unlock()
-			failure := fastletError(fastletapi.ErrorActionUnavailable, "strict Action Handler is unavailable; runtime cleanup is blocked", true)
-			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
-		}
-		if metadata.Phase == sandboxStateDeleting || metadata.Phase == sandboxStateTerminating && !strictActions {
-			admission := m.admissionStatusLocked()
-			m.mu.Unlock()
-			return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
-		}
 		if metadata.Phase == sandboxStateTerminating {
-			wasCreating = m.createDeletePending[req.Identity.SandboxUID]
-		} else {
-			wasCreating = metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateImagePending
-			m.cancelImageBootWorkerLocked(metadata)
-			m.cancelDataPlaneReconcileLocked(metadata)
-			m.setCommitmentPhaseLocked(metadata, sandboxStateTerminating)
-			if strictActions && wasCreating {
-				m.createDeletePending[req.Identity.SandboxUID] = true
+			var existingDone <-chan struct{}
+			if !req.ReleasePaused {
+				// Real deletion overrides an in-flight paused-release intent so
+				// any retry before reaping runs full DeleteSandbox; once
+				// already reaped, orphan leases are reclaimed by the volume reconciler.
+				delete(m.releasePausedDeletes, req.Identity.SandboxUID)
+				existingDone = m.deleteDone[req.Identity.SandboxUID]
 			}
+			m.mu.Unlock()
+			released := !req.ReleasePaused && req.WaitMillis > 0 &&
+				m.awaitAsyncDelete(ctx, req.Identity.SandboxUID, metadata, existingDone, req.WaitMillis)
+			admission, _, _ := m.State()
+			return &fastletapi.DeleteSandboxResponse{Admission: admission, RuntimeReleased: released}, nil
 		}
+		if req.ReleasePaused {
+			m.releasePausedDeletes[req.Identity.SandboxUID] = metadata
+		} else {
+			delete(m.releasePausedDeletes, req.Identity.SandboxUID)
+		}
+		wasCreating = metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateImagePending
+		m.cancelImageBootWorkerLocked(metadata)
+		m.cancelDataPlaneReconcileLocked(metadata)
+		m.setCommitmentPhaseLocked(metadata, sandboxStateTerminating)
 	}
 	m.recordTombstoneLocked(req.Identity)
 	m.recordDiagnosticLocked(req.Identity.SandboxUID, "info", "admission", sandboxStateTerminating, "declarative deletion accepted; new Binding and Hook work is fenced")
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
-	if failure := m.retireActionsForDelete(ctx, req.Identity.SandboxUID, metadata, ownerMetadata, strictActions); failure != nil {
-		admission, _, _ := m.State()
-		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
-	}
+	m.retireActionsForDelete(ctx, req.Identity.SandboxUID, metadata)
 	if req.ReleasePaused {
-		if resp, handled, err := m.tryReleasePausedSync(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating); handled {
+		if resp, handled, err := m.tryReleasePausedSync(ctx, req.Identity.SandboxUID, metadata, wasCreating); handled {
 			return resp, err
 		}
 	}
-	m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating)
+	waitDone := m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, wasCreating)
+	released := req.WaitMillis > 0 && m.awaitAsyncDelete(ctx, req.Identity.SandboxUID, metadata, waitDone, req.WaitMillis)
 	admission, _, _ := m.State()
-	return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+	return &fastletapi.DeleteSandboxResponse{Admission: admission, RuntimeReleased: released}, nil
 }
 
-// retireActionsForDelete retires strict Action owners before runtime teardown;
-// the legacy path reports failures without blocking cleanup.
-func (m *SandboxManager) retireActionsForDelete(ctx context.Context, sandboxUID string, metadata, ownerMetadata *SandboxMetadata, strictActions bool) *fastletapi.FastletError {
-	if strictActions {
-		actionCtx, actionSpan := observability.Start(ctx, "fastlet.delete.action_retire", attribute.Bool("fast_sandbox.strict_actions", true))
-		deleteCtx, cancel := context.WithTimeout(actionCtx, 5*time.Second)
-		err := m.actionManager.DeleteOwned(deleteCtx, actionAttachment(ownerMetadata))
-		cancel()
-		observability.End(actionSpan, err)
-		if err != nil {
-			m.recordDiagnostic(sandboxUID, "error", "action", "delete-pending", err.Error())
-			return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, fmt.Sprintf("strict REMOVE_BINDING remains pending: %v", err), true, err)
-		}
-		return nil
-	}
+// retireActionsForDelete invokes best-effort REMOVE_BINDING before runtime
+// teardown without blocking cleanup on Handler failures.
+func (m *SandboxManager) retireActionsForDelete(ctx context.Context, sandboxUID string, metadata *SandboxMetadata) {
 	if metadata == nil || m.actionManager == nil {
-		return nil
+		return
 	}
-	actionCtx, actionSpan := observability.Start(ctx, "fastlet.delete.action_retire", attribute.Bool("fast_sandbox.strict_actions", false))
+	actionCtx, actionSpan := observability.Start(ctx, "fastlet.delete.action_retire")
 	deleteCtx, cancel := context.WithTimeout(actionCtx, 5*time.Second)
 	err := m.actionManager.Delete(deleteCtx, sandboxUID)
 	cancel()
@@ -735,49 +672,49 @@ func (m *SandboxManager) retireActionsForDelete(ctx context.Context, sandboxUID 
 		klog.ErrorS(err, "best-effort REMOVE_BINDING before teardown failed", "sandboxUID", sandboxUID)
 		m.recordDiagnostic(sandboxUID, "error", "action", "delete-best-effort-failed", fmt.Sprintf("best-effort delete of Sandbox Action Bindings failed: %v", err))
 	}
-	return nil
 }
 
-// absentDeleteOwner uses the same initial route generation as fresh Create.
-func absentDeleteOwner(identity fastletapi.SandboxIdentity, apiVersion string) *SandboxMetadata {
-	if identity.RouteGeneration <= 0 {
-		identity.RouteGeneration = 1
-	}
-	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{
-		Identity: identity, ActionsAPIVersion: apiVersion,
-	}}
-}
+const maxSyncDeleteWait = 2 * time.Second
 
-// dispatchDeleteAfterRetirement transfers cleanup from Create to the deletion
-// worker only after the caller has established the required owner fence.
-func (m *SandboxManager) dispatchDeleteAfterRetirement(ctx context.Context, sandboxUID string, metadata *SandboxMetadata, strictActions, wasCreating bool) {
+func (m *SandboxManager) dispatchDeleteAfterRetirement(ctx context.Context, sandboxUID string, metadata *SandboxMetadata, wasCreating bool) <-chan struct{} {
 	if metadata != nil && !wasCreating {
 		m.mu.Lock()
 		terminalCleanupInFlight := m.terminalFailureWorkers[sandboxUID] == metadata
-		if m.sandboxes[sandboxUID] == metadata {
-			delete(m.createDeletePending, sandboxUID)
-			if strictActions {
-				metadata.Phase = sandboxStateDeleting
-			}
-		}
 		m.mu.Unlock()
 		if !terminalCleanupInFlight {
-			go m.asyncDelete(ctx, sandboxUID, metadata)
-		}
-	} else if metadata != nil && strictActions && wasCreating {
-		// A canceled image worker can finish its one cleanup attempt while
-		// REMOVE_BINDING is still in flight. If it observed the owner as current,
-		// queue cleanup again after this caller has received the retirement ACK.
-		m.mu.Lock()
-		startCleanup := m.sandboxes[sandboxUID] == metadata && !m.createDeletePending[sandboxUID]
-		if startCleanup {
-			metadata.Phase = sandboxStateDeleting
-		}
-		m.mu.Unlock()
-		if startCleanup {
-			go m.asyncDelete(ctx, sandboxUID, metadata)
+			return m.startOrJoinAsyncDelete(ctx, sandboxUID, metadata)
 		}
 	}
+	return nil
+}
+
+func (m *SandboxManager) awaitAsyncDelete(ctx context.Context, sandboxUID string, expected *SandboxMetadata, done <-chan struct{}, waitMillis int64) bool {
+	if waitMillis <= 0 {
+		return false
+	}
+	if expected == nil {
+		m.mu.RLock()
+		absent := m.sandboxes[sandboxUID] == nil && m.terminalFailureWorkers[sandboxUID] == nil && m.reaping[sandboxUID] == nil
+		m.mu.RUnlock()
+		return absent
+	}
+	if done != nil {
+		budget := min(time.Duration(waitMillis)*time.Millisecond, maxSyncDeleteWait)
+		timer := time.NewTimer(budget)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		}
+	}
+	m.mu.RLock()
+	released := m.sandboxes[sandboxUID] != expected && m.terminalFailureWorkers[sandboxUID] != expected && m.reaping[sandboxUID] == nil
+	m.mu.RUnlock()
+	return released
 }
 
 // Recover imports the runtime inventory before admission opens. Rebuilding the
@@ -815,27 +752,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		recoveredPublishes = tasks
 	}
 
-	retireOwner := func(retireCtx context.Context, sb *runtimecontract.Sandbox) error {
-		if sb == nil {
-			return errors.New("runtime recovery cannot retire an owner without sandbox state")
-		}
-		if !m.requiresStrictActionHandling(sb.Config.ActionsAPIVersion) {
-			return nil
-		}
-		if m.actionManager == nil {
-			return errors.New("strict Action Handler is unavailable; runtime recovery is blocked")
-		}
-		record := recordFromRuntimeSandbox(sb)
-		runtimecontract.NormalizeLegacyIdentity(&record.Config.Identity)
-		// Identity-only recovery anchors (such as containerd owner anchors) do
-		// not persist Desired/ActionsAPIVersion; fall back to the Fastlet's
-		// configured Actions API version so strict DeleteOwned validates it.
-		if record.Config.ActionsAPIVersion == "" {
-			record.Config.ActionsAPIVersion = m.actionManager.APIVersion()
-		}
-		return m.actionManager.DeleteOwned(retireCtx, actionAttachment(record))
-	}
-	managed, err := m.runtime.Recover(ctx, retireOwner)
+	managed, err := m.runtime.Recover(ctx)
 	if err != nil {
 		logger.Error(err, "sandbox recovery blocked: runtime recovery failed",
 			"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash)
@@ -846,6 +763,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if err != nil {
 		return err
 	}
+	m.reconcileRecoveredMemoryReclaim(ctx, recovered)
 	pendingInfra, err := m.recoverProxyRoutes(ctx, recovered)
 	if err != nil {
 		return err
@@ -864,7 +782,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	for sandboxUID, message := range recoveredMessages {
 		m.runtimeMessages[sandboxUID] = message
 	}
-	resumeTasks := m.installRecoveredPublishingTasksLocked(recoveredPublishes)
+	resumeTasks := m.installRecoveredPublishingTasksLocked(recoveredPublishes, publishRecoverer != nil)
 	m.recovering = false
 	m.runtimeReady = true
 	m.routeReady = m.routePublisher == nil || !pendingInfra
@@ -957,7 +875,7 @@ type recoveredPublishResume struct {
 	timer     *time.Timer
 }
 
-func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []recoveredPublishResume {
+func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask, launchWorkers bool) []recoveredPublishResume {
 	var resumeTasks []recoveredPublishResume
 	for _, rec := range recovered {
 		if rec.Identity.SnapshotUID == "" || rec.SnapshotID == "" {
@@ -977,6 +895,10 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			localConsumable: rec.LocalConsumable,
 			startedAt:       m.clock.Now(),
 			consumableCh:    make(chan struct{}),
+		}
+		if rec.Optimize != nil {
+			task.optimize = *rec.Optimize
+			task.optimizeKnown = true
 		}
 		switch {
 		case rec.FailedMessage != "":
@@ -1007,6 +929,9 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			task.message = "reconstructed after Fastlet restart; resuming upload to artifact store"
 			task.cancelUpload = cancel
 			task.timeoutTimer = timer
+			if launchWorkers {
+				task.workerDone = make(chan struct{})
+			}
 			resumeTasks = append(resumeTasks, recoveredPublishResume{
 				task:      task,
 				workerCtx: workerCtx,
@@ -1027,46 +952,64 @@ func (m *SandboxManager) runtimeResourceAvailable() bool {
 func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastletapi.SetDrainingResponse, error) {
 	var retryLaunches []pendingReaperLaunch
 	resp, err := func() (*fastletapi.SetDrainingResponse, error) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if req == nil {
-			failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
-			failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
-			failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
-			failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		m.draining = req.Draining
-		m.drainReason = req.Reason
-		if req.Draining {
-			if req.DrainID != "" {
-				m.drainID = req.DrainID
+		m.drainNotifyMu.Lock()
+		defer m.drainNotifyMu.Unlock()
+		resp, err := func() (*fastletapi.SetDrainingResponse, error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if req == nil {
+				failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
 			}
-			retryLaunches = m.retryFailedReapersLocked()
-		} else {
-			m.drainID = ""
+			if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
+				failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
+				failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
+				failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			m.draining = req.Draining
+			m.drainReason = req.Reason
+			if req.Draining {
+				if req.DrainID != "" {
+					m.drainID = req.DrainID
+				}
+				retryLaunches = m.retryFailedReapersLocked()
+			} else {
+				m.drainID = ""
+			}
+			admission := m.admissionStatusLocked()
+			return &fastletapi.SetDrainingResponse{
+				Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
+				Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
+				ActiveReapingTasks: len(m.reaping),
+				Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
+			}, nil
+		}()
+		if err == nil && req != nil {
+			m.notifySnapshotPublishDraining(req.Draining)
 		}
-		admission := m.admissionStatusLocked()
-		return &fastletapi.SetDrainingResponse{
-			Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
-			Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
-			ActiveReapingTasks: len(m.reaping),
-			Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
-		}, nil
+		return resp, err
 	}()
 	if len(retryLaunches) > 0 {
 		m.launchBackgroundReapers(retryLaunches)
 	}
 	return resp, err
+}
+
+func (m *SandboxManager) notifySnapshotPublishDraining(draining bool) {
+	if ctrl, ok := m.caps.SnapshotPublishRecovery.(runtimecontract.SnapshotPublishDrainController); ok {
+		ctrl.SetPublishingDraining(draining)
+		return
+	}
+	if ctrl, ok := m.caps.SnapshotPins.(runtimecontract.SnapshotPublishDrainController); ok {
+		ctrl.SetPublishingDraining(draining)
+	}
 }
 
 func (m *SandboxManager) Ready() bool {
@@ -1099,7 +1042,7 @@ func (m *SandboxManager) createExistingLocked(existing *SandboxMetadata, request
 		failure := fastletError(fastletapi.ErrorInProgress, "Sandbox creation is already in progress", true)
 		return &fastletapi.CreateSandboxResponse{Disposition: fastletapi.CreateDispositionInProgress, Sandbox: &status, Admission: m.admissionStatusLocked(), Error: failure}, failure
 	}
-	if existing.Phase == sandboxStateTerminating || existing.Phase == sandboxStateDeleting {
+	if existing.Phase == sandboxStateTerminating {
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox deletion is already in progress", true), m.admissionStatusLocked())
 	}
 	switch existing.Phase {
@@ -1168,7 +1111,6 @@ func validateIdentityFence(expectedPodUID string, existing *SandboxMetadata, req
 
 func sameSandboxClaim(existing *SandboxMetadata, requested *fastletapi.RuntimeSandboxConfig) bool {
 	return existing.Config.Identity.Namespace == requested.Identity.Namespace && existing.Config.Identity.Name == requested.Identity.Name &&
-		effectiveSandboxActionAPIVersion(existing.Config.ActionsAPIVersion) == effectiveSandboxActionAPIVersion(requested.ActionsAPIVersion) &&
 		existing.Config.Desired.RuntimeProfileHash == requested.Desired.RuntimeProfileHash && existing.Config.Desired.ResourceProfileHash == requested.Desired.ResourceProfileHash &&
 		existing.Config.Desired.InfraRevision == requested.Desired.InfraRevision && existing.Config.Limits == requested.Limits
 }
@@ -1193,6 +1135,9 @@ func (m *SandboxManager) validateCreateRequest(req *fastletapi.CreateSandboxRequ
 	if m.fastletPodUID != "" && req.Identity.FastletPodUID != m.fastletPodUID {
 		return fastletError(fastletapi.ErrorStaleAssignment, "request targets a different Fastlet Pod UID", false)
 	}
+	if len(req.Sandbox.Volumes) > 0 && !m.caps.Node.Volumes {
+		return fastletError(fastletapi.ErrorProfileMismatch, "sandbox volumes are not yet supported by this Fastlet", false)
+	}
 	return nil
 }
 
@@ -1202,7 +1147,7 @@ func (m *SandboxManager) admissionStatusLocked() fastletapi.AdmissionStatus {
 		switch metadata.Phase {
 		case sandboxStateCreating, sandboxStateImagePending, sandboxStateInfraPending, sandboxStateInitializingInfra, sandboxStateInfraUnavailable, sandboxStateRoutePending, sandboxStatePublishingRoute, sandboxStateRouteUnavailable, sandboxStateActionPending, sandboxStateActionUnavailable:
 			status.Creating++
-		case sandboxStateTerminating, sandboxStateDeleting, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed, sandboxStateRuntimeFailureCleanup:
+		case sandboxStateTerminating, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed, sandboxStateRuntimeFailureCleanup:
 			status.Deleting++
 		case sandboxStateCreateFailed, sandboxStateRuntimeFailed:
 			// Terminal create failure: projected for the Controller but it
@@ -1348,6 +1293,9 @@ func (m *SandboxManager) sandboxStatusLocked(metadata *SandboxMetadata) fastleta
 	if message := m.runtimeMessages[metadata.Config.Identity.SandboxUID]; message != "" && metadata.Phase != sandboxStateRunning {
 		runtime.Message = message
 	}
+	if metadata.Phase == sandboxStateCreateFailed && metadata.CheckpointPreserved {
+		runtime.CheckpointPreserved = true
+	}
 	return fastletapi.SandboxStatus{
 		SandboxID:          metadata.Config.Identity.SandboxUID,
 		InstanceGeneration: metadata.Config.Identity.InstanceGeneration, RuntimeInstanceID: metadata.Config.Identity.RuntimeInstanceID, AssignmentAttempt: metadata.Config.Identity.AssignmentAttempt,
@@ -1419,7 +1367,7 @@ func observationsForPhase(phase string, routeReady bool) (fastletapi.RuntimeObse
 		runtime.State, dataPlane.State = fastletapi.RuntimeStateReady, fastletapi.DataPlaneStateUnavailable
 	case sandboxStateActionPending, sandboxStateActionUnavailable, sandboxStateRunning:
 		runtime.State, dataPlane.State = fastletapi.RuntimeStateReady, fastletapi.DataPlaneStateReady
-	case sandboxStateTerminating, sandboxStateDeleting, sandboxStateCreateCleanup:
+	case sandboxStateTerminating, sandboxStateCreateCleanup:
 		runtime.State, dataPlane.State = fastletapi.RuntimeStateStopping, fastletapi.DataPlaneStateDraining
 	case sandboxStateDeleteFailed, sandboxStateCreateCleanupFailed:
 		runtime.State, dataPlane.State = fastletapi.RuntimeStateFailed, fastletapi.DataPlaneStateFailed
@@ -1483,7 +1431,9 @@ func fastletErrorWithCause(code fastletapi.FastletErrorCode, message string, ret
 
 func defaultCreateDisposition(code fastletapi.FastletErrorCode) fastletapi.CreateDisposition {
 	switch code {
-	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch, fastletapi.ErrorLocalArtifactUnavailable:
+	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch,
+		fastletapi.ErrorLocalArtifactUnavailable, fastletapi.ErrorVolumeInUse,
+		fastletapi.ErrorVolumeCapacityMismatch, fastletapi.ErrorVolumeNotFound:
 		return fastletapi.CreateDispositionRejectedBeforeSideEffects
 	case fastletapi.ErrorInProgress:
 		return fastletapi.CreateDispositionInProgress
@@ -1548,11 +1498,19 @@ func (m *SandboxManager) reconcileRecoveredRoutes(ctx context.Context, pendingIn
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
 	if !pendingInfra {
+		for _, publication := range publications {
+			if publication.Suspended {
+				m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
+			} else {
+				delete(m.suspendedRoutes, publication.SandboxUID)
+			}
+		}
 		return m.routePublisher.ReconcileRoutes(ctx, publications)
 	}
 	// Healthy recovered routes are reconciled after their Infra is ready.
 	for _, publication := range publications {
 		if publication.Suspended {
+			m.noteSuspendedRouteLocked(publication.SandboxUID, publication.RouteGeneration)
 			if err := m.suspendRoute(ctx, publication); err != nil {
 				return err
 			}

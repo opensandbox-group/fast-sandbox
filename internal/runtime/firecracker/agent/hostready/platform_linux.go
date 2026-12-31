@@ -59,14 +59,13 @@ func kernelRelease() (string, error) {
 	return strings.TrimRight(string(uts.Release[:]), "\x00"), nil
 }
 
-// cpuFlags parses the flag lines out of /proc/cpuinfo (x86 "flags",
-// arm64 "Features").
+// cpuFlags parses the first non-empty processor flag line out of /proc/cpuinfo
+// (x86 "flags", arm64 "Features").
 func cpuFlags() ([]string, error) {
 	payload, err := os.ReadFile("/proc/cpuinfo")
 	if err != nil {
 		return nil, err
 	}
-	var flags []string
 	for _, line := range strings.Split(string(payload), "\n") {
 		if !strings.HasPrefix(line, "flags") && !strings.HasPrefix(line, "Features") {
 			continue
@@ -75,12 +74,11 @@ func cpuFlags() ([]string, error) {
 		if !found {
 			continue
 		}
-		flags = append(flags, strings.Fields(value)...)
+		if flags := strings.Fields(value); len(flags) > 0 {
+			return flags, nil
+		}
 	}
-	if len(flags) == 0 {
-		return nil, fmt.Errorf("no flag lines in /proc/cpuinfo")
-	}
-	return flags, nil
+	return nil, fmt.Errorf("no flag lines in /proc/cpuinfo")
 }
 
 // memAvailable reads MemAvailableKB from /proc/meminfo (falling back to
@@ -113,6 +111,18 @@ func memAvailable() (int64, error) {
 		return total, nil
 	}
 	return 0, fmt.Errorf("memAvailable/MemTotal missing in /proc/meminfo")
+}
+
+func maxMapCount() (int64, error) {
+	payload, err := os.ReadFile("/proc/sys/vm/max_map_count")
+	if err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(payload)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse /proc/sys/vm/max_map_count: %w", err)
+	}
+	return value, nil
 }
 
 // reflinkProbe clones src onto dst with FICLONE and reports whether the

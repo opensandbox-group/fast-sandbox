@@ -156,16 +156,37 @@ jobs:
           kubectl get nodes -o wide
           echo "=== Pods ==="
           kubectl get pods -A -o wide
+          echo "=== Leases ==="
+          kubectl get leases -n fast-sandbox-system -o wide
           echo "=== SandboxPools & Sandboxes ==="
           kubectl get sandboxpools,sandboxes -A
-          echo "=== Controller logs ==="
-          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-controller --tail=120
-          echo "=== FastPath logs ==="
-          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-fastpath --tail=120
-          echo "=== Sandbox Proxy logs ==="
-          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-proxy --tail=120
-          echo "=== Janitor logs ==="
-          kubectl logs -n fast-sandbox-system ds/fast-sandbox-janitor --tail=120
+          dump_component_logs() {
+            local title="$1"
+            local selector="$2"
+            local log_file="$3"
+            echo "=== ${title} ==="
+            local pods
+            pods="$(kubectl get pods -n fast-sandbox-system -l "${selector}" -o jsonpath='{.items[*].metadata.name}')"
+            if [[ -z "${pods}" ]]; then
+              echo "(no pods matched ${selector})"
+              return
+            fi
+            for pod in ${pods}; do
+              echo "--- pod/${pod} (/var/log/fast-sandbox/${log_file}) ---"
+              if ! kubectl exec -n fast-sandbox-system "${pod}" -- tail -n 120 "/var/log/fast-sandbox/${log_file}" 2>/dev/null; then
+                echo "(log file unavailable)"
+              fi
+              stderr_logs="$(kubectl logs -n fast-sandbox-system "${pod}" --all-containers --tail=60 2>&1)"
+              if [[ -n "${stderr_logs}" ]]; then
+                echo "--- pod/${pod} (container stdout/stderr) ---"
+                echo "${stderr_logs}"
+              fi
+            done
+          }
+          dump_component_logs "Controller logs" "app=fast-sandbox-controller" "controller.log"
+          dump_component_logs "FastPath logs" "app=fast-sandbox-fastpath" "fastpath.log"
+          dump_component_logs "Sandbox Proxy logs" "app=fast-sandbox-proxy" "sandbox-proxy.log"
+          dump_component_logs "Janitor logs" "app=fast-sandbox-janitor" "janitor.log"
           echo "=== Kind node containerd inventory ==="
           docker exec fsb-e2e-basic-control-plane ctr -n k8s.io containers list
           docker exec fsb-e2e-basic-control-plane ctr -n k8s.io tasks list
