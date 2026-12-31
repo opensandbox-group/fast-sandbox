@@ -370,11 +370,41 @@ func TestPolicyTransferSurfacesHandlerFailure(t *testing.T) {
 	require.ErrorContains(t, err, "POLICY_EXPORT state transfer")
 }
 
-// The template-carry channel is gated on the Handler's TemplateStateExport
-// flag: without it both directions are silent no-ops (handlers that always
-// seal must never be asked for a template carry); with it, exports carry
-// Seal=false and imports reuse the transfer operations.
+// The template-carry channel is gated per state kind (stateTransferCapable)
+// and then on TemplateStateExport: a Handler without the kind's transfer
+// skips exports and policy imports (while failing closed on vault imports),
+// whereas a state-capable Handler without TemplateStateExport fails closed
+// rather than sealing the source or dropping state.
 func TestTemplateStateTransferCapabilityGated(t *testing.T) {
+	t.Run("handler without state kind transfer skips exports and policy import but fails closed on vault import", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.policyTransfer = false
+		caller.vaultTransfer = false
+		caller.templateStateExport = false
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json"))
+		require.NoError(t, manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		err := manager.ImportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json")
+		require.ErrorContains(t, err, "vaultTransfer=false")
+		require.Empty(t, stateCalls(caller))
+	})
+	t.Run("policy-only template handler skips vault export without invoking handler", func(t *testing.T) {
+		manager, caller := newVaultTransferManager(t)
+		caller.mu.Lock()
+		caller.policyTransfer = true
+		caller.vaultTransfer = false
+		caller.templateStateExport = true
+		caller.mu.Unlock()
+
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindVault, "/tmp/vault.json"))
+		require.NoError(t, manager.ExportTemplateState(context.Background(), "a", runtimecontract.StateKindPolicy, "/tmp/policy.json"))
+		calls := stateCalls(caller)
+		require.Len(t, calls, 1)
+		require.Equal(t, actionapi.OperationPolicyExport, calls[0].request.Operation)
+	})
 	t.Run("no capability: loud failure, never a state-less template", func(t *testing.T) {
 		manager, caller := newVaultTransferManager(t)
 		caller.mu.Lock()

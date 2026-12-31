@@ -56,6 +56,7 @@ spec:
 | `state` | No | `Running` (default) or `Paused`; `Paused` checkpoints the runtime to the artifact store and releases Fastlet capacity, flipping back to `Running` resumes the recorded checkpoint |
 | `poolRef` | Yes | Same-namespace SandboxPool |
 | `resources.limits` | No | ResourceAware per-Sandbox CPU and memory runtime limits; both are required together, and omission uses Pool defaults |
+| `volumes` | No | Per-Sandbox persistent volume attachments mounted into direct Firecracker guests |
 | `actionBindings` | No | Ordered atomic Handler/input list; order defines lifecycle invocation order |
 
 User metadata is stored as ordinary Kubernetes labels. Labels under
@@ -70,6 +71,7 @@ User metadata is stored as ordinary Kubernetes labels. Labels under
 | `runtime` | Runtime state, concrete runtime generation, transition time/message, accepted reset revision, pause-attempt epoch, checkpoint address while `Pausing`/`Publishing`/`Paused`/`Resuming`, and `pausedExpireTime` while paused under `Duration` retention |
 | `dataPlane` | Route state, route-generation fence, transition time, and message |
 | `infraComponents` | Per-component name, `Starting`/`Ready`/`Failed`, transition time, and message |
+| `volumes` | Per-volume attachment/mount state, transition time, and diagnostic message |
 | `actionBindings` | Per-Binding Handler, `Pending`/`Applying`/`Ready`/`Failed`, transition time, and message |
 | `conditions` | Aggregate `Ready`, `Suspended` (True only while durably paused), and `ResourceResolved`; an unadmittable per-Sandbox limit sets `ResourceResolved=False` without poisoning shared Pool scaling |
 
@@ -86,9 +88,9 @@ Ready` cycle even if the Controller only polls the final `Ready` state.
 `spec.state: Paused` checkpoints a Ready Sandbox to the artifact store
 and releases its runtime. The CR, its UID/name identity, and
 `status.runtime.checkpoint` survive while the Sandbox occupies no Fastlet
-capacity; `status.runtime.state` moves `Ready -> Pausing -> Paused`. Pause is
+capacity; `status.runtime.state` moves `Ready -> Pausing -> Publishing -> Paused` (entering `Publishing` once local capture finishes and the runtime is released while the checkpoint uploads asynchronously, or jumping straight to `Paused` when publication completes inline). Pause is
 durable-first: `Paused` is reported only once the checkpoint set is complete
-in the store, and until then the Sandbox is neither usable nor resumable.
+in the store, and until then the Sandbox is neither usable nor resumable (unless locally cached on the producing Fastlet during `Publishing`).
 
 Resume flips `state` back to `Running`; the Sandbox is scheduled again (possibly on a different Fastlet) and restored from the recorded checkpoint (`status.runtime.state: Paused -> Resuming -> Ready`). The checkpoint is one-shot: a successful resume clears it and commits a fresh runtime `expireTime` (explicitly supplied, or `now + --default-resume-timeout` when omitted; unlimited stays unlimited). While paused there is no placement, `status.runtime.pausedExpireTime` governs retention expiry (instead of runtime `expireTime`), mutating `expireTime` while paused is rejected, a template snapshot is rejected (it requires a running Sandbox), and deletion removes the checkpoint along with the object. `status.runtime.checkpoint` is authoritative only while the runtime state is `Pausing`, `Publishing`, `Paused`, or `Resuming` (`CheckpointActive`).
 
@@ -153,9 +155,8 @@ spec:
 | `runtime` | Yes | Immutable runtime name |
 | `sandboxResources` | Yes | Flat default CPU/memory limits and PID limit; `mode: ResourceAware` adds separate CPU/memory overcommit ratios |
 | `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
-| `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
-
-| `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions |
+| `infraComponents` | No | Inline immutable component definitions (`delivery: host-process` for Pod-loopback services without `artifact`, or guest-delivered `oci`/`archive` artifacts, process, health, and endpoint) |
+| `actionHandlers` | No | Named Action Handlers (`targetHTTPPort` Pod-loopback HTTP receivers or `exec` Fastlet-local `execve` command templates) and lifecycle Hook subscriptions |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
 
 For ResourceAware pools, `bufferMin` and `bufferMax` are thresholds measured in immediately placeable standard Sandbox slots. Crossing a threshold sizes that batch toward the integer midpoint. `status.upgrade` reports the target revision, the Pool's rollout phase, replica counts, and timestamps. See the [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) for the status contract and operation ordering.
@@ -266,11 +267,13 @@ spec:
 | Field | Required | Default | Meaning |
 | --- | ---: | --- | --- |
 | `image` | Yes | — | OCI image reference to convert; becomes the byte-identical consumer-side addressing key |
+| `indexKey` | No | — | Optional additional artifact-store index key alias for native object-store templates |
 | `kernel` | Yes | — | Guest kernel name or version (e.g. `vmlinux.bin` or `6.18.36`) resolved from the shared node `firecracker.kernelPath` directory distributed by `firecracker-runtime` (`KERNEL_VERSION`/`KERNEL_URL` build args; legacy `/usr/local/share/firecracker` fallback retained in 1.x) |
 | `machine.vcpu` | Yes | `"1"` | Snapshot VM vCPUs (resource quantity) |
 | `machine.memory` | Yes | `"2Gi"` | Snapshot VM memory (resource quantity); restore requires ≥ this |
 | `entrypoint` | No | `["tail","-f","/dev/null"]` | Guest business command as an argv list |
 | `execd` | No | — | OpenSandbox execd image injected into the guest rootfs |
+| `egressMitmCertificate` | No | — | Secret reference (`secretRef.name`, optional `key` defaulting to `ca.crt`) projecting a PEM `CERTIFICATE` bundle into `/opt/opensandbox/mitmproxy-ca-cert.pem`; requires `execd` |
 | `init` | No | `/usr/local/sbin/sandbox-init` | Injected guest PID 1 (readiness marker + heartbeat) |
 | `envs` | No | — | Literal `EnvVar` array written to `/etc/sandbox-init.env`; `valueFrom` unsupported, overrides the inherited image `Config.Env` per name, published verbatim in the manifest |
 | `readiness.probe` | No | — | Custom gate first: `tcp://host:port` or `cmd://<command>` |
@@ -278,6 +281,7 @@ spec:
 | `readiness.healthCheck` | No | — | Fallback health command; empty uses image `CMD-SHELL` |
 | `output.rootfsSize` | Yes | `"30Gi"` | Logical rootfs capacity (minimum, rounded up to SI GiB) |
 | `output.format` | Yes | `overlaybd` | `native` for S3-compatible storage; `overlaybd` requires `output.publish: oci://...` |
+| `output.mode` | No | `Full` | `Full` (VM + memory snapshot) or `RootfsOnly` (native object-store rootfs-only template) |
 | `output.publish` | No for native; yes for OCI | platform store for native | `native`: S3-compatible target, e.g. `s3://bucket/prefix`, or omit to use the platform store. `overlaybd`: Repository-only `oci://registry/repository` required; tags and digests are rejected before starting a build Pod. The system generates a UUID per build; S3 is rejected |
 | `output.publishSecretRef` | No for native; yes for OCI | — | Secret in the template's namespace: S3 keys for native; `.dockerconfigjson` for OCI |
 | `output.prime` | No | — | Reserved: seed-node cache priming; not yet implemented |
@@ -290,6 +294,7 @@ Readiness precedence: custom `probe` → execd `/ping` → `warmupSeconds` +
 | Field | Meaning |
 | --- | --- |
 | `phase` | `Pending`, `Building`, `Succeeded`, or `Failed` |
+| `mode` | Produced artifact snapshot mode (`Full` or `RootfsOnly`) |
 | `conditions` | `BuildSucceeded` with reason/message on terminal states |
 | `manifestRef` | Published manifest URI: `s3://…/<sha256(manifest)[:16]>/manifest.json` for native output; immutable `oci://registry/repository@sha256:...` snapfiles reference for OCI output |
 | `artifactDigest` | sha256 of the manifest document itself |
@@ -338,13 +343,17 @@ spec:
 | --- | ---: | --- |
 | `sandboxRef.name`/`namespace` | Yes | Target running Sandbox |
 | `sandboxRef.uid` | No | Filled by fastpath from the validated object; a recreated same-name Sandbox fails the snapshot |
-| `templateName` | Yes | Artifact-store index key the set is published under; global across namespaces, same pattern as SandboxTemplate `indexKey`. Only this one index key is written — never a default `sha256(image)` |
+| `templateName` | For native; optional for OCI | Artifact-store index key the set is published under for native + S3 (global across namespaces, same pattern as SandboxTemplate `indexKey`); optional and unused for OCI index publication (OCI snapshots publish UUID tags and return immutable `status.manifestRef`) |
+| `mode` | No | `Full` (default, guest memory + device state + disk) or `RootfsOnly` (writable rootfs layer only; consumers cold-boot) |
+| `ttlSecondsAfterFinished` | No | Seconds after reaching `Succeeded`/`Failed` before the `SandboxSnapshot` CR is automatically deleted (`0` deletes immediately on completion) |
+| `deleteManifestOnTTL` | No | When `true` (`false` by default), TTL expiration also deletes the remote OCI manifest(s) once dependent Sandboxes and child Snapshots drain |
 
 ### Status
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed; locally consumable on the OCI path when `localConsumable=true`) → `Succeeded`/`Failed` |
+| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed; locally consumable when `localConsumable=true`) → `Succeeded`/`Failed` |
+| `mode` | Produced snapshot artifact mode (`Full` or `RootfsOnly`) |
 | `triggered` | Placement + identity fence pinned at trigger time; observations and snapshot-create affinity resolve it across later reassignments |
 | `fastletName`/`fastletPodUID`, `snapshotID`, `sandboxUID` | Placement projection and node-local task identity |
 | `manifestRef`, `artifactDigest`, `sizeBytes`, `resourceLimits` | Immutable artifact facts; populated as soon as `Publishing` reaches `localConsumable=true` (OCI) and preserved on `Succeeded` |
@@ -377,7 +386,9 @@ The protobuf contract is
 | `ResolveEndpoint` | Non-blocking resolution of a named component or raw user port in central/direct mode; requires live aggregate Ready |
 | `CreateSandboxSnapshot` | One-shot live checkpoint of a Ready Sandbox; `request_id` is the idempotency key, sandbox fence until `Publishing`, template-name fence until terminal. Synchronously waits until the consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` when local consumption is unavailable) before returning; returns `Pending` (empty `manifest_ref`) only when the initial trigger is transiently unavailable so the Controller can retry, returns a gRPC error on `Failed` (e.g., `ResourceExhausted` for `InsufficientStorage`), and preserves the durable intent on timeout/cancel for Controller convergence and idempotent replay |
 | `GetSandboxSnapshot` | CR-backed phase/artifact/placement observation |
-| `DeleteSandboxSnapshot` | Accepts deletion (`expected_uid` fenced); for OCI, deletes both published manifests before the object disappears. Native store lifecycle is managed separately |
+| `DeleteSandboxSnapshot` | Accepts deletion (`expected_uid` fenced); for OCI, deletes the published manifest(s) before the object disappears unless `retain_artifact=true`. Native store lifecycle is managed separately |
+| `DeleteSnapshotManifest` | Synchronously and idempotently deletes remote OCI snapshot manifest(s) by immutable `manifest_ref` after CR TTL expiry, validating namespace registry rules and returning `FailedPrecondition` while active `Sandbox` or child `SandboxSnapshot` consumers remain |
+| `InvokeHandlerAction` | Synchronously relays an opaque live request to a bound Pod-local `ActionHandler` on the assigned Fastlet (for example live egress policy reads and updates) |
 | `PauseSandbox` | Persist `spec.state=Paused` (`expected_uid`/`expected_generation` fenced); completion (`PAUSED`, checkpoint durable) is observed via `GetSandbox` |
 | `ResumeSandbox` | Synchronously validate placement (`Required` for `Publishing`, `Preferred` for `Published`), atomically commit `spec.state=Running`, a fresh runtime `expires_at_unix_seconds` (or `now + --default-resume-timeout` when omitted), and the new durable assignment, then invoke Fastlet restore with `READY` completion; warm/local-cache hits return `READY` immediately (clearing the checkpoint and canceling superseded `Publishing` uploads), while cold cross-host restores return `RESUMING` for `GetSandbox` observation; `expected_checkpoint_id` fences against a re-pause between read and resume |
 | `GetPool`, `ListPools` | Runtime, fixed resources, components, capacity, and warm-image discovery |

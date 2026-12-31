@@ -51,7 +51,6 @@ type sandboxRouteState struct {
 	FastletPodUID     string
 	AssignmentAttempt int64
 	RouteGeneration   int64
-	DataPlaneReady    bool
 }
 
 type fastletPodState struct {
@@ -100,9 +99,8 @@ func (i *Index) UpsertSandbox(sandbox *apiv1alpha2.Sandbox) {
 		return
 	}
 	state := &sandboxRouteState{
-		Namespace:      sandbox.Namespace,
-		SandboxUID:     string(sandbox.UID),
-		DataPlaneReady: sandbox.Status.DataPlane.State == apiv1alpha2.DataPlaneReady,
+		Namespace:  sandbox.Namespace,
+		SandboxUID: string(sandbox.UID),
 	}
 	resolved, err := routeAssignmentFromSandbox(sandbox)
 	if err == nil && resolved.complete() {

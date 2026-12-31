@@ -79,6 +79,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	var fastletProxyLimitMemory string
 	var sandboxTemplateBuilderImage string
 	var sandboxReconcileWorkers int
+	var snapshotReconcileWorkers int
 	var routeVerifyPublicKey string
 	var routeSigningPrivateKey string
 	var routeCredentialTTL time.Duration
@@ -127,6 +128,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.DurationVar(&routeCredentialTTL, "route-credential-ttl", 5*time.Minute, "Lifetime of a Sandbox route credential.")
 	flag.StringVar(&sandboxProxyBaseURL, "sandbox-proxy-base-url", envOrDefault("FAST_SANDBOX_PROXY_BASE_URL", "http://fast-sandbox-proxy.fast-sandbox-system.svc:8080"), "Client-visible Sandbox Proxy base URL.")
 	flag.IntVar(&sandboxReconcileWorkers, "sandbox-reconcile-workers", defaultSandboxReconcileWorkers, "Concurrent Sandbox reconcilers (per-key serialization is guaranteed by the workqueue).")
+	flag.IntVar(&snapshotReconcileWorkers, "snapshot-reconcile-workers", defaultSnapshotReconcileWorkers, "Concurrent SandboxSnapshot reconcilers (per-key serialization is guaranteed by the workqueue).")
 	flag.StringVar(&runtimeEnvironmentNamespace, "runtime-environment-namespace", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_NAMESPACE", runtimeenv.SystemNamespace), "Namespace containing the platform runtime environment ConfigMap.")
 	flag.StringVar(&runtimeEnvironmentConfigMap, "runtime-environment-configmap", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_CONFIGMAP", runtimeenv.ConfigMapName), "Platform runtime environment ConfigMap name.")
 	flag.BoolVar(&resourceAwareStaticAdmission, "resource-aware-static-admission", true, "Enable Fastlet CPU and memory commitment admission for ResourceAware Pools.")
@@ -184,6 +186,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 	if err := validateSandboxReconcileWorkers(sandboxReconcileWorkers); err != nil {
 		klog.ErrorS(err, "Invalid sandbox reconciler concurrency")
+		os.Exit(1)
+	}
+	if err := validateSnapshotReconcileWorkers(snapshotReconcileWorkers); err != nil {
+		klog.ErrorS(err, "Invalid snapshot reconciler concurrency")
 		os.Exit(1)
 	}
 	if err := validateKubeClientTuning(kubeClientQPS, kubeClientBurst); err != nil {
@@ -351,6 +357,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxSnapshotReconciler{
 			Client: manager.GetClient(), DurableReader: durableClient, ManifestDeleter: snapshotManifestDeleter,
 			Scheme: manager.GetScheme(), Orchestrator: orchestrator,
+			MaxConcurrentReconciles: snapshotReconcileWorkers,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)
@@ -628,14 +635,22 @@ func parseCacheNamespaces(value string) map[string]struct{} {
 }
 
 const (
-	defaultSandboxReconcileWorkers = 32
-	defaultKubeClientQPS           = 100.0
-	defaultKubeClientBurst         = 200
+	defaultSandboxReconcileWorkers  = 32
+	defaultSnapshotReconcileWorkers = 8
+	defaultKubeClientQPS            = 100.0
+	defaultKubeClientBurst          = 200
 )
 
 func validateSandboxReconcileWorkers(workers int) error {
 	if workers <= 0 {
 		return errors.New("sandbox-reconcile-workers must be greater than zero")
+	}
+	return nil
+}
+
+func validateSnapshotReconcileWorkers(workers int) error {
+	if workers <= 0 {
+		return errors.New("snapshot-reconcile-workers must be greater than zero")
 	}
 	return nil
 }

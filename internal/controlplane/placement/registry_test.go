@@ -521,12 +521,12 @@ func TestLocalReservationsCloseEventuallyConsistentResourceCapacity(t *testing.T
 	demand := ResourceDemand{CPU: resource.MustParse("1"), Memory: resource.MustParse("2Gi")}
 
 	for range 4 {
-		require.True(t, registry.ReserveLocal(info.ID, demand))
+		require.True(t, registry.ReserveLocal(info.ID, info.PodUID, demand))
 	}
-	require.False(t, registry.ReserveLocal(info.ID, demand), "the fifth in-flight create exceeds the local commitment view")
+	require.False(t, registry.ReserveLocal(info.ID, info.PodUID, demand), "the fifth in-flight create exceeds the local commitment view")
 	require.Empty(t, registry.TopK(resourceAwareCandidate("alpine:latest"), 1))
 
-	registry.ReleaseLocal(info.ID, demand)
+	registry.ReleaseLocal(info.ID, info.PodUID, demand)
 	require.Len(t, registry.TopK(resourceAwareCandidate("alpine:latest"), 1), 1)
 	stored, ok := registry.GetFastletByID(info.ID)
 	require.True(t, ok)
@@ -534,6 +534,39 @@ func TestLocalReservationsCloseEventuallyConsistentResourceCapacity(t *testing.T
 	require.Equal(t, int64(3000), stored.InFlightResources.CPU.MilliValue())
 	expectedMemory := resource.MustParse("6Gi")
 	require.Equal(t, expectedMemory.Value(), stored.InFlightResources.Memory.Value())
+}
+
+func TestLocalReservationsFencedByPodUIDAndPreventUnderflow(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	old := resourceAwareFastlet("fastlet-a", 0, fastletapi.AdmissionStateOpen, 1)
+	seedFastlet(t, registry, old)
+	demand := ResourceDemand{CPU: resource.MustParse("1"), Memory: resource.MustParse("2Gi")}
+
+	require.False(t, registry.ReserveLocal(old.ID, "wrong-uid", demand))
+	require.True(t, registry.ReserveLocal(old.ID, old.PodUID, demand))
+
+	replacement := old
+	replacement.PodUID = "replacement-uid"
+	seedFastlet(t, registry, replacement)
+	require.True(t, registry.ReserveLocal(replacement.ID, replacement.PodUID, demand))
+
+	// Stale ReleaseLocal from the previous Pod instance must not touch the replacement Pod's reservation.
+	registry.ReleaseLocal(old.ID, old.PodUID, demand)
+	stored, ok := registry.GetFastletByID(replacement.ID)
+	require.True(t, ok)
+	require.Equal(t, 1, stored.InFlightSlots)
+	require.Equal(t, int64(1000), stored.InFlightResources.CPU.MilliValue())
+	wantMem := resource.MustParse("2Gi")
+	require.Equal(t, wantMem.Value(), stored.InFlightResources.Memory.Value())
+
+	// Releasing the replacement Pod's reservation twice must never underflow InFlightResources below zero.
+	registry.ReleaseLocal(replacement.ID, replacement.PodUID, demand)
+	registry.ReleaseLocal(replacement.ID, replacement.PodUID, demand)
+	stored, ok = registry.GetFastletByID(replacement.ID)
+	require.True(t, ok)
+	require.Zero(t, stored.InFlightSlots)
+	require.Zero(t, stored.InFlightResources.CPU.MilliValue())
+	require.Zero(t, stored.InFlightResources.Memory.Value())
 }
 
 func TestPodReplacementClearsOldHeartbeatState(t *testing.T) {

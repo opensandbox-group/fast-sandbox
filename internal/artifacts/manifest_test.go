@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -501,4 +502,75 @@ func TestFirecracker117TemplateCompatibility(t *testing.T) {
 		require.NoError(t, MatchRestoreCompatibility(compat, cpu, "1.17.0"))
 		require.ErrorIs(t, MatchRestoreCompatibility(compat, cpu, "1.16.1"), ErrFirecrackerVersionMismatch)
 	}
+}
+
+func TestParseCPUIdentityPreservesZeroModelAndSteppingOnCoreZero(t *testing.T) {
+	payload := []byte(
+		"processor\t: 0\n" +
+			"vendor_id\t: AuthenticAMD\n" +
+			"cpu family\t: 26\n" +
+			"model\t\t: 0\n" +
+			"stepping\t: 0\n" +
+			"model name\t: Core Zero\n\n" +
+			"processor\t: 1\n" +
+			"vendor_id\t: AuthenticAMD\n" +
+			"cpu family\t: 26\n" +
+			"model\t\t: 17\n" +
+			"stepping\t: 4\n" +
+			"model name\t: Core One\n",
+	)
+	got := parseCPUIdentity(payload)
+	require.Equal(t, CPUIdentity{
+		Vendor:    VendorAuthenticAMD,
+		Family:    26,
+		Model:     0,
+		Stepping:  0,
+		ModelName: "Core Zero",
+	}, got)
+
+	// Without a blank line, explicit zero values on processor 0 still win.
+	noBlank := []byte(
+		"vendor_id\t: GenuineIntel\n" +
+			"cpu family\t: 6\n" +
+			"model\t\t: 0\n" +
+			"stepping\t: 0\n" +
+			"vendor_id\t: GenuineIntel\n" +
+			"cpu family\t: 6\n" +
+			"model\t\t: 85\n" +
+			"stepping\t: 7\n",
+	)
+	gotNoBlank := parseCPUIdentity(noBlank)
+	require.Equal(t, 0, gotNoBlank.Model)
+	require.Equal(t, 0, gotNoBlank.Stepping)
+}
+
+func TestFirecrackerVersionStatCachingAndTimeout(t *testing.T) {
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "count")
+	bin := filepath.Join(dir, "firecracker")
+	writeScript := func(body string) {
+		t.Helper()
+		tmp := bin + ".tmp"
+		require.NoError(t, os.WriteFile(tmp, []byte("#!/bin/sh\n"+body), 0o755))
+		require.NoError(t, os.Rename(tmp, bin))
+	}
+
+	writeScript("printf 'x' >> '" + counterFile + "'\necho 'Firecracker v1.16.1'\n")
+	require.Equal(t, "1.16.1", FirecrackerVersion(bin))
+	require.Equal(t, "1.16.1", FirecrackerVersion(bin))
+	counts, err := os.ReadFile(counterFile)
+	require.NoError(t, err)
+	require.Len(t, counts, 1, "unchanged binary must hit stat-identity cache")
+
+	// Atomic binary upgrade replaces the inode and invalidates the cached version.
+	writeScript("printf 'x' >> '" + counterFile + "'\necho 'Firecracker v1.17.0'\n")
+	require.Equal(t, "1.17.0", FirecrackerVersion(bin))
+	counts, err = os.ReadFile(counterFile)
+	require.NoError(t, err)
+	require.Len(t, counts, 2)
+
+	// Hanging binary is bounded by timeout and returns unknown.
+	hangBin := filepath.Join(dir, "firecracker-hang")
+	require.NoError(t, os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 10\n"), 0o755))
+	require.Equal(t, unknownProvenanceValue, firecrackerVersionWithTimeout(hangBin, 50*time.Millisecond))
 }

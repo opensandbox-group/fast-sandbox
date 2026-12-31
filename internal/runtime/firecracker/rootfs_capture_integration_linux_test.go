@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/guestcontrol"
 )
@@ -378,7 +379,11 @@ func TestNativeRootfsCutIsolation(t *testing.T) {
 				if _, err := os.Stat(stage); err != nil {
 					return err
 				}
-				_, err := NewLocalFileStorage().CutRootFS(cutCtx, sourcePath, stage)
+				staged, err := NewLocalFileStorage().Prepare(cutCtx, filepath.Join(stage, publishedRootfsName), sourcePath)
+				if err != nil {
+					return err
+				}
+				_, err = artifacts.SHA256File(staged)
 				return err
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -442,7 +447,11 @@ func TestNativeRootfsCaptureTransactionIntegration(t *testing.T) {
 		RecoveryTimeout: 10 * time.Second,
 		Flush:           source.Sync,
 		Cut: func(cutCtx context.Context) error {
-			_, err := NewLocalFileStorage().CutRootFS(cutCtx, source.Name(), os.Getenv("FSB_TEST_CAPTURE_OUTPUT"))
+			staged, err := NewLocalFileStorage().Prepare(cutCtx, filepath.Join(os.Getenv("FSB_TEST_CAPTURE_OUTPUT"), publishedRootfsName), source.Name())
+			if err != nil {
+				return err
+			}
+			_, err = artifacts.SHA256File(staged)
 			return err
 		},
 	}

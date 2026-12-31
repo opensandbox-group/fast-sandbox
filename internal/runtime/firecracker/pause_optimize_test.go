@@ -621,7 +621,7 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 }
 
 func TestPauseOptimizeDefaultResolveGuestUsesGuestRPCTimeout(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "fc-api.sock")
+	sock := filepath.Join(shortSocketTempDir(t, "fc-*"), "fc-api.sock")
 	ln, err := net.Listen("unix", sock)
 	require.NoError(t, err)
 	srv := &http.Server{

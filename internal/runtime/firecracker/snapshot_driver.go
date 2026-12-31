@@ -1587,7 +1587,7 @@ func probeRemoteSnapfilesBlobs(ctx context.Context, repository string, blobs []o
 	return ocitemplate.ProbeRemoteBlobsExist(ctx, repository, blobs, credFn, opts...)
 }
 
-func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
+func resolveDiffSnapshotParentFor(plan *dumpPlan, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}

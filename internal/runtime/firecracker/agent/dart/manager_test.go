@@ -151,16 +151,29 @@ func TestManagerRestartsCrashingChild(t *testing.T) {
 }
 
 func TestManagerGracefulStopOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "trap-armed")
+	marker := filepath.Join(dir, "stopped-gracefully")
+	script := filepath.Join(dir, "dart")
+	body := fmt.Sprintf("#!/bin/sh\ntrap 'sleep 0.05; printf graceful > %q; exit 0' TERM\nprintf armed > %q\nsleep 10 &\nwait $!\n", marker, ready)
+	require.NoError(t, os.WriteFile(script, []byte(body), 0o755))
+
 	log := &safeBuffer{}
-	manager := New(Config{Binary: helperScript(t, "sleep"), CacheDir: t.TempDir(), Log: log})
+	manager := New(Config{Binary: script, CacheDir: t.TempDir(), Log: log})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- manager.Run(ctx) }()
 
-	require.Eventually(t, func() bool { return manager.StartCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(ready)
+		return manager.StartCount() == 1 && statErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
 	cancel()
 	require.NoError(t, <-done, "Run must stop the child and return on cancel")
+	got, err := os.ReadFile(marker)
+	require.NoError(t, err, "child must receive SIGTERM and complete graceful cleanup rather than immediate SIGKILL")
+	require.Equal(t, "graceful", string(got))
 }
 
 func TestManagerHealthTracksAdminPlane(t *testing.T) {

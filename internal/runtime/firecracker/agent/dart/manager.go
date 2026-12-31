@@ -78,9 +78,10 @@ type Config struct {
 
 // Manager supervises one DART child process.
 type Manager struct {
-	config Config
-	log    io.Writer
-	logMu  sync.Mutex
+	config     Config
+	log        io.Writer
+	logMu      sync.Mutex
+	httpClient *http.Client
 
 	mu         sync.Mutex
 	startCount int
@@ -108,7 +109,11 @@ func New(config Config) *Manager {
 	if config.Log == nil {
 		config.Log = io.Discard
 	}
-	return &Manager{config: config, log: config.Log}
+	return &Manager{
+		config:     config,
+		log:        config.Log,
+		httpClient: &http.Client{Timeout: healthProbeTimeout},
+	}
 }
 
 // Args returns the DART command-line arguments the manager builds.
@@ -189,9 +194,14 @@ func (w *lockedWriter) Write(payload []byte) (int, error) {
 }
 
 // start spawns the child and returns its process and a channel that yields
-// the Wait error once it exits.
+// the Wait error once it exits. It uses exec.Command rather than
+// exec.CommandContext so context cancellation lets m.stop deliver SIGTERM
+// and wait gracefulStopTimeout instead of immediately SIGKILLing the child.
 func (m *Manager) start(ctx context.Context) (*exec.Cmd, <-chan error, error) {
-	command := exec.CommandContext(ctx, m.config.Binary, m.Args()...)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	command := exec.Command(m.config.Binary, m.Args()...)
 	command.Stdout = &lockedWriter{writer: m.log, mu: &m.logMu}
 	command.Stderr = &lockedWriter{writer: m.log, mu: &m.logMu}
 	if err := command.Start(); err != nil {
@@ -279,7 +289,10 @@ func (m *Manager) probe() {
 		url = "http://" + url
 	}
 	url = strings.TrimRight(url, "/") + "/healthz"
-	client := &http.Client{Timeout: healthProbeTimeout}
+	client := m.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: healthProbeTimeout}
+	}
 	response, err := client.Get(url)
 	if err != nil {
 		if wasHealthy := m.healthy.Swap(false); wasHealthy {
@@ -287,6 +300,7 @@ func (m *Manager) probe() {
 		}
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		if wasHealthy := m.healthy.Swap(false); wasHealthy {

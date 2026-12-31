@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"fast-sandbox/internal/artifacts"
 )
 
 func TestPrintSandboxSharedAndPrivateSnapfiles(t *testing.T) {
@@ -170,6 +173,9 @@ func startSleeper(t *testing.T) (*exec.Cmd, <-chan struct{}) {
 }
 
 func TestTerminateProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux procfs and pidfd")
+	}
 	command, done := startSleeper(t)
 	record, err := recordProcess(command.Process.Pid)
 	if err != nil {
@@ -804,6 +810,9 @@ func TestManifestRequiresRelativeRootfsDrive(t *testing.T) {
 		if err := validateManifest(document, "firecracker", "", true); err == nil {
 			t.Fatalf("drive %q must fail even with --force", path)
 		}
+	}
+	if host := artifacts.HostCPUIdentity(); host.Vendor == "" || host.Vendor == "unknown" {
+		t.Skip("full restore compatibility check requires Linux /proc/cpuinfo")
 	}
 	document := testVMManifest()
 	if err := validateManifest(document, "/missing/firecracker", "", true); err != nil {

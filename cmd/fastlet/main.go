@@ -328,8 +328,9 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		WarmImages:     startup.warmImages,
 		RoutePublisher: fastletproxy.NewRoutePublisher(proxyControlClient),
 		InfraRevision:  resolvedInfraRevision, InfraManager: infraManager,
-		ActionManager: actionManager,
-		VolumeProbe:   volumeProbe,
+		ActionManager:      actionManager,
+		VolumeProbe:        volumeProbe,
+		VolumeProbeBounded: volumeProbe != nil,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize Sandbox manager: %w", err)
@@ -1179,6 +1180,14 @@ func assembleFastletVolumeBackend(
 			"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
 			"state", volReport.State, "reason", volReport.Reason)
 		return nil, nil, fmt.Errorf("open volume backend: %w", volErr)
+	}
+	if !assembledVol.ProbeBounded && assembledVol.Probe != nil && startupTimeout > 0 {
+		driverKind := volReport.Driver
+		if driverKind == "" && assembledVol.Driver != nil {
+			driverKind = assembledVol.Driver.Name()
+		}
+		assembledVol.Probe = volumefactory.WrapBoundedSingleFlightProbe(driverKind, assembledVol.Probe, startupTimeout)
+		assembledVol.ProbeBounded = true
 	}
 	// Register before runtime and SandboxManager so LIFO shutdown closes open
 	// volume handles only after all sandboxes and VMMs have torn down.

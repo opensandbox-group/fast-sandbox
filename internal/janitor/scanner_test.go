@@ -412,3 +412,28 @@ func TestJanitorRunFastletPodDeletionTriggersImmediateAndGraceRetryScans(t *test
 		t.Fatal("timed out waiting for Janitor.Run to exit")
 	}
 }
+
+func TestExactFastletPodExistsScopesFallbackListToNodeName(t *testing.T) {
+	now := time.Date(2026, 7, 19, 10, 0, 0, 0, time.UTC)
+	j := newAuthorityJanitor(t, now, nil, nil)
+	defer j.queue.ShutDown()
+	j.nodeName = "worker-node-7"
+
+	var gotFieldSelector string
+	j.kubeClient.(*fake.Clientset).PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if listAction, ok := action.(clienttesting.ListAction); ok {
+			gotFieldSelector = listAction.GetListRestrictions().Fields.String()
+		}
+		return false, nil, nil
+	})
+
+	exists, err := j.exactFastletPodExists(context.Background(), ResourceIdentity{
+		Backend:       BackendOCI,
+		ResourceID:    "sandbox/pod-missing/sb-1",
+		FastletPodUID: "pod-missing",
+		CreatedAt:     now.Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.Equal(t, "spec.nodeName=worker-node-7", gotFieldSelector)
+}

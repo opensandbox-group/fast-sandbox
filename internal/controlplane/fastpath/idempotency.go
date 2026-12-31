@@ -42,6 +42,14 @@ func CreateSpecHash(req *fastpathv2.CreateSandboxRequest) (string, error) {
 	if len(normalized.Annotations) == 0 {
 		normalized.Annotations = nil
 	}
+	if len(normalized.Volumes) == 0 {
+		normalized.Volumes = nil
+	}
+	for _, volume := range normalized.Volumes {
+		if volume != nil && volume.CacheMode == fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE {
+			volume.CacheMode = fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED
+		}
+	}
 	if normalized.Namespace == "" {
 		normalized.Namespace = "fast-sandbox"
 	}

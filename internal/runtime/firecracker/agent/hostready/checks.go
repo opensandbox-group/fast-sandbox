@@ -230,7 +230,7 @@ func checkKernel(report *Report, probes Probes) {
 }
 
 // parseKernelRelease extracts the (major, minor) prefix of a kernel
-// release string, tolerating vendor suffixes ("6.1.176-fast-sandbox").
+// release string, tolerating vendor and RC suffixes ("6.1.176-fast-sandbox", "6.12-rc1").
 func parseKernelRelease(release string) (int, int, bool) {
 	parts := strings.SplitN(release, ".", 3)
 	if len(parts) < 2 {
@@ -240,7 +240,14 @@ func parseKernelRelease(release string) (int, int, bool) {
 	if err != nil {
 		return 0, 0, false
 	}
-	minor, err := strconv.Atoi(parts[1])
+	minorPart := parts[1]
+	for i := 0; i < len(minorPart); i++ {
+		if minorPart[i] < '0' || minorPart[i] > '9' {
+			minorPart = minorPart[:i]
+			break
+		}
+	}
+	minor, err := strconv.Atoi(minorPart)
 	if err != nil {
 		return 0, 0, false
 	}

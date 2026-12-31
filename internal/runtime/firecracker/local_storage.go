@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"k8s.io/klog/v2"
+
+	"fast-sandbox/internal/artifacts"
 )
 
 const (
@@ -17,16 +18,9 @@ const (
 	writableDiskDirMode  os.FileMode = 0o750
 )
 
-// CutRootFSResult holds the staged copy produced from a quiesced local rootfs disk.
-type CutRootFSResult struct {
-	Path      string
-	SHA256    string
-	SizeBytes int64
-}
-
 // LocalFileStorage manages per-instance writable rootfs disks backed by
 // host-local file clones (CoW reflink first, falling back to a cancellable
-// full copy) and cuts quiesced disks into snapshot staging directories.
+// sparse zero-skipping copy).
 type LocalFileStorage struct {
 	clone        func(source, target string) error
 	fallbackCopy func(ctx context.Context, source, target string) error
@@ -184,93 +178,12 @@ func (s *LocalFileStorage) Release(ctx context.Context, targetPath string) error
 	return nil
 }
 
-// CutRootFS clones a quiesced local writable rootfs disk into stagingDir using
-// reflink-first semantics and returns its path, SHA-256 digest, and byte size.
-// Any failure cleans up the staged artifact.
-func (s *LocalFileStorage) CutRootFS(ctx context.Context, diskPath, stagingDir string) (CutRootFSResult, error) {
+// copyFileContext copies source to target while preserving sparse holes and
+// skipping all-zero 4 KiB pages, honoring ctx cancellation, and removing
+// partially written output on any copy, cancellation, or close error.
+func copyFileContext(ctx context.Context, source, target string, mode os.FileMode) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(diskPath) == "" || strings.TrimSpace(stagingDir) == "" {
-		return CutRootFSResult{}, fmt.Errorf("%w: disk path and staging directory are required", ErrInvalidConfig)
-	}
-	if info, err := os.Stat(stagingDir); err == nil && !info.IsDir() {
-		return CutRootFSResult{}, fmt.Errorf("%w: staging path %q is not a directory", ErrInvalidConfig, stagingDir)
-	}
-
-	stagedPath, err := s.Prepare(ctx, filepath.Join(stagingDir, publishedRootfsName), diskPath)
-	if err != nil {
-		return CutRootFSResult{}, err
-	}
-	keepStaged := false
-	defer func() {
-		if !keepStaged {
-			_ = os.Remove(stagedPath)
-		}
-	}()
-
-	if err := ctx.Err(); err != nil {
-		return CutRootFSResult{}, err
-	}
-	info, err := os.Stat(stagedPath)
-	if err != nil {
-		return CutRootFSResult{}, fmt.Errorf("stat staged rootfs %q: %w", stagedPath, err)
-	}
-	digest, err := captureFileHash(stagedPath)
-	if err != nil {
-		return CutRootFSResult{}, fmt.Errorf("hash staged rootfs %q: %w", stagedPath, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return CutRootFSResult{}, err
-	}
-	keepStaged = true
-	return CutRootFSResult{
-		Path:      stagedPath,
-		SHA256:    digest,
-		SizeBytes: info.Size(),
-	}, nil
-}
-
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (cr contextReader) Read(p []byte) (int, error) {
-	if err := cr.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return cr.r.Read(p)
-}
-
-// copyFileContext copies source to target while honoring ctx cancellation and
-// removing partially written output on any copy, cancellation, or close error.
-func copyFileContext(ctx context.Context, source, target string, mode os.FileMode) (resultErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if resultErr != nil {
-			_ = os.Remove(target)
-		}
-	}()
-
-	if _, err := io.Copy(output, contextReader{ctx: ctx, r: input}); err != nil {
-		_ = output.Close()
-		return err
-	}
-	return output.Close()
+	return artifacts.CopyFileSparseZeroSkippingContext(ctx, source, target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 }

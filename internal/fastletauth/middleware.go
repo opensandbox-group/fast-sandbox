@@ -55,6 +55,11 @@ func Middleware(authenticator *Authenticator, next http.Handler) http.Handler {
 			next.ServeHTTP(writer, request)
 			return
 		}
+		if authenticator == nil {
+			klog.ErrorS(ErrUnavailable, "Fastlet control authentication is not configured")
+			writeAuthError(writer, http.StatusServiceUnavailable, CodeAuthUnavailable, "fastlet control authentication is temporarily unavailable")
+			return
+		}
 		token, found := BearerToken(request.Header)
 		if !found {
 			writeAuthError(writer, http.StatusUnauthorized, CodeAuthRejected, "fastlet control authentication is required")
@@ -87,7 +92,7 @@ func Middleware(authenticator *Authenticator, next http.Handler) http.Handler {
 func writeAuthError(writer http.ResponseWriter, status int, code, message string) {
 	writer.Header().Set("Content-Type", "application/json")
 	if status == http.StatusUnauthorized {
-		writer.Header().Set("WWW-Authenticate", BearerPrefix)
+		writer.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(map[string]any{

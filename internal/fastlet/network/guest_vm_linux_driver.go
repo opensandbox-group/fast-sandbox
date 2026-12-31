@@ -363,23 +363,3 @@ func checkThenAdd(ctx context.Context, runner CommandRunner, command string, add
 	_, err := runner.Run(ctx, command, add...)
 	return err
 }
-
-// GuestVMIP returns the guest address directly after the slot IP.
-func GuestVMIP(slot *Slot) (string, error) {
-	if slot == nil || slot.IP == "" || slot.PrivateCIDR == "" {
-		return "", fmt.Errorf("slot IP and private CIDR are required")
-	}
-	address, err := netip.ParseAddr(slot.IP)
-	if err != nil || !address.Is4() {
-		return "", fmt.Errorf("invalid slot IP %q", slot.IP)
-	}
-	prefix, err := netip.ParsePrefix(slot.PrivateCIDR)
-	if err != nil || !prefix.Contains(address) {
-		return "", fmt.Errorf("slot IP %q is outside private CIDR %q", slot.IP, slot.PrivateCIDR)
-	}
-	guest := address.Next()
-	if !prefix.Contains(guest) {
-		return "", fmt.Errorf("no guest address after %q in %q", slot.IP, slot.PrivateCIDR)
-	}
-	return guest.String(), nil
-}

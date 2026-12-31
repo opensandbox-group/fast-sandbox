@@ -58,7 +58,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeProxyError(writer, http.StatusServiceUnavailable, dataplane.ProxyErrorRouteUnavailable, requestErr.Error())
 		return
 	}
-	route, err := p.Store.Lookup(sandboxUID)
+	route, routeTransport, err := p.Store.lookupTransport(sandboxUID)
 	if err != nil {
 		metricResult = "route_unavailable"
 		requestErr = err
@@ -127,10 +127,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		upstream = net.JoinHostPort(route.Access.Address, strconv.Itoa(int(targetPort)))
 		if transport == nil {
-			transport = &http.Transport{
-				Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
-				MaxIdleConns: 256, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second,
-			}
+			transport = routeTransport
+		}
+		if transport == nil {
+			ephemeral := newRouteTransport()
+			defer ephemeral.CloseIdleConnections()
+			transport = ephemeral
 		}
 	default:
 		metricResult = "unsupported_access"
@@ -195,13 +197,4 @@ func stripRouteHeaders(headers http.Header) {
 	headers.Del(dataplane.HeaderAssignmentAttempt)
 	headers.Del(dataplane.HeaderRouteGeneration)
 	headers.Del(dataplane.HeaderForwardedNamespace)
-}
-
-func RouteHeaders(route Route) http.Header {
-	headers := make(http.Header)
-	headers.Set(dataplane.HeaderFastletPodUID, route.FastletPodUID)
-	headers.Set(dataplane.HeaderAssignmentAttempt, strconv.FormatInt(route.AssignmentAttempt, 10))
-	headers.Set(dataplane.HeaderRouteGeneration, strconv.FormatInt(route.RouteGeneration, 10))
-	headers.Set(dataplane.HeaderForwardedNamespace, route.Namespace)
-	return headers
 }

@@ -145,8 +145,9 @@ type HandlerStatus struct {
 	// CRUD; a template's completion path never imports) and imports that
 	// land a template-borne record for the NEXT registration of a fresh
 	// subject (a clone boots with the template's state). Absent decodes as
-	// false: template snapshots export nothing and clones carry no
-	// template-borne state.
+	// false: template state transfers for a state kind supported by the
+	// Handler fail closed rather than sealing the source or publishing an
+	// incomplete template without its state.
 	TemplateStateExport bool `json:"templateStateExport,omitempty"`
 	// ScopedStateTransfer reports that the Handler understands
 	// SnapshotTransfer.Scope ("checkpoint" | "template") on state transfer

@@ -41,29 +41,35 @@ func main() {
 	flag.IntVar(&fastletPort, "fastlet-proxy-port", 5780, "Fastlet Proxy data port.")
 	componentlog.InitFlags(nil)
 	flag.Parse()
+	if err := run(address, metricsAddress, publicKeyValue, fastletPort); err != nil {
+		klog.Flush()
+		os.Exit(1)
+	}
+}
+
+func run(address, metricsAddress, publicKeyValue string, fastletPort int) error {
 	closeLogs, err := componentlog.Configure("sandbox-proxy")
 	if err != nil {
 		klog.ErrorS(err, "configure component logging")
-		klog.Flush()
-		os.Exit(1)
+		return err
 	}
 	defer closeLogs()
 	traceShutdown, err := observability.Configure(context.Background(), "fast-sandbox-proxy")
 	if err != nil {
 		klog.ErrorS(err, "Configure OpenTelemetry")
-		os.Exit(1)
+		return err
 	}
 	defer shutdownTracing(traceShutdown)
 
 	publicKeys, err := routeauth.ParsePublicKeySet(publicKeyValue)
 	if err != nil {
 		klog.ErrorS(err, "route-verify-public-key is required; Sandbox Proxy fails closed")
-		os.Exit(1)
+		return err
 	}
 	verifier, err := routeauth.NewVerifierSet(publicKeys, time.Now)
 	if err != nil {
 		klog.ErrorS(err, "Configure route credential verifier")
-		os.Exit(1)
+		return err
 	}
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -71,7 +77,7 @@ func main() {
 	restConfig, err := config.GetConfig()
 	if err != nil {
 		klog.ErrorS(err, "Load Kubernetes configuration")
-		os.Exit(1)
+		return err
 	}
 	watchCache, err := ctrlcache.New(restConfig, ctrlcache.Options{
 		Scheme: scheme,
@@ -81,19 +87,19 @@ func main() {
 	})
 	if err != nil {
 		klog.ErrorS(err, "Create Sandbox Proxy watch cache")
-		os.Exit(1)
+		return err
 	}
 	directClient, err := client.New(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		klog.ErrorS(err, "Create Sandbox Proxy direct API client")
-		os.Exit(1)
+		return err
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	index := sandboxproxy.NewIndex()
 	if err := registerInformers(ctx, watchCache, index); err != nil {
 		klog.ErrorS(err, "Register Sandbox Proxy informers")
-		os.Exit(1)
+		return err
 	}
 	go func() {
 		if err := watchCache.Start(ctx); err != nil {
@@ -147,8 +153,9 @@ func main() {
 	klog.InfoS("sandbox proxy listening", "address", address)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		klog.ErrorS(err, "Sandbox Proxy server exited")
-		os.Exit(1)
+		return err
 	}
+	return nil
 }
 
 func shutdownTracing(shutdown observability.Shutdown) {

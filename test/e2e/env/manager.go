@@ -809,16 +809,24 @@ func (m *Manager) kubeSystemDiagnostics(ctx context.Context) string {
 }
 
 func (m *Manager) deployFastSandbox(ctx context.Context) error {
-	steps := []struct {
+	const defaultFastletImage = "fast-sandbox/fastlet:dev"
+	fastletImage := firstNonEmpty(strings.TrimSpace(os.Getenv("FAST_SANDBOX_FASTLET_IMAGE")), defaultFastletImage)
+	coreBuildArgs := []string{"images", "COMPONENT=core"}
+	if fastletImage != defaultFastletImage {
+		coreBuildArgs = append(coreBuildArgs, "FASTLET_IMAGE="+fastletImage)
+	}
+
+	type deployStep struct {
 		label  string
 		name   string
 		args   []string
 		action func(context.Context) error
-	}{
-		{label: "Building core development images", name: makeCommand, args: []string{"images", "COMPONENT=core"}},
+	}
+	steps := []deployStep{
+		{label: "Building core development images", name: makeCommand, args: coreBuildArgs},
 		{label: "Building Sandbox Action fixture image", name: makeCommand, args: []string{"images", "COMPONENT=sandbox-action-fixture"}},
 		{label: "Loading controller image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, "fast-sandbox/controller:dev", flagName, m.settings.ClusterName}},
-		{label: "Loading Fastlet image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, "fast-sandbox/fastlet:dev", flagName, m.settings.ClusterName}},
+		{label: "Loading Fastlet image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, fastletImage, flagName, m.settings.ClusterName}},
 		{label: "Loading Fastlet Proxy image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, "fast-sandbox/fastlet-proxy:dev", flagName, m.settings.ClusterName}},
 		{label: "Loading Sandbox Proxy image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, "fast-sandbox/sandbox-proxy:dev", flagName, m.settings.ClusterName}},
 		{label: "Loading NodeJanitor image into kind", name: kindCommand, args: []string{kindLoadSubcommand, kindLoadImageArg, "fast-sandbox/janitor:dev", flagName, m.settings.ClusterName}},
@@ -828,9 +836,31 @@ func (m *Manager) deployFastSandbox(ctx context.Context) error {
 		{label: "Checking alpha CRD compatibility", action: m.resetIncompatibleAlphaCRDs},
 		{label: "Applying CRDs", name: kubectlCommand, args: []string{kubectlApplyVerb, "-k", "config/crd"}},
 		{label: "Waiting for Sandbox CRD", name: kubectlCommand, args: []string{"wait", "--for=condition=Established", "crd/sandboxes.sandbox.fast.io", "--timeout=30s"}},
-		{label: "Waiting for SandboxPool CRD", name: kubectlCommand, args: []string{"wait", "--for=condition=Established", "crd/sandboxpools.sandbox.fast.io", "--timeout=30s"}},
+		{label: "Waiting for SandboxPool, SandboxTemplate, and SandboxSnapshot CRDs", action: func(ctx context.Context) error {
+			for _, crd := range []string{
+				"crd/sandboxpools.sandbox.fast.io",
+				"crd/sandboxtemplates.sandbox.fast.io",
+				"crd/sandboxsnapshots.sandbox.fast.io",
+			} {
+				if _, err := m.runLive(ctx, kubectlCommand, "wait", "--for=condition=Established", crd, "--timeout=30s"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
 		{label: "Applying RBAC", name: kubectlCommand, args: []string{kubectlApplyVerb, "-f", "config/rbac/base.yaml"}},
-		{label: "Applying runtime environments", name: kubectlCommand, args: []string{kubectlApplyVerb, "-k", "config/runtime-environments"}},
+		{label: "Applying runtime environments and platform ConfigMaps", action: func(ctx context.Context) error {
+			for _, args := range [][]string{
+				{kubectlApplyVerb, "-f", "config/logging/configmap.yaml"},
+				{kubectlApplyVerb, "-f", "config/artifact-store/artifact-store.yaml"},
+				{kubectlApplyVerb, "-k", "config/runtime-environments"},
+			} {
+				if _, err := m.runLive(ctx, kubectlCommand, args...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
 		{label: "Applying development route keys", name: kubectlCommand, args: []string{kubectlApplyVerb, "-f", "config/dev/route-keys.yaml"}},
 		{label: "Applying control-plane workloads", name: kubectlCommand, args: []string{kubectlApplyVerb, "-f", "config/manager/controller.yaml"}},
 		{label: "Restarting Reconcilers", action: func(ctx context.Context) error {

@@ -135,11 +135,16 @@ images:
 			*) echo "unknown image COMPONENT=$(COMPONENT)" >&2; exit 2 ;; \
 		   esac ;; \
 	esac; \
+	oci_tools_built=false; \
 	for component in $$components; do \
+		if [ "$$component" = "oci-tools" ] && [ "$$oci_tools_built" = "true" ]; then \
+			continue; \
+		fi; \
 		case "$$component" in \
 			firecracker-runtime|sandboxtemplate-builder) \
-				if [ "$(OCI_TOOLS_IMAGE)" = "$(REGISTRY)/oci-tools:dev" ]; then \
+				if [ "$$oci_tools_built" = "false" ] && [ "$(OCI_TOOLS_IMAGE)" = "$(REGISTRY)/oci-tools:dev" ]; then \
 					$(MAKE) --no-print-directory images COMPONENT=oci-tools || exit $$?; \
+					oci_tools_built=true; \
 				fi ;; \
 		esac; \
 		case "$$component" in \
@@ -155,20 +160,20 @@ images:
 		done; \
 		echo "==> image $$component"; \
 		case "$$component" in \
-			controller) docker build $(DOCKER_BUILD_FLAGS) -t "$(CONTROLLER_IMAGE)" -f build/Dockerfile.controller . ;; \
+			controller) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 -t "$(CONTROLLER_IMAGE)" -f build/Dockerfile.controller . ;; \
 			fastlet) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 				--build-arg GOPROXY="$(GOPROXY)" --build-arg DEBUG="$(DEBUG)" \
 				-t "$(FASTLET_IMAGE)" -f build/Dockerfile.fastlet . ;; \
-			fastlet-proxy) docker build $(DOCKER_BUILD_FLAGS) -t "$(FASTLET_PROXY_IMAGE)" -f build/Dockerfile.fastlet-proxy . ;; \
-			sandbox-proxy) docker build $(DOCKER_BUILD_FLAGS) -t "$(SANDBOX_PROXY_IMAGE)" -f build/Dockerfile.sandbox-proxy . ;; \
-			janitor) docker build $(DOCKER_BUILD_FLAGS) -t "$(JANITOR_IMAGE)" -f build/Dockerfile.janitor . ;; \
-			sandbox-action-fixture) docker build $(DOCKER_BUILD_FLAGS) -t "$(SANDBOX_ACTION_FIXTURE_IMAGE)" -f build/Dockerfile.sandbox-action-fixture . ;; \
+			fastlet-proxy) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 -t "$(FASTLET_PROXY_IMAGE)" -f build/Dockerfile.fastlet-proxy . ;; \
+			sandbox-proxy) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 -t "$(SANDBOX_PROXY_IMAGE)" -f build/Dockerfile.sandbox-proxy . ;; \
+			janitor) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 -t "$(JANITOR_IMAGE)" -f build/Dockerfile.janitor . ;; \
+			sandbox-action-fixture) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 -t "$(SANDBOX_ACTION_FIXTURE_IMAGE)" -f build/Dockerfile.sandbox-action-fixture . ;; \
 			firecracker-runtime) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 				--build-arg OCI_TOOLS_IMAGE="$(OCI_TOOLS_IMAGE)" \
 				-t "$(FIRECRACKER_RUNTIME_IMAGE)" -f build/Dockerfile.firecracker-runtime . ;; \
 			oci-tools) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 				--build-arg GOPROXY="$(GOPROXY)" \
-				-t "$(OCI_TOOLS_IMAGE)" -f build/Dockerfile.oci-tools . ;; \
+				-t "$(OCI_TOOLS_IMAGE)" -f build/Dockerfile.oci-tools . && oci_tools_built=true ;; \
 			sandboxtemplate-builder) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 				--build-arg GOPROXY="$(GOPROXY)" --build-arg OCI_TOOLS_IMAGE="$(OCI_TOOLS_IMAGE)" \
 				-t "$(SANDBOX_TEMPLATE_BUILDER_IMAGE)" -f build/Dockerfile.sandboxtemplate-builder . ;; \
@@ -238,7 +243,7 @@ _network-test:
 	@mkdir -p "$(LINUX_BIN_DIR)"
 	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) test -c \
 		-o "$(LINUX_BIN_DIR)/network.test" ./internal/fastlet/network
-	@docker build $(DOCKER_BUILD_FLAGS) \
+	@docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 		--build-arg FASTLET_IMAGE=$(FASTLET_IMAGE) \
 		-t fast-sandbox/network-test:dev -f build/Dockerfile.network-test .
 	@docker run --rm --privileged \
@@ -327,10 +332,6 @@ quickstart:
 	echo ""; \
 	echo "[quickstart 1/4] Preparing the reusable kind environment..."; \
 	$(MAKE) --no-print-directory env PROFILE=$$profile || exit $$?; \
-	if [ "$(ACTIONS)" = "demo" ]; then \
-		$(MAKE) --no-print-directory images COMPONENT=sandbox-action-fixture || exit $$?; \
-		kind load docker-image "$(SANDBOX_ACTION_FIXTURE_IMAGE)" --name fsb-e2e-basic || exit $$?; \
-	fi; \
 	echo "[quickstart 2/4] Applying SandboxPool $$pool..."; \
 	kubectl apply -f "$$pool_file" || exit $$?; \
 	image_id=$$(docker image inspect --format='{{.Id}}' "$(FASTLET_IMAGE)") || exit $$?; \

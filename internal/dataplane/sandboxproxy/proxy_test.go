@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,4 +177,60 @@ func TestSandboxProxyReportsRetryableNotReady(t *testing.T) {
 	(&Proxy{Resolver: &fakeResolver{err: ErrSandboxNotReady}, Verifier: verifier}).ServeHTTP(response, request)
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
 	require.Equal(t, "1", response.Header().Get("Retry-After"))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestSandboxProxyForwardsIPv6FastletAddressAndEscapedPath(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+	require.NoError(t, err)
+	verifier, err := routeauth.NewVerifier(publicKey, time.Now)
+	require.NoError(t, err)
+
+	route := Route{
+		Namespace: "default", SandboxUID: "uid-v6", FastletPodUID: "pod-v6",
+		FastletPodIP: "2001:db8::10", AssignmentAttempt: 1, RouteGeneration: 2,
+	}
+	token, _, err := issuer.Issue(routeauth.Claims{
+		Namespace: "default", SandboxUID: "uid-v6", TargetKind: routeauth.TargetKindComponent,
+		ComponentName: "execd", Protocol: "HTTP", TargetPort: 44772,
+		FastletPodUID: "pod-v6", AssignmentAttempt: 1, RouteGeneration: 2,
+	})
+	require.NoError(t, err)
+
+	var gotScheme, gotHost, gotEscapedPath string
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotScheme = req.URL.Scheme
+		gotHost = req.URL.Host
+		gotEscapedPath = req.URL.EscapedPath()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("ipv6-ok")),
+		}, nil
+	})
+	resolver := &fakeResolver{
+		cached: Route{
+			Namespace: "default", SandboxUID: "uid-v6", FastletPodUID: "pod-old",
+			FastletPodIP: "2001:db8::9", AssignmentAttempt: 1, RouteGeneration: 1,
+		},
+		fresh: route,
+	}
+	proxy := &Proxy{Resolver: resolver, Verifier: verifier, Transport: transport, FastletPort: 5780}
+	target := dataplane.ComponentRoutePath("uid-v6", "execd") + "/files/team%2Freport"
+	request := httptest.NewRequest(http.MethodGet, target, nil)
+	request.Header.Set(dataplane.HeaderRouteCredential, token)
+	recorder := httptest.NewRecorder()
+	proxy.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "ipv6-ok", recorder.Body.String())
+	require.Equal(t, "http", gotScheme)
+	require.Equal(t, "[2001:db8::10]:5780", gotHost)
+	require.Equal(t, target, gotEscapedPath)
+	require.Equal(t, 1, resolver.freshCalls)
 }

@@ -149,3 +149,25 @@ func TestPingSocketOnceFailsFastAndSucceedsOnLiveSocket(t *testing.T) {
 	require.True(t, info.OK)
 	require.Equal(t, "auto", info.Recovery)
 }
+
+func TestPingSocketClampsRetryBudgetDownward(t *testing.T) {
+	require.Equal(t, DefaultDialRetryBudget, pingDialRetryBudget(context.Background()))
+
+	longCtx, cancelLong := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancelLong()
+	require.Equal(t, DefaultDialRetryBudget, pingDialRetryBudget(longCtx), "long context deadline must not expand retry budget past DefaultDialRetryBudget")
+
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 120*time.Millisecond)
+	defer cancelShort()
+	shortBudget := pingDialRetryBudget(shortCtx)
+	require.Greater(t, shortBudget, time.Duration(0))
+	require.LessOrEqual(t, shortBudget, 120*time.Millisecond)
+
+	tempDir, err := os.MkdirTemp("/tmp", "ublkd-budget-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	start := time.Now()
+	_, err = PingSocket(shortCtx, filepath.Join(tempDir, "missing.sock"))
+	require.Error(t, err)
+	require.Less(t, time.Since(start), time.Second)
+}

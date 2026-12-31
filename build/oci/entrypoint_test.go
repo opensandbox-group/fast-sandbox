@@ -46,7 +46,7 @@ exec /bin/sleep "$@"
 				"overlaybd-ublkd": `#!/bin/sh
 echo $$ > "$TEST_OCI_DIR/pid"
 if [ "$TEST_OCI_FAILURE" = daemon-start-failed ]; then echo daemon-start-failed; exit 7; fi
-if [ "$TEST_OCI_FAILURE" != 'ublkd startup timed out' ]; then touch "$TEST_OCI_DIR/ready"; fi
+if [ "$TEST_OCI_FAILURE" = 'ublkd startup timed out' ]; then echo ublkd-stuck-initializing; else touch "$TEST_OCI_DIR/ready"; fi
 exec /bin/sleep 30
 `,
 			} {
@@ -76,6 +76,9 @@ exec /bin/sleep 30
 			if test.failure != "" {
 				require.Error(t, err)
 				require.Contains(t, string(output), test.failure)
+				if test.name == "readiness-timeout" {
+					require.Contains(t, string(output), "ublkd-stuck-initializing")
+				}
 				require.NotContains(t, string(output), "runtime-started")
 			} else {
 				require.NoError(t, err, string(output))

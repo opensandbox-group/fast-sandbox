@@ -30,8 +30,11 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	infracatalog "fast-sandbox/internal/catalog/infra"
@@ -202,15 +205,16 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	runtimeCondition, readyPods := r.runtimeCapabilityCondition(&pool, fastlets.active)
+	observedFastlets := resourceFastletsForPoolChildren(r.Registry, &pool, fastlets.active)
+	runtimeCondition, readyPods := r.runtimeCapabilityConditionFromFastlets(&pool, observedFastlets)
 	if err := r.updatePoolCondition(ctx, &pool, runtimeCondition); err != nil {
 		return ctrl.Result{}, err
 	}
-	observeDemand := r.observePoolDemand
+	observeDemand := r.observePoolDemandWithFastlets
 	if r.resourceAwarePoolScaling(&pool) {
-		observeDemand = r.observeCachedPoolDemand
+		observeDemand = r.observeCachedPoolDemandWithFastlets
 	}
-	demand, err := observeDemand(ctx, &pool, fastlets.active)
+	demand, err := observeDemand(ctx, &pool, fastlets.active, observedFastlets)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -444,14 +448,16 @@ func (r *SandboxPoolReconciler) ensureFastletDependencies(
 }
 
 type poolDemand struct {
-	sandboxes            []apiv1alpha2.Sandbox
-	observedFastlets     map[string]placement.FastletInfo
-	blockedNodes         map[string]struct{}
-	observedAt           time.Time
-	resourceAwareScaling bool
-	pendingDemands       []placement.ResourceDemand
-	activeCount          int32
-	pendingCount         int32
+	sandboxes              []apiv1alpha2.Sandbox
+	observedFastlets       map[string]placement.FastletInfo
+	poolFastlets           []placement.FastletInfo
+	hasPoolFastletSnapshot bool
+	blockedNodes           map[string]struct{}
+	observedAt             time.Time
+	resourceAwareScaling   bool
+	pendingDemands         []placement.ResourceDemand
+	activeCount            int32
+	pendingCount           int32
 }
 
 func (r *SandboxPoolReconciler) resourceAwarePoolScaling(pool *apiv1alpha2.SandboxPool) bool {
@@ -459,34 +465,58 @@ func (r *SandboxPoolReconciler) resourceAwarePoolScaling(pool *apiv1alpha2.Sandb
 }
 
 func (r *SandboxPoolReconciler) observePoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (poolDemand, error) {
+	return r.observePoolDemandWithFastlets(ctx, pool, pods, nil)
+}
+
+func (r *SandboxPoolReconciler) observePoolDemandWithFastlets(
+	ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, observedFastlets map[string]placement.FastletInfo,
+) (poolDemand, error) {
 	var sandboxes apiv1alpha2.SandboxList
 	if err := r.durableReader().List(ctx, &sandboxes, client.InNamespace(pool.Namespace)); err != nil {
 		return poolDemand{}, err
 	}
-	return r.calculatePoolDemand(ctx, pool, pods, sandboxes.Items)
+	return r.calculatePoolDemandWithFastlets(ctx, pool, pods, sandboxes.Items, observedFastlets)
 }
 
-func (r *SandboxPoolReconciler) observeCachedPoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (poolDemand, error) {
+func (r *SandboxPoolReconciler) observeCachedPoolDemandWithFastlets(
+	ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, observedFastlets map[string]placement.FastletInfo,
+) (poolDemand, error) {
 	var sandboxes apiv1alpha2.SandboxList
 	if err := r.List(ctx, &sandboxes, client.InNamespace(pool.Namespace), client.MatchingFields{sandboxPoolRefIndex: pool.Name}); err != nil {
 		return poolDemand{}, err
 	}
-	return r.calculatePoolDemand(ctx, pool, pods, sandboxes.Items)
+	return r.calculatePoolDemandWithFastlets(ctx, pool, pods, sandboxes.Items, observedFastlets)
 }
 
-func (r *SandboxPoolReconciler) calculatePoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, sandboxes []apiv1alpha2.Sandbox) (poolDemand, error) {
+func (r *SandboxPoolReconciler) calculatePoolDemandWithFastlets(
+	ctx context.Context,
+	pool *apiv1alpha2.SandboxPool,
+	pods []corev1.Pod,
+	sandboxes []apiv1alpha2.Sandbox,
+	observedFastlets map[string]placement.FastletInfo,
+) (poolDemand, error) {
 	now := r.now()
+	if observedFastlets == nil {
+		observedFastlets = resourceFastletsForPoolChildren(r.Registry, pool, pods)
+	}
 	demand := poolDemand{
 		sandboxes:            sandboxes,
-		observedFastlets:     resourceFastletsForPoolChildren(r.Registry, pool, pods),
+		observedFastlets:     observedFastlets,
 		blockedNodes:         make(map[string]struct{}),
 		observedAt:           now,
 		resourceAwareScaling: r.resourceAwarePoolScaling(pool),
 	}
 	if r.Registry != nil {
+		allFastlets := r.Registry.GetAllFastlets()
 		demand.blockedNodes = placement.FreshHostMemoryPressureNodes(
-			r.Registry.GetAllFastlets(), now, placement.DefaultObservationStaleAfter,
+			allFastlets, now, placement.DefaultObservationStaleAfter,
 		)
+		demand.hasPoolFastletSnapshot = true
+		for index := range allFastlets {
+			if allFastlets[index].Namespace == pool.Namespace && allFastlets[index].PoolName == pool.Name {
+				demand.poolFastlets = append(demand.poolFastlets, allFastlets[index])
+			}
+		}
 	}
 	if !demand.resourceAwareScaling {
 		demand.activeCount, demand.pendingCount = poolSlotDemandCounts(demand.sandboxes, pool.Name, childPodIdentities(pods))
@@ -536,9 +566,14 @@ type poolObservationInputs struct {
 func (r *SandboxPoolReconciler) buildPoolObservation(
 	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, prerequisites poolPrerequisites, demand poolDemand, inputs poolObservationInputs,
 ) poolObservation {
-	preparedFastlets := r.preparedFastletCount(pool, prerequisites.infraPlan.Revision)
-	warmImageStatuses := r.aggregateWarmImageStatus(pool, pods)
-	idleFastlets, busyFastlets := r.fastletUtilizationCounts(pool, pods)
+	var preparedFastlets int32
+	if demand.hasPoolFastletSnapshot {
+		preparedFastlets = preparedFastletCountFromFastlets(demand.poolFastlets, prerequisites.infraPlan.Revision)
+	} else {
+		preparedFastlets = r.preparedFastletCount(pool, prerequisites.infraPlan.Revision)
+	}
+	warmImageStatuses := aggregateWarmImageStatusFromFastlets(pool, pods, demand.observedFastlets)
+	idleFastlets, busyFastlets := fastletUtilizationCountsFromFastlets(pods, demand.observedFastlets)
 	fastletSummary, resourceSummary := summarizePoolFastlets(
 		pool, pods, inputs.desiredPods, inputs.readyPods, idleFastlets, busyFastlets, demand.observedFastlets, demand.blockedNodes, demand.observedAt,
 	)
@@ -583,9 +618,10 @@ func (r *SandboxPoolReconciler) removeRetiredFastlets(ctx context.Context, pool 
 	return active, nil
 }
 
-func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
+func aggregateWarmImageStatusFromFastlets(
 	pool *apiv1alpha2.SandboxPool,
 	pods []corev1.Pod,
+	observedFastlets map[string]placement.FastletInfo,
 ) []apiv1alpha2.WarmImageStatus {
 	children := childPodIdentities(pods)
 	totalFastlets := int32(len(children))
@@ -598,14 +634,8 @@ func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
 		})
 		byImage[image] = &result[len(result)-1]
 	}
-	if r.Registry == nil {
-		return result
-	}
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
+	for identity, info := range observedFastlets {
+		if _, exists := children[identity]; !exists {
 			continue
 		}
 		for _, observed := range info.WarmImages {
@@ -632,19 +662,16 @@ func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
 	return result
 }
 
-func (r *SandboxPoolReconciler) fastletUtilizationCounts(
-	pool *apiv1alpha2.SandboxPool,
+func fastletUtilizationCountsFromFastlets(
 	pods []corev1.Pod,
+	observedFastlets map[string]placement.FastletInfo,
 ) (idle int32, busy int32) {
-	if r.Registry == nil {
+	if len(observedFastlets) == 0 {
 		return 0, 0
 	}
 	children := childPodIdentities(pods)
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
+	for identity, info := range observedFastlets {
+		if _, exists := children[identity]; !exists {
 			continue
 		}
 		if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested {
@@ -777,6 +804,27 @@ func dominantDemandShare(demand, capacity placement.ResourceDemand) float64 {
 	)
 }
 
+func lookupFastletForPod(registry placement.FastletRegistry, defaultNamespace string, pod *corev1.Pod) (placement.FastletInfo, bool) {
+	if registry == nil || pod == nil {
+		return placement.FastletInfo{}, false
+	}
+	podNamespace := pod.Namespace
+	if podNamespace == "" {
+		podNamespace = defaultNamespace
+	}
+	id := placement.NewFastletID(podNamespace, pod.Name)
+	info, ok := registry.GetFastletByID(id)
+	if !ok && podNamespace != "" {
+		if qualified := placement.FastletID(podNamespace + "/" + pod.Name); qualified != id {
+			info, ok = registry.GetFastletByID(qualified)
+		}
+	}
+	if !ok || info.Namespace != podNamespace || info.PodName != pod.Name || info.PodUID != string(pod.UID) {
+		return placement.FastletInfo{}, false
+	}
+	return info, true
+}
+
 func resourceFastletsForPoolChildren(
 	registry placement.FastletRegistry,
 	pool *apiv1alpha2.SandboxPool,
@@ -788,9 +836,8 @@ func resourceFastletsForPoolChildren(
 	}
 	for index := range pods {
 		pod := &pods[index]
-		info, ok := registry.GetFastletByID(placement.NewFastletID(pod.Namespace, pod.Name))
-		if !ok || info.Namespace != pool.Namespace || info.PoolName != pool.Name ||
-			info.PodName != pod.Name || info.PodUID != string(pod.UID) {
+		info, ok := lookupFastletForPod(registry, pool.Namespace, pod)
+		if !ok || info.Namespace != pool.Namespace || info.PoolName != pool.Name {
 			continue
 		}
 		observed[podIdentity(pod)] = info
@@ -878,7 +925,9 @@ func boundedStatusMessage(message string) string {
 	return message
 }
 
-func (r *SandboxPoolReconciler) runtimeCapabilityCondition(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (metav1.Condition, int32) {
+func (r *SandboxPoolReconciler) runtimeCapabilityConditionFromFastlets(
+	pool *apiv1alpha2.SandboxPool, observedFastlets map[string]placement.FastletInfo,
+) (metav1.Condition, int32) {
 	condition := metav1.Condition{
 		Type:               apiv1alpha2.PoolConditionRuntimeReady,
 		Status:             metav1.ConditionFalse,
@@ -890,19 +939,9 @@ func (r *SandboxPoolReconciler) runtimeCapabilityCondition(pool *apiv1alpha2.San
 		return condition, 0
 	}
 
-	children := make(map[string]struct{}, len(pods))
-	for index := range pods {
-		children[podIdentity(&pods[index])] = struct{}{}
-	}
 	var ready int32
 	observedHeartbeat := false
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
-			continue
-		}
+	for _, info := range observedFastlets {
 		if !info.LastHeartbeat.IsZero() {
 			observedHeartbeat = true
 		}
@@ -1400,42 +1439,6 @@ func (r *SandboxPoolReconciler) durableReader() client.Reader {
 	return r.Client
 }
 
-// constructPod builds a Fastlet Pod from the template and a platform-owned
-// RuntimeProfile. RuntimeClass and backend handler overrides are never copied
-// from the Pool into the Pod.
-func (r *SandboxPoolReconciler) constructPod(pool *apiv1alpha2.SandboxPool, profile runtimecatalog.RuntimeProfile) (*corev1.Pod, error) { //nolint:unused // used by reconciler tests
-	plan, err := runtimeenv.ResolveDefault(r.Catalog, profile.Name)
-	if err != nil {
-		return nil, err
-	}
-	return r.constructPodWithRuntimePlan(pool, plan)
-}
-
-func (r *SandboxPoolReconciler) constructPodWithRuntimePlan(pool *apiv1alpha2.SandboxPool, runtimePlan runtimeenv.ResolvedRuntimePlan) (*corev1.Pod, error) { //nolint:unused // used by reconciler tests
-	if err := pool.Spec.ValidateActionHandlers(); err != nil {
-		return nil, err
-	}
-	profile := runtimePlan.Profile
-	sandboxResources := pool.Spec.SandboxResources
-	if err := apiv1alpha2.ValidateSandboxResourceProfile(sandboxResources); err != nil {
-		return nil, err
-	}
-	resolvedResources, err := compileFastletResources(pool, profile.Deployment.Overhead)
-	if err != nil {
-		return nil, err
-	}
-	r.applyResourceAwareFeatureGates(&resolvedResources)
-	fastletProxyResources, err := r.resolvedFastletProxyResources()
-	if err != nil {
-		return nil, err
-	}
-	settings, err := buildFastletSettingsFromResolved(pool, resolvedResources, fastletProxyResources)
-	if err != nil {
-		return nil, err
-	}
-	return r.constructPodWithResolvedResources(context.Background(), pool, runtimePlan, resolvedResources, settings, fastletProxyResources)
-}
-
 //nolint:gocognit,maintidx // Pod assembly covers all runtime variants.
 func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 	ctx context.Context,
@@ -1882,12 +1885,6 @@ func (r *SandboxPoolReconciler) planSlotBasedUpgrade(
 }
 
 func currentTemplatePodsReady(pods []corev1.Pod, desiredPodHash string, registry placement.FastletRegistry) bool {
-	heartbeats := make(map[string]placement.FastletInfo)
-	if registry != nil {
-		for _, info := range registry.GetAllFastlets() {
-			heartbeats[info.Namespace+"/"+info.PodName+"/"+info.PodUID] = info
-		}
-	}
 	found := false
 	for index := range pods {
 		pod := &pods[index]
@@ -1899,7 +1896,7 @@ func currentTemplatePodsReady(pods []corev1.Pod, desiredPodHash string, registry
 			return false
 		}
 		if registry != nil {
-			info, exists := heartbeats[pod.Namespace+"/"+pod.Name+"/"+string(pod.UID)]
+			info, exists := lookupFastletForPod(registry, pod.Namespace, pod)
 			if !exists || !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.LastHeartbeat.IsZero() || info.Draining {
 				return false
 			}
@@ -2015,17 +2012,6 @@ func getFastletCapacity(pool *apiv1alpha2.SandboxPool) int32 {
 	return pool.Spec.MaxSandboxesPerPod
 }
 
-func (r *SandboxPoolReconciler) resolveRuntimeProfile(pool *apiv1alpha2.SandboxPool) (runtimecatalog.RuntimeProfile, error) { //nolint:unused // used by reconciler tests
-	if err := pool.Spec.ValidateRuntime(); err != nil {
-		return runtimecatalog.RuntimeProfile{}, err
-	}
-	catalog := r.Catalog
-	if catalog == nil {
-		catalog = runtimecatalog.Builtin()
-	}
-	return catalog.Resolve(pool.Spec.Runtime)
-}
-
 func (r *SandboxPoolReconciler) resolveRuntimePlan(ctx context.Context, pool *apiv1alpha2.SandboxPool) (runtimeenv.ResolvedRuntimePlan, error) {
 	if err := pool.Spec.ValidateRuntime(); err != nil {
 		return runtimeenv.ResolvedRuntimePlan{}, err
@@ -2102,16 +2088,6 @@ func settingsConfigMapName(poolName, revision string) string {
 		poolName = strings.TrimRight(poolName[:maxPoolLength], "-.")
 	}
 	return poolName + suffix
-}
-
-// buildFastletSettings projects the pool-declared declarative configuration
-// and, for ResourceAware Pools, the Controller-resolved resource contract.
-func buildFastletSettings(pool *apiv1alpha2.SandboxPool, profile runtimecatalog.RuntimeProfile) (fastletsettings.Bundle, error) { //nolint:unused // used by reconciler tests
-	resolved, err := compileFastletResources(pool, profile.Deployment.Overhead)
-	if err != nil {
-		return fastletsettings.Bundle{}, err
-	}
-	return buildFastletSettingsFromResolved(pool, resolved, DefaultFastletProxyResources())
 }
 
 func buildFastletSettingsFromResolved(
@@ -2521,6 +2497,16 @@ func (r *SandboxPoolReconciler) preparedFastletCount(pool *apiv1alpha2.SandboxPo
 	for _, info := range r.Registry.GetAllFastlets() {
 		if info.Namespace == pool.Namespace && info.PoolName == pool.Name &&
 			info.InfraRevision == revision && info.InfraReady {
+			count++
+		}
+	}
+	return count
+}
+
+func preparedFastletCountFromFastlets(poolFastlets []placement.FastletInfo, revision string) int32 {
+	var count int32
+	for index := range poolFastlets {
+		if poolFastlets[index].InfraRevision == revision && poolFastlets[index].InfraReady {
 			count++
 		}
 	}
@@ -3098,7 +3084,7 @@ func (r *SandboxPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		})).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
 			return r.mapNamespaceToPools(ctx, obj.GetNamespace())
-		})).
+		}), builder.WithPredicates(poolWatchSecretPredicate())).
 		Watches(&apiv1alpha2.Sandbox{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
 			sandbox, ok := obj.(*apiv1alpha2.Sandbox)
 			if !ok {
@@ -3138,4 +3124,30 @@ func (r *SandboxPoolReconciler) mapNamespaceToPools(ctx context.Context, namespa
 		result = append(result, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&pools.Items[index])})
 	}
 	return result
+}
+
+func isServiceAccountTokenSecret(obj client.Object) bool {
+	if obj == nil {
+		return true
+	}
+	secret, ok := obj.(*corev1.Secret)
+	return ok && secret.Type == corev1.SecretTypeServiceAccountToken
+}
+
+func shouldEnqueuePoolsForSecret(obj client.Object) bool {
+	if isServiceAccountTokenSecret(obj) {
+		return false
+	}
+	return obj.GetLabels()["fast-sandbox.io/registry-config"] != "compiled"
+}
+
+func poolWatchSecretPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return shouldEnqueuePoolsForSecret(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return shouldEnqueuePoolsForSecret(e.ObjectOld) || shouldEnqueuePoolsForSecret(e.ObjectNew)
+		},
+		DeleteFunc:  func(e event.DeleteEvent) bool { return !isServiceAccountTokenSecret(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return shouldEnqueuePoolsForSecret(e.Object) },
+	}
 }

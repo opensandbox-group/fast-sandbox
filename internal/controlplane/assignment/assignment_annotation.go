@@ -95,10 +95,7 @@ func InitializeAssignmentAnnotationWithMetadata(
 	if err := k8sClient.Patch(ctx, target, client.RawPatch(types.MergePatchType, patchBody)); err != nil {
 		return nil, false, err
 	}
-	if err := k8sClient.Get(ctx, key, &current); err != nil {
-		return nil, false, err
-	}
-	return current.DeepCopy(), true, nil
+	return target, true, nil
 }
 
 // AssignmentEnvelope is the durable assignment and runtime fence written in
@@ -345,8 +342,5 @@ func RemoveAssignmentAnnotation(
 	if err := k8sClient.Patch(ctx, target, client.RawPatch(types.JSONPatchType, patch)); err != nil {
 		return nil, false, err
 	}
-	if err := k8sClient.Get(ctx, key, &current); err != nil {
-		return nil, false, err
-	}
-	return current.DeepCopy(), true, nil
+	return target, true, nil
 }

@@ -882,3 +882,182 @@ exec /bin/sleep 60
 		})
 	}
 }
+
+func TestNodeDaemonCacheSizeAndPoolValidation(t *testing.T) {
+	raw, err := os.ReadFile("node-daemon.sh")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name        string
+		env         []string
+		wantCacheGB uint32
+		wantArgs    []string
+		wantErr     string
+	}{
+		{
+			name:        "defaults cache to 16 GiB and disabled warm pool",
+			wantCacheGB: 16,
+			wantArgs:    []string{"--pool-low", "0", "--pool-high", "0", "--pool-size-gb", "0"},
+		},
+		{
+			name:        "valid custom cache size and warm pool",
+			env:         []string{"OVERLAYBD_CACHE_SIZE_GB=32", "OVERLAYBD_POOL_LOW=2", "OVERLAYBD_POOL_HIGH=4", "OVERLAYBD_POOL_SIZE_GB=10"},
+			wantCacheGB: 32,
+			wantArgs:    []string{"--pool-low", "2", "--pool-high", "4", "--pool-size-gb", "10"},
+		},
+		{
+			name:        "pool-low 0 with pool-high > 0 and positive pool-size-gb",
+			env:         []string{"OVERLAYBD_POOL_LOW=0", "OVERLAYBD_POOL_HIGH=4", "OVERLAYBD_POOL_SIZE_GB=8"},
+			wantCacheGB: 16,
+			wantArgs:    []string{"--pool-low", "0", "--pool-high", "4", "--pool-size-gb", "8"},
+		},
+		{
+			name:    "zero cache size rejected",
+			env:     []string{"OVERLAYBD_CACHE_SIZE_GB=0"},
+			wantErr: "OVERLAYBD_CACHE_SIZE_GB must be a positive integer",
+		},
+		{
+			name:    "negative cache size rejected",
+			env:     []string{"OVERLAYBD_CACHE_SIZE_GB=-4"},
+			wantErr: "OVERLAYBD_CACHE_SIZE_GB must be a positive integer",
+		},
+		{
+			name:    "leading zero cache size rejected",
+			env:     []string{"OVERLAYBD_CACHE_SIZE_GB=016"},
+			wantErr: "OVERLAYBD_CACHE_SIZE_GB must be a positive integer",
+		},
+		{
+			name:    "non-numeric cache size rejected",
+			env:     []string{"OVERLAYBD_CACHE_SIZE_GB=16Gi"},
+			wantErr: "OVERLAYBD_CACHE_SIZE_GB must be a positive integer",
+		},
+		{
+			name:    "pool-high below pool-low rejected",
+			env:     []string{"OVERLAYBD_POOL_LOW=4", "OVERLAYBD_POOL_HIGH=2", "OVERLAYBD_POOL_SIZE_GB=10"},
+			wantErr: "OVERLAYBD_POOL_HIGH must be greater than or equal to OVERLAYBD_POOL_LOW",
+		},
+		{
+			name:    "pool-high > 0 with zero pool-size-gb rejected even when pool-low is 0",
+			env:     []string{"OVERLAYBD_POOL_LOW=0", "OVERLAYBD_POOL_HIGH=2", "OVERLAYBD_POOL_SIZE_GB=0"},
+			wantErr: "OVERLAYBD_POOL_SIZE_GB must be greater than 0 when pool-high > 0",
+		},
+		{
+			name:    "pool-low > 0 with omitted pool-size-gb rejected",
+			env:     []string{"OVERLAYBD_POOL_LOW=2"},
+			wantErr: "OVERLAYBD_POOL_SIZE_GB must be greater than 0 when pool-high > 0",
+		},
+		{
+			name:    "negative pool value rejected",
+			env:     []string{"OVERLAYBD_POOL_LOW=-1"},
+			wantErr: "pool values must be non-negative integers",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			socketDir, err := os.MkdirTemp("/tmp", "fsb-oci-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			require.NoError(t, os.Chmod(socketDir, 0700))
+			tools := filepath.Join(dir, "tools")
+			require.NoError(t, os.MkdirAll(tools, 0700))
+			script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+			launcher := filepath.Join(dir, "launcher.sh")
+			require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+
+			shims := map[string]string{
+				"overlaybd-ublkd": `#!/bin/sh
+echo $$ > "$TEST_NODE_DIR/daemon.pid"
+printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+if [ -S "$TEST_SOCKET_DIR/ready.sock" ]; then
+  mv "$TEST_SOCKET_DIR/ready.sock" "$2"
+fi
+exec /bin/sleep 60
+`,
+				"fsb-vm": "#!/bin/sh\necho record > \"$TEST_SOCKET_DIR/ublkd.sock.qualification.json\"\n",
+				"sleep":  "#!/bin/sh\nexec /bin/sleep 0.01\n",
+			}
+			if runtime.GOOS != "linux" {
+				shims["flock"] = "#!/bin/sh\nexit 0\n"
+			}
+			for name, contents := range shims {
+				require.NoError(t, os.WriteFile(filepath.Join(tools, name), []byte(contents), 0755))
+			}
+
+			if tc.wantErr == "" {
+				listener, err := net.Listen("unix", filepath.Join(socketDir, "ready.sock"))
+				require.NoError(t, err)
+				defer listener.Close()
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, "sh", launcher)
+			env := append(os.Environ(), "TEST_NODE_DIR="+dir, "TEST_SOCKET_DIR="+socketDir, "FAST_SANDBOX_STATE_ROOT="+filepath.Join(dir, "state"), "PATH="+tools+":"+os.Getenv("PATH"))
+			command.Env = append(env, tc.env...)
+
+			if tc.wantErr != "" {
+				out, err := command.CombinedOutput()
+				require.Error(t, err)
+				require.Contains(t, string(out), tc.wantErr)
+				require.NoFileExists(t, filepath.Join(dir, "daemon.pid"))
+				return
+			}
+
+			logPath := filepath.Join(dir, "launcher.log")
+			log, err := os.Create(logPath)
+			require.NoError(t, err)
+			defer log.Close()
+			command.Stdout, command.Stderr = log, log
+			require.NoError(t, command.Start())
+			t.Cleanup(func() {
+				if command.ProcessState != nil {
+					return
+				}
+				_ = command.Process.Kill()
+				if pidRaw, err := os.ReadFile(filepath.Join(dir, "daemon.pid")); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw))); err == nil {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+				_ = command.Wait()
+			})
+
+			record := filepath.Join(socketDir, "ublkd.sock.qualification.json")
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(record)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			serviceRaw, err := os.ReadFile(filepath.Join(socketDir, "service.json"))
+			require.NoError(t, err)
+			var cfg struct {
+				CacheConfig struct {
+					CacheSizeGB uint32 `json:"cacheSizeGB"`
+				} `json:"cacheConfig"`
+			}
+			require.NoError(t, json.Unmarshal(serviceRaw, &cfg))
+			require.Equal(t, tc.wantCacheGB, cfg.CacheConfig.CacheSizeGB)
+
+			argsRaw, err := os.ReadFile(filepath.Join(dir, "daemon.args"))
+			require.NoError(t, err)
+			args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+			for i := 0; i < len(tc.wantArgs); i += 2 {
+				idx := -1
+				for j, arg := range args {
+					if arg == tc.wantArgs[i] {
+						idx = j
+						break
+					}
+				}
+				require.NotEqual(t, -1, idx, "missing flag %s in %v", tc.wantArgs[i], args)
+				require.Less(t, idx+1, len(args))
+				require.Equal(t, tc.wantArgs[i+1], args[idx+1])
+			}
+
+			require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+			var exit *exec.ExitError
+			require.ErrorAs(t, command.Wait(), &exit)
+			require.Equal(t, 143, exit.ExitCode())
+		})
+	}
+}

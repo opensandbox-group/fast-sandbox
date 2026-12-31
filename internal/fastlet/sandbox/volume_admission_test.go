@@ -193,3 +193,73 @@ func TestVolumeProbeTimeoutSingleFlightDoesNotBlockHeartbeat(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 	assert.GreaterOrEqual(t, calls.Load(), int32(2))
 }
+
+func TestVolumeProbeCallerCancelDoesNotPoisonSingleFlight(t *testing.T) {
+	rt := newAdmissionRuntime()
+	backend := runtimecontract.Backend{
+		Runtime: rt,
+		Capabilities: runtimecontract.Capabilities{
+			Node: runtimecontract.NodeCapabilities{Volumes: true},
+		},
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	probe := func(_ context.Context) volumecontract.CapabilityReport {
+		calls.Add(1)
+		close(started)
+		<-release
+		return volumecontract.CapabilityReport{
+			Driver: "nfs4",
+			State:  volumecontract.CapabilityReady,
+			Reason: "Ready",
+		}
+	}
+
+	mgr, err := NewSandboxManagerWithBackend(backend, rt.ProbeCapabilities, SandboxManagerConfig{
+		Capacity:      1,
+		FastletPodUID: "pod-uid-a",
+		VolumeProbe:   probe,
+	})
+	require.NoError(t, err)
+	mgr.volumeProbeTimeout = time.Second
+
+	caller1Ctx, cancelCaller1 := context.WithCancel(context.Background())
+	type probeResult struct {
+		state, reason string
+		ready         bool
+	}
+	caller1Done := make(chan probeResult, 1)
+	go func() {
+		st, rsn, _, rdy := mgr.VolumeStatus(caller1Ctx)
+		caller1Done <- probeResult{state: st, reason: rsn, ready: rdy}
+	}()
+	<-started
+
+	caller2Done := make(chan probeResult, 1)
+	go func() {
+		st, rsn, _, rdy := mgr.VolumeStatus(context.Background())
+		caller2Done <- probeResult{state: st, reason: rsn, ready: rdy}
+	}()
+
+	cancelCaller1()
+	res1 := <-caller1Done
+	assert.False(t, res1.ready)
+	assert.NotEqual(t, "VolumeProbeTimedOut", res1.reason, "caller ctx cancel must not poison flight as timed out")
+
+	caller3Done := make(chan probeResult, 1)
+	go func() {
+		st, rsn, _, rdy := mgr.VolumeStatus(context.Background())
+		caller3Done <- probeResult{state: st, reason: rsn, ready: rdy}
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+
+	res2 := <-caller2Done
+	res3 := <-caller3Done
+	assert.True(t, res2.ready)
+	assert.Equal(t, string(volumecontract.CapabilityReady), res2.state)
+	assert.True(t, res3.ready)
+	assert.Equal(t, int32(1), calls.Load())
+}

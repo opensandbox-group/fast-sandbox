@@ -53,6 +53,7 @@ type SandboxManagerConfig struct {
 	InfraManager       *fastletinfra.Manager
 	ActionManager      *fastletaction.Manager
 	VolumeProbe        volumecontract.ProbeFunc
+	VolumeProbeBounded bool
 }
 
 type SandboxManager struct {
@@ -70,6 +71,7 @@ type SandboxManager struct {
 	caps                        runtimecontract.Capabilities
 	probe                       runtimecontract.ProbeFunc
 	volumeProbe                 volumecontract.ProbeFunc
+	volumeProbeBounded          bool
 	volumeProbeTimeout          time.Duration
 	volumeProbeMu               sync.Mutex
 	volumeProbeFlight           *volumeProbeFlight
@@ -118,6 +120,7 @@ type SandboxManager struct {
 	warmImages       []string
 	warmImageStates  map[string]fastletapi.WarmImageState
 	routePublisher   RoutePublisher
+	suspendedRoutes  map[string]int64
 	dataPlaneWorkers map[string]dataPlaneWorker
 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
 	// one Sandbox concurrently; deleteDone signals completion of the active
@@ -238,7 +241,8 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		}
 	}
 	manager := &SandboxManager{
-		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe, volumeProbe: config.VolumeProbe,
+		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe,
+		volumeProbe: config.VolumeProbe, volumeProbeBounded: config.VolumeProbeBounded,
 		runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
@@ -259,6 +263,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		warmImageStates:        warmImageStates,
 		readinessChanged:       make(chan struct{}),
 		routePublisher:         config.RoutePublisher,
+		suspendedRoutes:        make(map[string]int64),
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
 		deleteWorkers:          make(map[string]*SandboxMetadata),
 		deleteDone:             make(map[string]chan struct{}),
@@ -1036,6 +1041,7 @@ const defaultVolumeProbeTimeout = 2 * time.Second
 
 type volumeProbeFlight struct {
 	done     chan struct{}
+	probeCtx context.Context
 	timedOut atomic.Bool
 	report   volumecontract.CapabilityReport
 }
@@ -1057,6 +1063,9 @@ func (m *SandboxManager) probeVolume(ctx context.Context) (volumecontract.Capabi
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if m.volumeProbeBounded {
+		return m.volumeProbe(ctx), true
+	}
 	timeout := m.volumeProbeWaitTimeout()
 
 	m.volumeProbeMu.Lock()
@@ -1071,11 +1080,11 @@ func (m *SandboxManager) probeVolume(ctx context.Context) (volumecontract.Capabi
 		}
 		return m.waitVolumeProbeFlight(ctx, flight, timeout), true
 	}
-	flight := &volumeProbeFlight{done: make(chan struct{})}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
+	flight := &volumeProbeFlight{done: make(chan struct{}), probeCtx: probeCtx}
 	m.volumeProbeFlight = flight
 	m.volumeProbeMu.Unlock()
 
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
 	go func() {
 		defer probeCancel()
 		flight.report = m.volumeProbe(probeCtx)
@@ -1095,23 +1104,33 @@ func (m *SandboxManager) waitVolumeProbeFlight(
 	flight *volumeProbeFlight,
 	timeout time.Duration,
 ) volumecontract.CapabilityReport {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	select {
 	case <-flight.done:
 		return flight.report
-	case <-waitCtx.Done():
+	case <-flight.probeCtx.Done():
 		select {
 		case <-flight.done:
 			return flight.report
 		default:
 		}
-		flight.timedOut.Store(true)
+		if errors.Is(flight.probeCtx.Err(), context.DeadlineExceeded) {
+			flight.timedOut.Store(true)
+		}
 		return volumecontract.CapabilityReport{
 			State:   volumecontract.CapabilityDegraded,
 			Reason:  "VolumeProbeTimedOut",
-			Message: fmt.Sprintf("volume backend readiness probe timed out after %s: %v", timeout, waitCtx.Err()),
+			Message: fmt.Sprintf("volume backend readiness probe timed out after %s: %v", timeout, flight.probeCtx.Err()),
+		}
+	case <-ctx.Done():
+		select {
+		case <-flight.done:
+			return flight.report
+		default:
+		}
+		return volumecontract.CapabilityReport{
+			State:   volumecontract.CapabilityDegraded,
+			Reason:  "VolumeProbeCanceled",
+			Message: fmt.Sprintf("volume backend readiness probe wait canceled: %v", ctx.Err()),
 		}
 	}
 }
@@ -1222,11 +1241,43 @@ func (m *SandboxManager) FastletPodUID() string {
 	return m.fastletPodUID
 }
 
+func (m *SandboxManager) cancelLifecycleWorkersForShutdown() []chan struct{} {
+	m.mu.Lock()
+	m.closing = true
+	total := len(m.dataPlaneWorkers) + len(m.imageBootWorkers)
+	cancels := make([]context.CancelFunc, 0, total)
+	doneChannels := make([]chan struct{}, 0, total)
+	for uid, worker := range m.dataPlaneWorkers {
+		delete(m.dataPlaneWorkers, uid)
+		if worker.cancel != nil {
+			cancels = append(cancels, worker.cancel)
+		}
+		if worker.done != nil {
+			doneChannels = append(doneChannels, worker.done)
+		}
+	}
+	for uid, worker := range m.imageBootWorkers {
+		delete(m.imageBootWorkers, uid)
+		if worker.cancel != nil {
+			cancels = append(cancels, worker.cancel)
+		}
+		if worker.done != nil {
+			doneChannels = append(doneChannels, worker.done)
+		}
+	}
+	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return doneChannels
+}
+
 // Close cancels manager-owned background tasks for shutdown and waits up to
-// their bounded grace periods for in-flight publishing workers and reapers to
-// unwind concurrently. The runtime driver lifecycle is owned by the process
-// assembly layer, not SandboxManager.
+// their bounded grace periods for in-flight lifecycle, publishing, and reaper
+// workers to unwind concurrently. The runtime driver lifecycle is owned by the
+// process assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
+	lifecycleWorkers := m.cancelLifecycleWorkersForShutdown()
 	publishingWorkers := m.cancelPublishingTasksForShutdown()
 	reaperWorkers := m.activeReaperDoneChannels()
 	waitShutdown := func(kind string, channels []chan struct{}, timeout time.Duration) {
@@ -1234,20 +1285,24 @@ func (m *SandboxManager) Close() error {
 			klog.Warningf("Fastlet shutdown timed out waiting for %d active %s worker(s) after %s", len(channels), kind, timeout)
 		}
 	}
-	switch {
-	case len(publishingWorkers) == 0:
-		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
-	case len(reaperWorkers) == 0:
-		waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
-	default:
-		var wg sync.WaitGroup
+	var wg sync.WaitGroup
+	if len(lifecycleWorkers) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waitShutdown("lifecycle", lifecycleWorkers, reapShutdownGraceTimeout)
+		}()
+	}
+	if len(publishingWorkers) > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
 		}()
-		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
-		wg.Wait()
 	}
+	if len(reaperWorkers) > 0 {
+		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
+	}
+	wg.Wait()
 	return nil
 }

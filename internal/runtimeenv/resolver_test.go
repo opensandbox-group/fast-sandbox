@@ -295,3 +295,45 @@ environments:
 	require.NoError(t, err)
 	require.NotEqual(t, legacy.Revision, plan.Revision)
 }
+
+func TestParseMergesDefaultBeforeCustomEnvironmentsDeterministically(t *testing.T) {
+	raw := []byte(`
+version: v1alpha2
+environments:
+  zeta:
+    runtimes:
+      gvisor: {}
+  default:
+    containerd:
+      root: /srv/containerd/default-root
+    kubelet:
+      root: /srv/kubelet/default-root
+    runtimes:
+      container: {}
+  alpha:
+    runtimes:
+      kata-qemu: {}
+`)
+	first, err := Parse(raw)
+	require.NoError(t, err)
+	for _, envName := range []string{"alpha", "zeta"} {
+		require.Equal(t, "/srv/containerd/default-root", first.Environments[envName].Containerd.Root)
+		require.Equal(t, "/srv/kubelet/default-root", first.Environments[envName].Kubelet.Root)
+	}
+
+	firstAlpha, err := Resolve(runtimecatalog.Builtin(), first, apiv1alpha2.RuntimeKataQemu)
+	require.NoError(t, err)
+	firstZeta, err := Resolve(runtimecatalog.Builtin(), first, apiv1alpha2.RuntimeGVisor)
+	require.NoError(t, err)
+
+	for range 32 {
+		parsed, parseErr := Parse(raw)
+		require.NoError(t, parseErr)
+		alphaPlan, resolveErr := Resolve(runtimecatalog.Builtin(), parsed, apiv1alpha2.RuntimeKataQemu)
+		require.NoError(t, resolveErr)
+		zetaPlan, resolveErr := Resolve(runtimecatalog.Builtin(), parsed, apiv1alpha2.RuntimeGVisor)
+		require.NoError(t, resolveErr)
+		require.Equal(t, firstAlpha.Revision, alphaPlan.Revision)
+		require.Equal(t, firstZeta.Revision, zetaPlan.Revision)
+	}
+}

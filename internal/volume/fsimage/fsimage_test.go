@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -273,6 +274,17 @@ func TestFormatAndParseTier(t *testing.T) {
 	require.Error(t, err)
 	_, err = ParseTier("0Gi")
 	require.Error(t, err)
+	_, err = ParseTier("-5Gi")
+	require.Error(t, err)
+	_, err = ParseTier("9000000000Gi")
+	require.Error(t, err, "int64 multiplication overflow must be rejected")
+	_, err = ParseTier("9000000000000Mi")
+	require.Error(t, err, "int64 multiplication overflow must be rejected")
+	_, err = ParseTier("9223372036854775807Ki")
+	require.Error(t, err, "int64 multiplication overflow must be rejected")
+	maxBytes, err := ParseTier(fmt.Sprintf("%dB", math.MaxInt64))
+	require.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), maxBytes)
 }
 
 func newTestStore(t *testing.T, mountPath string, formatErr error) *Store {
