@@ -80,7 +80,7 @@ func TestRecoverReapingAttemptCleansUpWithoutReadmitting(t *testing.T) {
 	require.NoError(t, h.coord.StopAndMarkReaping(ctx, id))
 
 	h.events.reset()
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 
@@ -111,7 +111,7 @@ func TestRecoverReapingToleratesAlreadyDeletedDiskAndBootResources(t *testing.T)
 	h.artifacts.recoverErr = os.ErrNotExist
 
 	h.events.reset()
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 

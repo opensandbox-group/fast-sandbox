@@ -38,11 +38,10 @@ type Component struct {
 }
 
 type Readiness struct {
-	Type     infracatalog.ProbeType `json:"type"`
-	Address  string                 `json:"address,omitempty"`
-	Path     string                 `json:"path,omitempty"`
-	Timeout  time.Duration          `json:"timeout,omitempty"`
-	Interval time.Duration          `json:"interval,omitempty"`
+	Type    infracatalog.ProbeType `json:"type"`
+	Address string                 `json:"address,omitempty"`
+	Path    string                 `json:"path,omitempty"`
+	Timeout time.Duration          `json:"timeout,omitempty"`
 }
 
 func Load(path string) (Config, error) {

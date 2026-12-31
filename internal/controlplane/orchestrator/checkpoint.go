@@ -16,6 +16,7 @@ import (
 	"fmt"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -92,9 +93,13 @@ func (o *Orchestrator) CreateCheckpoint(ctx context.Context, sandbox *apiv1alpha
 	if err != nil {
 		return nil, err
 	}
+	pauseRecord, _ := lifecycle.ReadPause(sandbox)
 	request := &fastletapi.CreateSnapshotRequest{
 		RequestID: checkpointID, Identity: identity,
-		Snapshot: fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint},
+		Snapshot: fastletapi.SnapshotSpec{
+			Kind:     fastletapi.SnapshotKindCheckpoint,
+			Optimize: pauseRecord != nil && pauseRecord.Optimize,
+		},
 	}
 	response, callErr := o.FastletClient.CreateSnapshot(ctx, fastlet.PodIP, request)
 	if callErr == nil && response != nil &&
@@ -110,7 +115,10 @@ func (o *Orchestrator) CreateCheckpoint(ctx context.Context, sandbox *apiv1alpha
 			callErr = fmt.Errorf("%w: %w", ErrUnknownFastletOutcome, callErr)
 		}
 	}
-	return response.Snapshot, callErr
+	if response != nil {
+		return response.Snapshot, callErr
+	}
+	return nil, callErr
 }
 
 // checkpointTarget resolves the Fastlet that owns a pause checkpoint task.
@@ -204,30 +212,4 @@ func ResumeCheckpoint(sandbox *apiv1alpha2.Sandbox) *apiv1alpha2.CheckpointStatu
 		}
 	}
 	return sandbox.Status.Runtime.Checkpoint
-}
-
-// CheckResumeAffinity validates that a Publishing checkpoint's producing
-// Fastlet can satisfy hard-affinity placement before ResumeSandbox commits
-// spec.state=Running. It performs no assignment write and leaves no side
-// effects. Published checkpoints (and Sandboxes without a checkpoint) are not
-// hard-pinned and pass immediately.
-func (o *Orchestrator) CheckResumeAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
-	if sandbox == nil {
-		return nil
-	}
-	// Evaluate against the prospective Running intent so ResumeCheckpoint and
-	// requiredCreateCapability match post-patch scheduling semantics even while
-	// spec.state is still Paused.
-	resuming := sandbox.DeepCopy()
-	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
-	checkpoint := ResumeCheckpoint(resuming)
-	if checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
-		return nil
-	}
-	_, _, err := o.CandidatesWithAffinity(ctx, resuming, string(resuming.UID), placement.FastletAffinity{
-		Mode:        placement.AffinityRequired,
-		FastletName: checkpoint.FastletName,
-		PodUID:      string(checkpoint.FastletPodUID),
-	})
-	return err
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -54,12 +55,20 @@ type Server struct {
 	// ManifestDeleter executes DeleteSnapshotManifest directly after verifying
 	// Pool registry allowlist and active consumers.
 	ManifestDeleter SnapshotManifestDeleter
+	// VolumeClaimTracker enforces backend-independent RWO/ROX claim admission
+	// before persisting Sandbox CRs with spec.volumes.
+	VolumeClaimTracker *VolumeClaimTracker
 
 	recentSnapshotsMu   sync.Mutex
 	recentSnapshots     map[snapshotHotKey]recentPublishingSnapshot
 	recentSnapshotTTL   time.Duration
 	snapshotPollBackoff []time.Duration
 	now                 func() time.Time
+
+	proactiveDeleteMu      sync.Mutex
+	proactiveDeleteQueue   chan *apiv1alpha2.Sandbox
+	proactiveDeleteWorkers int
+	proactiveDeleteDone    func(types.NamespacedName, error)
 }
 
 // SnapshotManifestDeleter deletes a published OCI snapshot manifest pair.
@@ -89,6 +98,9 @@ const (
 	metadataLabelPrefix             = "metadata.sandbox.fast.io/"
 	maxCreateCandidateAttempts      = 32
 	assignmentProjectionWaitTimeout = 2 * time.Second
+	maxProactiveDeleteWorkers       = 64
+	maxProactiveDeleteQueue         = 2048
+	proactiveDeleteTimeout          = 5 * time.Second
 	defaultRecentPublishingTTL      = 60 * time.Second
 )
 
@@ -118,7 +130,7 @@ type acceptedCreate struct {
 }
 
 func (s *Server) CreateSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
-	return s.createSandbox(ctx, request, "", "", "", createAffinityHint{})
+	return s.createSandbox(ctx, request, nil, "", "", "", createAffinityHint{})
 }
 
 type createAffinityHint struct {
@@ -128,7 +140,12 @@ type createAffinityHint struct {
 	matchedActiveSnapshot string
 }
 
-func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinityHint createAffinityHint) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
+type parsedCreateRequest struct {
+	volumes  []apiv1alpha2.SandboxVolumeSpec
+	bindings []apiv1alpha2.ActionBinding
+}
+
+func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, parsed *parsedCreateRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinityHint createAffinityHint) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
 	started := time.Now()
 	acceptedObserved := false
 	var acceptedPath string
@@ -146,8 +163,12 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		logCreateSummary(ctx, started, runtimeStarted, acceptedPath, resultErr)
 	}()
 
-	if err := s.validateCreateRequest(request); err != nil {
-		return nil, err
+	if parsed == nil {
+		var err error
+		parsed, err = s.parseCreateRequest(request)
+		if err != nil {
+			return nil, err
+		}
 	}
 	completion, err := parseCreateCompletion(request.Completion)
 	if err != nil {
@@ -157,7 +178,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, err
 	}
-	bindings, sensitiveInputs, err := buildActionBindings(request, pool)
+	bindings, sensitiveInputs, err := validatePoolActionBindings(request.ActionBindings, parsed.bindings, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +186,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	volumes := parsed.volumes
 	pausedRetention, err := s.resolveCreatePausedRetention(request)
 	if err != nil {
 		return nil, err
@@ -180,15 +202,20 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if rootfsDigest != "" && (pool.Spec.Runtime != apiv1alpha2.RuntimeFirecracker || orchestrator.EffectivePlacementMode(pool.Spec.SandboxResources.ResourceMode()) != apiv1alpha2.SandboxResourceModeResourceAware) {
-		return nil, status.Error(codes.InvalidArgument, "rootfs resource overrides require active ResourceAware placement on a Firecracker pool")
+	if err := validateRootfsCreatePool(rootfsDigest, pool, orchestrator); err != nil {
+		return nil, err
 	}
-	sandbox := newSandboxCRD(request, bindings, resources, pausedRetention, createSpecHash)
+	sandbox := newSandboxCRD(request, bindings, resources, volumes, pausedRetention, createSpecHash)
 	sandbox.UID = replayUID
 	if rootfsDigest != "" {
 		sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = rootfsDigest
 		sandbox.Annotations[assignment.AnnotationCreateSpecHash] = createSpecHash + ":" + rootfsDigest + ":" + overrideIntentHash
 	}
+	volumeReservation, err := s.reserveSandboxVolumes(ctx, sandbox)
+	if err != nil {
+		return nil, err
+	}
+	defer volumeReservation.Cancel()
 	releaseCreate := orchestrator.BeginFastPathCreate(client.ObjectKeyFromObject(sandbox))
 	defer releaseCreate()
 	parameters, err := fastPathRuntimeParameters(pool, sandbox)
@@ -207,37 +234,65 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	// already exists) may still race with an earlier attempt, so look up the
 	// same request ID and resume only that already-durable identity.
 	if selectionErr != nil || replayUID != "" || forceReplay {
-		accepted, err := s.loadReplayCandidate(ctx, plan.planned, selectionErr)
-		if err != nil {
-			return nil, err
-		}
-		acceptedPath = "idempotent"
-		observeCreateAccepted(acceptedPath, started, nil)
-		acceptedObserved = true
-		runtimeStarted = time.Now()
-		observed, provisionErr := s.provisionRuntime(ctx, accepted, completion.fastlet)
-		if provisionErr != nil {
-			return nil, provisionErr
-		}
-		return &fastpathv2.CreateSandboxResponse{
-			Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
-		}, nil
+		return s.resumeReplayCreate(ctx, plan.planned, selectionErr, volumeReservation, completion, started, &acceptedPath, &acceptedObserved, &runtimeStarted)
 	}
-	accepted, err := s.acceptCreateIntent(ctx, plan.planned)
+	accepted, err := s.acceptCreateIntent(ctx, plan.planned, volumeReservation)
 	if err != nil {
 		return nil, err
 	}
-	if accepted.created {
-		acceptedPath = "crd"
-	} else {
-		acceptedPath = "idempotent"
-	}
+	acceptedPath = acceptedCreateMetricPath(accepted.created)
 	if err := s.verifyActiveOCISnapshotNotDeleting(ctx, accepted, plan.matchedActiveSnapshot); err != nil {
 		return nil, err
 	}
 	observeCreateAccepted(acceptedPath, started, nil)
 	acceptedObserved = true
 	return s.provisionAcceptedCreate(ctx, accepted, completion, &runtimeStarted)
+}
+
+func validateRootfsCreatePool(rootfsDigest string, pool *apiv1alpha2.SandboxPool, orchestrator *orchestration.Orchestrator) error {
+	if rootfsDigest == "" {
+		return nil
+	}
+	if pool.Spec.Runtime != apiv1alpha2.RuntimeFirecracker || orchestrator.EffectivePlacementMode(pool.Spec.SandboxResources.ResourceMode()) != apiv1alpha2.SandboxResourceModeResourceAware {
+		return status.Error(codes.InvalidArgument, "rootfs resource overrides require active ResourceAware placement on a Firecracker pool")
+	}
+	return nil
+}
+
+func acceptedCreateMetricPath(created bool) string {
+	if created {
+		return "crd"
+	}
+	return "idempotent"
+}
+
+func (s *Server) resumeReplayCreate(
+	ctx context.Context,
+	planned plannedCreate,
+	selectionErr error,
+	volumeReservation *VolumeClaimReservation,
+	completion createCompletion,
+	started time.Time,
+	acceptedPath *string,
+	acceptedObserved *bool,
+	runtimeStarted *time.Time,
+) (*fastpathv2.CreateSandboxResponse, error) {
+	accepted, err := s.loadReplayCandidate(ctx, planned, selectionErr)
+	if err != nil {
+		return nil, err
+	}
+	volumeReservation.Commit(accepted.sandbox)
+	*acceptedPath = "idempotent"
+	observeCreateAccepted(*acceptedPath, started, nil)
+	*acceptedObserved = true
+	*runtimeStarted = time.Now()
+	observed, provisionErr := s.provisionRuntime(ctx, accepted, completion.fastlet)
+	if provisionErr != nil {
+		return nil, provisionErr
+	}
+	return &fastpathv2.CreateSandboxResponse{
+		Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
+	}, nil
 }
 
 type createSelectionPlan struct {
@@ -308,34 +363,38 @@ func logCreateSummary(ctx context.Context, started, runtimeStarted time.Time, pa
 		"prep", runtimeStarted.Sub(started).String(), "runtime", time.Since(runtimeStarted).String())
 }
 
-func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest) error {
+func (s *Server) parseCreateRequest(request *fastpathv2.CreateSandboxRequest) (*parsedCreateRequest, error) {
 	if request == nil || request.Image == "" || request.PoolRef == "" {
-		return status.Error(codes.InvalidArgument, "image and pool_ref are required")
+		return nil, status.Error(codes.InvalidArgument, "image and pool_ref are required")
 	}
 	if request.Namespace == "" {
 		request.Namespace = s.defaultNamespace()
 	}
 	if err := ValidateRequestID(request.RequestId); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := validateCreateOptions(request, time.Now()); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
+	bindings, err := parseCreateOptions(request, s.clockNow())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return nil
+	volumes, err := apiSandboxVolumes(request.Volumes)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateAnnotations(request.Annotations); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return &parsedCreateRequest{volumes: volumes, bindings: bindings}, nil
 }
 
-func buildActionBindings(request *fastpathv2.CreateSandboxRequest, pool *apiv1alpha2.SandboxPool) ([]apiv1alpha2.ActionBinding, map[string]string, error) {
-	bindings, err := apiActionBindings(request.ActionBindings)
-	if err != nil {
-		return nil, nil, status.Error(codes.InvalidArgument, err.Error())
-	}
+func validatePoolActionBindings(rawBindings []*fastpathv2.ActionBinding, bindings []apiv1alpha2.ActionBinding, pool *apiv1alpha2.SandboxPool) ([]apiv1alpha2.ActionBinding, map[string]string, error) {
 	if err := pool.Spec.ValidateActionHandlers(); err != nil {
 		return nil, nil, status.Errorf(codes.FailedPrecondition, "invalid Pool Action Handlers: %v", err)
 	}
 	if err := (&apiv1alpha2.SandboxSpec{ActionBindings: bindings}).ValidateActionBindings(pool.Spec.ActionHandlers); err != nil {
 		return nil, nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	sensitiveInputs, err := extractSensitiveActionInputs(request.ActionBindings, pool.Spec.ActionHandlers)
+	sensitiveInputs, err := extractSensitiveActionInputs(rawBindings, pool.Spec.ActionHandlers)
 	if err != nil {
 		return nil, nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -373,8 +432,8 @@ func extractSensitiveActionInputs(items []*fastpathv2.ActionBinding, handlers []
 	return result, nil
 }
 
-func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
-	return sandboxFromCreateRequest(request, bindings, resources, pausedRetention, createSpecHash)
+func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, volumes []apiv1alpha2.SandboxVolumeSpec, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
+	return sandboxFromCreateRequest(request, bindings, resources, volumes, pausedRetention, createSpecHash)
 }
 
 func apiSandboxResourceRequirements(resources *fastpathv2.SandboxResourceRequirements) (*apiv1alpha2.SandboxResourceRequirements, error) {
@@ -463,10 +522,17 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 	}
 }
 
-func (s *Server) deleteRecentPublishingSnapshot(namespace, reference string) {
+func (s *Server) deleteRecentPublishingSnapshot(namespace, reference, expectedSnapshotName string) {
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
-	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)})
+	key := snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)}
+	if expectedSnapshotName != "" {
+		entry, ok := s.recentSnapshots[key]
+		if !ok || entry.snapshotName != expectedSnapshotName {
+			return
+		}
+	}
+	delete(s.recentSnapshots, key)
 }
 
 func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) {
@@ -488,11 +554,6 @@ func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnap
 	if snapshot.Spec.TemplateName != "" && isNativeSnapshotManifestRef(snapshot.Status.ManifestRef) {
 		evict(snapshot.Spec.TemplateName)
 	}
-}
-
-func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool) {
-	aff, name, _, ok := s.lookupRecentPublishingSnapshotEntry(namespace, reference, staleNames, supersededBy)
-	return aff, name, ok
 }
 
 func (s *Server) lookupRecentPublishingSnapshotEntry(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool, bool) {
@@ -561,7 +622,7 @@ func (s *Server) resolveSnapshotAffinity(ctx context.Context, namespace, image s
 	if s.RouteCache != nil {
 		items := s.listCachedSnapshots(ctx, namespace, indexKey, image)
 		if len(items) > 0 {
-			affinity, source, activeName, stale, resolved, err := s.applyCachedSnapshotAffinity(namespace, image, matchByTemplate, items)
+			affinity, source, activeName, stale, resolved, err := s.applyCachedSnapshotAffinity(ctx, namespace, image, matchByTemplate, items)
 			if err != nil || resolved {
 				return affinity, source, activeName, err
 			}
@@ -587,23 +648,38 @@ func (s *Server) confirmRecentPublishingSnapshot(
 	sourceName string,
 	durable bool,
 ) (placement.FastletAffinity, string, string, error) {
+	resolved, resolvedSource, activeName, _, err := s.confirmRecentPublishingSnapshotWithStatus(
+		ctx, namespace, image, matchByTemplate, affinity, sourceName, durable,
+	)
+	return resolved, resolvedSource, activeName, err
+}
+
+func (s *Server) confirmRecentPublishingSnapshotWithStatus(
+	ctx context.Context,
+	namespace, image string,
+	matchByTemplate bool,
+	affinity placement.FastletAffinity,
+	sourceName string,
+	durable bool,
+) (placement.FastletAffinity, string, string, bool, error) {
 	if !durable || s.K8sClient == nil || sourceName == "" {
-		return affinity, sourceName, sourceName, nil
+		return affinity, sourceName, sourceName, true, nil
 	}
 	var live apiv1alpha2.SandboxSnapshot
 	if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: sourceName}, &live); err != nil {
 		if apierrors.IsNotFound(err) {
-			s.deleteRecentPublishingSnapshot(namespace, image)
-			return placement.FastletAffinity{}, "", "", nil
+			s.deleteRecentPublishingSnapshot(namespace, image, sourceName)
+			return placement.FastletAffinity{}, "", "", false, nil
 		}
-		return placement.FastletAffinity{}, "", "", grpcKubernetesError(err)
+		return placement.FastletAffinity{}, "", "", false, grpcKubernetesError(err)
 	}
-	resolved, resolvedSource, activeName, _, ok, err := s.applyCachedSnapshotAffinity(namespace, image, matchByTemplate, []apiv1alpha2.SandboxSnapshot{live})
+	resolved, resolvedSource, activeName, _, ok, err := s.applyCachedSnapshotAffinity(ctx, namespace, image, matchByTemplate, []apiv1alpha2.SandboxSnapshot{live})
 	if err != nil || ok {
-		return resolved, resolvedSource, activeName, err
+		return resolved, resolvedSource, activeName, ok, err
 	}
 	s.evictRecentPublishingSnapshot(&live)
-	return placement.FastletAffinity{}, "", "", nil
+	s.deleteRecentPublishingSnapshot(namespace, image, sourceName)
+	return placement.FastletAffinity{}, "", "", false, nil
 }
 
 func (s *Server) listCachedSnapshots(ctx context.Context, namespace, indexKey, image string) []apiv1alpha2.SandboxSnapshot {
@@ -625,19 +701,27 @@ func (s *Server) listCachedSnapshots(ctx context.Context, namespace, indexKey, i
 	return list.Items
 }
 
-func (s *Server) applyCachedSnapshotAffinity(namespace, image string, matchByTemplate bool, items []apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, string, map[string]struct{}, bool, error) {
+func (s *Server) applyCachedSnapshotAffinity(ctx context.Context, namespace, image string, matchByTemplate bool, items []apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, string, map[string]struct{}, bool, error) {
 	sel := selectSnapshotAffinityResult(items, image, matchByTemplate)
 	if sel.hasSucceeded {
 		if !matchByTemplate {
-			s.deleteRecentPublishingSnapshot(namespace, image)
+			s.deleteRecentPublishingSnapshot(namespace, image, "")
 			activeName := ""
 			if sel.succeededSnapshot != nil {
 				activeName = sel.succeededSnapshot.Name
 			}
 			return sel.affinity, "", activeName, sel.staleNames, true, nil
 		}
-		if hotAffinity, hotSource, ok := s.lookupRecentPublishingSnapshot(namespace, image, sel.observedNames, sel.succeededSnapshot); ok {
-			return hotAffinity, hotSource, "", sel.staleNames, true, nil
+		if hotAffinity, hotSource, hotDurable, ok := s.lookupRecentPublishingSnapshotEntry(namespace, image, sel.observedNames, sel.succeededSnapshot); ok {
+			confirmedAffinity, confirmedSource, confirmedActive, valid, err := s.confirmRecentPublishingSnapshotWithStatus(
+				ctx, namespace, image, matchByTemplate, hotAffinity, hotSource, hotDurable,
+			)
+			if err != nil {
+				return placement.FastletAffinity{}, "", "", sel.staleNames, false, err
+			}
+			if valid {
+				return confirmedAffinity, confirmedSource, confirmedActive, sel.staleNames, true, nil
+			}
 		}
 		return sel.affinity, "", "", sel.staleNames, true, nil
 	}
@@ -645,7 +729,7 @@ func (s *Server) applyCachedSnapshotAffinity(namespace, image string, matchByTem
 		return sel.affinity, sel.sourceSnapshotName, sel.sourceSnapshotName, sel.staleNames, true, nil
 	}
 	if !matchByTemplate && sel.hasTerminatingDeleting {
-		s.deleteRecentPublishingSnapshot(namespace, image)
+		s.deleteRecentPublishingSnapshot(namespace, image, "")
 		return placement.FastletAffinity{}, "", "", sel.staleNames, true, status.Errorf(codes.FailedPrecondition, "SandboxSnapshot for %q is being deleted", image)
 	}
 	return placement.FastletAffinity{}, "", "", sel.staleNames, false, nil
@@ -940,21 +1024,42 @@ func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orches
 	return rankedFastlets, envelope, nil
 }
 
-func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate) (*acceptedCreate, error) {
+func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate, volumeReservation *VolumeClaimReservation) (*acceptedCreate, error) {
 	crdContext, finishCRDCreate := startCreateStage(ctx, "crd_create")
 	createErr := s.K8sClient.Create(crdContext, plan.sandbox)
 	finishCRDCreate(createErr)
 	if createErr == nil {
-		return &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, affinity: plan.affinity, poolRuntime: plan.poolRuntime, created: true}, nil
+		accepted := &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, affinity: plan.affinity, poolRuntime: plan.poolRuntime, created: true}
+		volumeReservation.Commit(accepted.sandbox)
+		return accepted, nil
 	}
 	accepted, found, err := s.loadExistingCreateIntent(ctx, plan)
 	if err != nil {
+		// If the CR already existed (found == true), this call did not persist
+		// a new object; otherwise a failed read-back after a non-definitive
+		// Create error leaves persistence ambiguous.
+		if !found && !isDefinitiveCreateRejection(createErr) {
+			volumeReservation.RetainAmbiguous(s.K8sClient, plan.sandbox)
+		}
 		return nil, err
 	}
 	if found {
+		volumeReservation.Commit(accepted.sandbox)
 		return accepted, nil
 	}
 	return nil, grpcKubernetesError(createErr)
+}
+
+func isDefinitiveCreateRejection(err error) bool {
+	return apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsRequestEntityTooLargeError(err) ||
+		apierrors.IsUnsupportedMediaType(err) ||
+		apierrors.IsNotAcceptable(err)
 }
 
 func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreate) (accepted *acceptedCreate, found bool, err error) {
@@ -994,30 +1099,13 @@ func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreat
 	if err != nil {
 		return nil, true, status.Errorf(codes.Unavailable, "read existing Sandbox assignment: %v", err)
 	}
-	if existingEnvelope == nil && len(plan.candidates) > 0 {
-		if plan.affinity.Mode == placement.AffinityRequired {
-			updated, affinityErr := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(&existing), assignment.PlacementAffinity{
-				Mode:               assignment.PlacementAffinityModeRequired,
-				FastletName:        plan.affinity.FastletName,
-				FastletPodUID:      plan.affinity.PodUID,
-				SourceSnapshotName: plan.sourceSnapshotName,
-				SourceManifestRef:  existing.Spec.Image,
-			})
-			if affinityErr != nil {
-				return nil, true, grpcKubernetesError(affinityErr)
-			}
-			existing = *updated
+	if existingEnvelope == nil {
+		initialized, ok, initErr := s.initializeUnassignedExistingCreate(ctx, &existing, plan)
+		if initErr != nil {
+			return nil, true, initErr
 		}
-		initialized, _, initializeErr := assignment.InitializeAssignmentAnnotation(
-			ctx, s.K8sClient, client.ObjectKeyFromObject(&existing), plan.assignment,
-		)
-		if initializeErr != nil {
-			return nil, true, grpcKubernetesError(initializeErr)
-		}
-		existing = *initialized
-		existingEnvelope, err = assignment.AssignmentFromAnnotation(&existing)
-		if err != nil {
-			return nil, true, status.Errorf(codes.Unavailable, "read initialized Sandbox assignment: %v", err)
+		if ok {
+			existingEnvelope = &initialized
 		}
 	}
 	if existingEnvelope == nil {
@@ -1166,6 +1254,12 @@ func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alrea
 }
 
 func (s *Server) handleRequiredAffinityProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) error {
+	if volErr, ok := fastletVolumeStatusError(callErr); ok {
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err
+		}
+		return volErr
+	}
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
 			return err
@@ -1376,6 +1470,12 @@ func (s *Server) persistPlacementAffinity(ctx context.Context, key client.Object
 }
 
 func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) (error, bool) {
+	if volErr, ok := fastletVolumeStatusError(callErr); ok {
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err, false
+		}
+		return volErr, false
+	}
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if accepted.created {
 			uid := accepted.sandbox.UID
@@ -1384,6 +1484,8 @@ func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedC
 			observability.End(rollbackSpan, client.IgnoreNotFound(delErr))
 			if delErr != nil && !apierrors.IsNotFound(delErr) {
 				klog.FromContext(ctx).Error(delErr, "delete Sandbox CR after terminal Action failure", "sandbox", accepted.sandbox.Name)
+			} else {
+				s.markDeletedSandboxReleasing(accepted.sandbox, delErr)
 			}
 		}
 		return status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr), false
@@ -1423,7 +1525,33 @@ func (s *Server) rollbackRejectedCreate(ctx context.Context, accepted *acceptedC
 	if err != nil && !apierrors.IsNotFound(err) {
 		return status.Errorf(codes.Unavailable, "all Fastlet candidates rejected and intent rollback failed: rejection=%v rollback=%v", rejection, err)
 	}
+	s.markDeletedSandboxReleasing(accepted.sandbox, err)
 	return nil
+}
+
+func (s *Server) reserveSandboxVolumes(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (*VolumeClaimReservation, error) {
+	if s.VolumeClaimTracker == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return &VolumeClaimReservation{done: true}, nil
+	}
+	// Always reserve with an empty UID (pending token) until the full
+	// CreateSpecHash is verified by acceptCreateIntent/loadExistingCreateIntent,
+	// so a conflicting replay carrying a prior UID cannot overwrite or evict
+	// the live Sandbox's durable claim ownership.
+	return s.VolumeClaimTracker.Reserve(
+		ctx, sandbox.Namespace, sandbox.Name, "",
+		sandbox.Annotations[assignment.AnnotationCreateSpecHash], sandbox.Spec.Volumes,
+	)
+}
+
+func (s *Server) markDeletedSandboxReleasing(sandbox *apiv1alpha2.Sandbox, deleteErr error) {
+	if s.VolumeClaimTracker == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return
+	}
+	if apierrors.IsNotFound(deleteErr) {
+		s.VolumeClaimTracker.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
+		return
+	}
+	s.VolumeClaimTracker.MarkReleasing(sandbox)
 }
 
 // refreshCreateCandidates keeps refresh selection registry-only and preserves
@@ -1445,6 +1573,7 @@ func (s *Server) refreshCreateCandidates(ctx context.Context, accepted *accepted
 	if selectionErr != nil && !errors.Is(selectionErr, orchestration.ErrNoCandidate) {
 		return status.Errorf(codes.Unavailable, "candidate refresh failed; intent retained: %v", selectionErr)
 	}
+	more = compatibleCandidates(more, parameters.FastletRevision)
 	remaining := maxCreateCandidateAttempts - len(tried)
 	if len(more) > remaining {
 		more = more[:remaining]
@@ -1515,14 +1644,35 @@ func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCrea
 	return sandbox, err
 }
 
+func (s *Server) withReferenceIdentity(ctx context.Context, ref *fastpathv2.SandboxReference) context.Context {
+	if ref == nil || ref.NamespacedName == nil || ref.NamespacedName.Name == "" {
+		return ctx
+	}
+	namespace := ref.NamespacedName.Namespace
+	if namespace == "" {
+		namespace = s.defaultNamespace()
+	}
+	return observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: ref.NamespacedName.Name,
+		SandboxUID:  ref.ExpectedUid,
+	})
+}
+
 func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
 	if request == nil || request.Sandbox == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1577,14 +1727,22 @@ func (s *Server) ListSandboxes(ctx context.Context, request *fastpathv2.ListSand
 		options = append(options, client.Continue(request.PageToken))
 	}
 	reader := s.K8sClient
-	if s.RouteCache != nil && request.PageSize == 0 && request.PageToken == "" {
+	fromCache := s.RouteCache != nil && request.PageSize == 0 && request.PageToken == ""
+	if fromCache {
 		reader = s.RouteCache
+		// Summaries copy only scalar fields. Keep the shared cache objects read-only.
+		options = append(options, client.UnsafeDisableDeepCopy)
 	}
 	var list apiv1alpha2.SandboxList
 	if err := reader.List(ctx, &list, options...); err != nil {
 		return nil, grpcKubernetesError(err)
 	}
-	response := &fastpathv2.ListSandboxesResponse{Items: make([]*fastpathv2.SandboxSummary, 0, len(list.Items)), NextPageToken: list.Continue}
+	nextPageToken := list.Continue
+	if fromCache {
+		// controller-runtime's cache always sets Continue="continue-not-supported" on List.
+		nextPageToken = ""
+	}
+	response := &fastpathv2.ListSandboxesResponse{Items: make([]*fastpathv2.SandboxSummary, 0, len(list.Items)), NextPageToken: nextPageToken}
 	for index := range list.Items {
 		response.Items = append(response.Items, &fastpathv2.SandboxSummary{Identity: protoIdentity(&list.Items[index]), Generation: list.Items[index].Generation})
 	}
@@ -1684,7 +1842,9 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		if err != nil {
 			return status.Errorf(codes.InvalidArgument, "invalid reset_revision: %v", err)
 		}
-		sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		if current := sandbox.Spec.ResetRevision; current == nil || parsed.After(current.Time) {
+			sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		}
 	case *fastpathv2.UpdateSandboxRequest_FailurePolicy:
 		if value.FailurePolicy != fastpathv2.FailurePolicy_MANUAL && value.FailurePolicy != fastpathv2.FailurePolicy_AUTO_RECREATE {
 			return status.Error(codes.InvalidArgument, "failure_policy is invalid")
@@ -1784,6 +1944,7 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		return nil, err
 	}
 	uid := sandbox.UID
+	alreadyDeleting := sandbox.DeletionTimestamp != nil
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
@@ -1793,18 +1954,83 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
+	s.markDeletedSandboxReleasing(sandbox, err)
+	if err == nil && !alreadyDeleting {
+		s.dispatchProactiveRuntimeDelete(sandbox)
+	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")
 	return &fastpathv2.DeleteResponse{}, nil
+}
+
+// dispatchProactiveRuntimeDelete kicks off best-effort Fastlet runtime teardown
+// immediately after DeletionTimestamp is persisted so VM/binding cleanup runs in
+// parallel with controller watch delivery instead of queueing behind first-pass
+// SandboxReconciler workers. SandboxReconciler remains the durable finalizer owner.
+func (s *Server) dispatchProactiveRuntimeDelete(sandbox *apiv1alpha2.Sandbox) {
+	if s.Orchestrator == nil || sandbox == nil || sandbox.UID == "" {
+		return
+	}
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	if err != nil || envelope == nil {
+		return
+	}
+	target := sandbox.DeepCopy()
+	target.Status.Placement = envelope.StatusPlacement()
+	target.Status.Runtime.Generation = envelope.InstanceGeneration
+	target.Status.DataPlane.RouteGeneration = envelope.RouteGeneration
+
+	s.proactiveDeleteMu.Lock()
+	if s.proactiveDeleteQueue == nil {
+		s.proactiveDeleteQueue = make(chan *apiv1alpha2.Sandbox, maxProactiveDeleteQueue)
+	}
+	select {
+	case s.proactiveDeleteQueue <- target:
+		if s.proactiveDeleteWorkers < maxProactiveDeleteWorkers {
+			s.proactiveDeleteWorkers++
+			go s.runProactiveDeleteWorker()
+		}
+	default:
+	}
+	s.proactiveDeleteMu.Unlock()
+}
+
+func (s *Server) runProactiveDeleteWorker() {
+	for {
+		var target *apiv1alpha2.Sandbox
+		s.proactiveDeleteMu.Lock()
+		select {
+		case target = <-s.proactiveDeleteQueue:
+		default:
+			s.proactiveDeleteWorkers--
+			s.proactiveDeleteMu.Unlock()
+			return
+		}
+		doneHook := s.proactiveDeleteDone
+		s.proactiveDeleteMu.Unlock()
+
+		bgCtx, cancel := context.WithTimeout(observability.WithoutTracing(context.Background()), proactiveDeleteTimeout)
+		delErr := s.Orchestrator.DeleteRuntime(bgCtx, target)
+		cancel()
+		if doneHook != nil {
+			doneHook(client.ObjectKeyFromObject(target), delErr)
+		}
+	}
 }
 
 func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.ResolveEndpointRequest) (*fastpathv2.ResolveEndpointResponse, error) {
 	if request == nil || request.Sandbox == nil || request.Target == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference and endpoint target are required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1812,6 +2038,7 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{TargetPort: port})
 	info, envelope, fastlet, err := s.inspectAssignedSandbox(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -1846,6 +2073,7 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 		ProxyEndpoint:   baseURL + path,
 		RequiredHeaders: map[string]string{dataplane.HeaderRouteCredential: credential},
 		RouteGeneration: claims.RouteGeneration, ExpiresAtUnixSeconds: claims.ExpiresAt,
+		Annotations: protoCallerAnnotations(sandbox.Annotations),
 	}, nil
 }
 
@@ -1939,10 +2167,19 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 	if namespace == "" {
 		namespace = s.defaultNamespace()
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: request.SandboxName,
+	})
 	var sandbox apiv1alpha2.Sandbox
 	if err := s.K8sClient.Get(ctx, client.ObjectKey{Name: request.SandboxName, Namespace: namespace}, &sandbox); err != nil {
 		return nil, grpcKubernetesError(err)
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	response := &fastpathv2.SandboxDiagnosticsResponse{}
 	envelope, annotationErr := assignment.AssignmentFromAnnotation(&sandbox)
 	if annotationErr != nil {
@@ -1950,6 +2187,7 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 		return response, nil //nolint:nilerr // diagnostics endpoint reports the error in the response instead of failing the call
 	}
 	if envelope == nil {
+		response.Sandbox = s.sandboxInfoFromCRD(&sandbox)
 		response.AssignmentState, response.FastletError = "unassigned", "Sandbox has no durable assignment"
 		return response, nil
 	}
@@ -2021,10 +2259,12 @@ func (s *Server) sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *
 func sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) *fastpathv2.SandboxInfo {
 	info := &fastpathv2.SandboxInfo{
 		Identity: protoIdentity(sandbox), AppliedGeneration: observed.AppliedGeneration,
-		Runtime:   &fastpathv2.RuntimeInfo{State: protoRuntimeState(observed.Runtime.State)},
-		DataPlane: &fastpathv2.DataPlaneInfo{State: protoDataPlaneState(observed.DataPlane.State)},
-		State:     protoSandboxState(sandbox.Spec.State),
-		Resources: protoSandboxResources(sandbox.Spec.Resources),
+		Runtime:     &fastpathv2.RuntimeInfo{State: protoRuntimeState(observed.Runtime.State)},
+		DataPlane:   &fastpathv2.DataPlaneInfo{State: protoDataPlaneState(observed.DataPlane.State)},
+		State:       protoSandboxState(sandbox.Spec.State),
+		Resources:   protoSandboxResources(sandbox.Spec.Resources),
+		Volumes:     protoSandboxVolumes(sandbox.Spec.Volumes),
+		Annotations: protoCallerAnnotations(sandbox.Annotations),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2189,6 +2429,8 @@ func sandboxInfoFromCRD(sandbox *apiv1alpha2.Sandbox) *fastpathv2.SandboxInfo {
 		DataPlane:         &fastpathv2.DataPlaneInfo{State: protoCRDDataPlaneState(sandbox.Status.DataPlane.State)},
 		State:             protoSandboxState(sandbox.Spec.State),
 		Resources:         protoSandboxResources(sandbox.Spec.Resources),
+		Volumes:           protoSandboxVolumes(sandbox.Spec.Volumes),
+		Annotations:       protoCallerAnnotations(sandbox.Annotations),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2369,7 +2611,7 @@ func (s *Server) issueRouteCredential(ctx context.Context, sandbox *apiv1alpha2.
 	return credential, claims, nil
 }
 
-func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
+func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, volumes []apiv1alpha2.SandboxVolumeSpec, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
 	environment := make([]corev1.EnvVar, 0, len(request.Envs))
 	for name, value := range request.Envs {
 		environment = append(environment, corev1.EnvVar{Name: name, Value: value})
@@ -2388,11 +2630,19 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 	if recoveryTimeout == 0 {
 		recoveryTimeout = 60
 	}
+	annotations := make(map[string]string, len(request.Annotations)+2)
+	for name, value := range request.Annotations {
+		if !isReservedAnnotationKey(name) {
+			annotations[name] = value
+		}
+	}
+	annotations[assignment.AnnotationRequestID] = request.RequestId
+	annotations[assignment.AnnotationCreateSpecHash] = createSpecHash
 	return &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: request.RequestId, Namespace: request.Namespace, Labels: labels,
 			Finalizers:  []string{assignment.CleanupFinalizer},
-			Annotations: map[string]string{assignment.AnnotationRequestID: request.RequestId, assignment.AnnotationCreateSpecHash: createSpecHash},
+			Annotations: annotations,
 		},
 		Spec: apiv1alpha2.SandboxSpec{
 			Image: request.Image, PoolRef: request.PoolRef, Command: request.Command, Args: request.Args,
@@ -2401,8 +2651,158 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 			FailurePolicy:   toFailurePolicy(request.FailurePolicy), RecoveryTimeoutSeconds: recoveryTimeout,
 			ActionBindings: bindings,
 			Resources:      resources,
+			Volumes:        volumes,
 		},
 	}
+}
+
+const (
+	maxCallerAnnotations      = 32
+	maxCallerAnnotationValue  = 4 << 10
+	maxCallerAnnotationsTotal = 16 << 10
+)
+
+var reservedAnnotationDomains = [...]string{
+	"sandbox.fast.io",
+	"fast-sandbox.io",
+	"kubernetes.io",
+	"k8s.io",
+}
+
+func isReservedAnnotationKey(key string) bool {
+	domain := key
+	if prefix, _, hasSlash := strings.Cut(key, "/"); hasSlash {
+		domain = prefix
+	}
+	for _, root := range reservedAnnotationDomains {
+		if domain == root || strings.HasSuffix(domain, "."+root) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAnnotations(annotations map[string]string) error {
+	if len(annotations) > maxCallerAnnotations {
+		return fmt.Errorf("annotations count %d exceeds maximum %d", len(annotations), maxCallerAnnotations)
+	}
+	totalBytes := 0
+	for key, value := range annotations {
+		if problems := kvalidation.IsQualifiedName(key); len(problems) > 0 {
+			return fmt.Errorf("annotation key %q is invalid: %s", key, problems[0])
+		}
+		if isReservedAnnotationKey(key) {
+			return fmt.Errorf("annotation key %q uses a reserved system domain", key)
+		}
+		if !utf8.ValidString(value) {
+			return fmt.Errorf("annotation value for %q must be valid UTF-8", key)
+		}
+		if len(value) > maxCallerAnnotationValue {
+			return fmt.Errorf("annotation value for %q exceeds %d bytes", key, maxCallerAnnotationValue)
+		}
+		totalBytes += len(key) + len(value)
+		if totalBytes > maxCallerAnnotationsTotal {
+			return fmt.Errorf("annotations total size exceeds %d bytes", maxCallerAnnotationsTotal)
+		}
+	}
+	return nil
+}
+
+func protoCallerAnnotations(annotations map[string]string) map[string]string {
+	if len(annotations) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for key, value := range annotations {
+		if isReservedAnnotationKey(key) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[key] = value
+	}
+	return out
+}
+
+func apiSandboxVolumes(volumes []*fastpathv2.SandboxVolume) ([]apiv1alpha2.SandboxVolumeSpec, error) {
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	result := make([]apiv1alpha2.SandboxVolumeSpec, 0, len(volumes))
+	for index, volume := range volumes {
+		if volume == nil {
+			return nil, fmt.Errorf("volume %d must not be nil", index)
+		}
+		var cacheMode apiv1alpha2.VolumeCacheMode
+		switch volume.CacheMode {
+		case fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED, fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE:
+			cacheMode = apiv1alpha2.VolumeCacheModeUnsafe
+		case fastpathv2.VolumeCacheMode_VOLUME_CACHE_WRITEBACK:
+			cacheMode = apiv1alpha2.VolumeCacheModeWriteback
+		default:
+			return nil, fmt.Errorf("volume %q cache_mode %v is invalid", volume.Name, volume.CacheMode)
+		}
+		mounts := make([]apiv1alpha2.SandboxVolumeMountSpec, 0, len(volume.Mounts))
+		for mountIndex, mount := range volume.Mounts {
+			if mount == nil {
+				return nil, fmt.Errorf("volume %q mount %d must not be nil", volume.Name, mountIndex)
+			}
+			mounts = append(mounts, apiv1alpha2.SandboxVolumeMountSpec{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, apiv1alpha2.SandboxVolumeSpec{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FSUUID:              volume.FsUuid,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
+	}
+	if err := (&apiv1alpha2.SandboxSpec{Volumes: result}).ValidateVolumes(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func protoSandboxVolumes(volumes []apiv1alpha2.SandboxVolumeSpec) []*fastpathv2.SandboxVolume {
+	if len(volumes) == 0 {
+		return nil
+	}
+	result := make([]*fastpathv2.SandboxVolume, 0, len(volumes))
+	for _, volume := range volumes {
+		cacheMode := fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE
+		if volume.CacheMode == apiv1alpha2.VolumeCacheModeWriteback {
+			cacheMode = fastpathv2.VolumeCacheMode_VOLUME_CACHE_WRITEBACK
+		}
+		mounts := make([]*fastpathv2.SandboxVolumeMount, 0, len(volume.Mounts))
+		for _, mount := range volume.Mounts {
+			mounts = append(mounts, &fastpathv2.SandboxVolumeMount{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, &fastpathv2.SandboxVolume{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FsUuid:              volume.FSUUID,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
+	}
+	return result
 }
 
 func apiActionBindings(bindings []*fastpathv2.ActionBinding) ([]apiv1alpha2.ActionBinding, error) {
@@ -2435,20 +2835,89 @@ func apiActionBindings(bindings []*fastpathv2.ActionBinding) ([]apiv1alpha2.Acti
 	return result, nil
 }
 
-func validateCreateOptions(request *fastpathv2.CreateSandboxRequest, now time.Time) error {
+func (s *Server) initializeUnassignedExistingCreate(
+	ctx context.Context,
+	existing *apiv1alpha2.Sandbox,
+	plan plannedCreate,
+) (assignment.AssignmentEnvelope, bool, error) {
+	requiredAffinity, hasRequired, affinityErr := orchestration.RequiredAffinity(existing)
+	if affinityErr != nil {
+		return assignment.AssignmentEnvelope{}, false, status.Errorf(codes.FailedPrecondition, "invalid placement affinity on existing Sandbox: %v", affinityErr)
+	}
+	candidates := plan.candidates
+	desiredAssignment := plan.assignment
+	persistRequired := !hasRequired && plan.affinity.Mode == placement.AffinityRequired
+	if hasRequired && !matchesRequiredFastlet(candidates, desiredAssignment, requiredAffinity) {
+		orchestrator, orchErr := s.orchestrator()
+		if orchErr != nil {
+			return assignment.AssignmentEnvelope{}, false, status.Error(codes.FailedPrecondition, orchErr.Error())
+		}
+		var selectErr error
+		candidates, desiredAssignment, selectErr = s.selectFastletsForPool(
+			ctx, orchestrator, existing.DeepCopy(), existing.Name, plan.parameters, requiredAffinity, "",
+		)
+		if selectErr != nil {
+			return assignment.AssignmentEnvelope{}, false, selectErr
+		}
+	}
+	if len(candidates) == 0 {
+		return assignment.AssignmentEnvelope{}, false, nil
+	}
+	if persistRequired {
+		updated, persistErr := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(existing), assignment.PlacementAffinity{
+			Mode:               assignment.PlacementAffinityModeRequired,
+			FastletName:        plan.affinity.FastletName,
+			FastletPodUID:      plan.affinity.PodUID,
+			SourceSnapshotName: plan.sourceSnapshotName,
+			SourceManifestRef:  existing.Spec.Image,
+		})
+		if persistErr != nil {
+			return assignment.AssignmentEnvelope{}, false, grpcKubernetesError(persistErr)
+		}
+		*existing = *updated
+	}
+	initialized, _, initializeErr := assignment.InitializeAssignmentAnnotation(
+		ctx, s.K8sClient, client.ObjectKeyFromObject(existing), desiredAssignment,
+	)
+	if initializeErr != nil {
+		return assignment.AssignmentEnvelope{}, false, grpcKubernetesError(initializeErr)
+	}
+	*existing = *initialized
+	envelope, err := assignment.AssignmentFromAnnotation(existing)
+	if err != nil {
+		return assignment.AssignmentEnvelope{}, false, status.Errorf(codes.Unavailable, "read initialized Sandbox assignment: %v", err)
+	}
+	if envelope == nil {
+		return assignment.AssignmentEnvelope{}, false, nil
+	}
+	return *envelope, true, nil
+}
+
+func matchesRequiredFastlet(candidates []placement.FastletInfo, desired assignment.AssignmentEnvelope, required placement.FastletAffinity) bool {
+	if len(candidates) == 0 || desired.FastletName != required.FastletName {
+		return false
+	}
+	return required.PodUID == "" || desired.FastletPodUID == required.PodUID
+}
+
+func parseCreateOptions(request *fastpathv2.CreateSandboxRequest, now time.Time) ([]apiv1alpha2.ActionBinding, error) {
 	if request.ExpiresAtUnixSeconds < 0 || request.ExpiresAtUnixSeconds > 0 && !time.Unix(request.ExpiresAtUnixSeconds, 0).After(now) {
-		return errors.New("expires_at_unix_seconds must be zero or in the future")
+		return nil, errors.New("expires_at_unix_seconds must be zero or in the future")
 	}
 	if request.RecoveryTimeoutSeconds < 0 || request.RecoveryTimeoutSeconds > 86400 {
-		return errors.New("recovery_timeout_seconds must be between 0 and 86400")
+		return nil, errors.New("recovery_timeout_seconds must be between 0 and 86400")
 	}
 	if request.FailurePolicy != fastpathv2.FailurePolicy_MANUAL && request.FailurePolicy != fastpathv2.FailurePolicy_AUTO_RECREATE {
-		return errors.New("failure_policy is invalid")
+		return nil, errors.New("failure_policy is invalid")
 	}
-	if _, err := apiActionBindings(request.ActionBindings); err != nil {
-		return err
+	bindings, err := apiActionBindings(request.ActionBindings)
+	if err != nil {
+		return nil, err
 	}
-	return validateMetadata(request.Metadata)
+	if err := validateMetadata(request.Metadata); err != nil {
+		return nil, err
+	}
+	return bindings, nil
 }
 
 func (s *Server) getPool(ctx context.Context, namespace, name string) (*apiv1alpha2.SandboxPool, error) {

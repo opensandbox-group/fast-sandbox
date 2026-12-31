@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -19,6 +20,7 @@ import (
 type dataPlaneWorker struct {
 	metadata *SandboxMetadata
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 const (
@@ -80,7 +82,7 @@ func (m *SandboxManager) initializeInfraInstance(ctx context.Context, metadata *
 func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *SandboxMetadata, started time.Time) { //nolint:gocognit // pre-existing worker lifecycle; refactor tracked separately
 	sandboxUID := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
-	if !m.runtimeWorkAllowedLocked(metadata) ||
+	if m.closing || !m.runtimeWorkAllowedLocked(metadata) ||
 		(!dataPlaneWorkPending(metadata.Phase) && !(metadata.Phase == sandboxStateRunning && m.infraManager != nil)) {
 		m.mu.Unlock()
 		return
@@ -97,11 +99,13 @@ func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *
 	steadyCtx, cancel := context.WithCancel(observability.DetachRequest(observability.WithIdentity(ctx, runtimeIdentity(metadata.Config.Identity))))
 	requestDone := ctx.Done()
 	ctx = observability.InheritTrace(steadyCtx, ctx)
-	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel}
+	done := make(chan struct{})
+	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel, done: done}
 	m.mu.Unlock()
 
 	go func() {
 		defer func() {
+			defer close(done)
 			cancel()
 			m.mu.Lock()
 			if worker, found := m.dataPlaneWorkers[sandboxUID]; found && worker.metadata == metadata {
@@ -163,9 +167,18 @@ func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *
 // false means that the data plane was degraded and the caller must reconcile
 // Infra readiness and route publication again.
 func (m *SandboxManager) monitorDataPlaneHealth(ctx context.Context, metadata *SandboxMetadata) bool {
-	if m.infraManager == nil || len(metadata.InfraServices) == 0 {
+	if m.infraManager == nil {
 		return true
 	}
+	m.mu.RLock()
+	services := slices.Clone(metadata.InfraServices)
+	privateIP := metadata.Allocation.Network.IP
+	identity := metadata.Config.Identity
+	m.mu.RUnlock()
+	if len(services) == 0 {
+		return true
+	}
+	needsSandboxIP := anyServiceNeedsSandboxIP(services)
 	timer := time.NewTimer(dataPlaneHealthPeriod)
 	defer timer.Stop()
 	for {
@@ -175,23 +188,82 @@ func (m *SandboxManager) monitorDataPlaneHealth(ctx context.Context, metadata *S
 		case <-timer.C:
 		}
 
-		probeContext, cancel := context.WithTimeout(ctx, dataPlaneHealthTimeout)
-		err := m.initializeInfraInstance(probeContext, metadata)
-		cancel()
+		m.mu.RLock()
+		stillRunning := m.runtimeWorkAllowedLocked(metadata) && metadata.Phase == sandboxStateRunning
+		m.mu.RUnlock()
+		if !stillRunning {
+			return true
+		}
+
+		diagnostics, err := m.runSteadyDataPlaneHealthProbe(ctx, identity, services, &privateIP, needsSandboxIP)
 		if err != nil {
-			m.markDataPlaneUnhealthy(metadata, err)
+			if ctx.Err() != nil {
+				return true
+			}
+			m.markDataPlaneUnhealthyWithDiagnostics(metadata, diagnostics, fmt.Errorf("%w: %w", ErrInfraUnavailable, err))
 			return false
 		}
 		timer.Reset(dataPlaneHealthPeriod)
 	}
 }
 
-func (m *SandboxManager) markDataPlaneUnhealthy(metadata *SandboxMetadata, healthErr error) {
+func anyServiceNeedsSandboxIP(services []fastletinfra.ServiceEndpoint) bool {
+	for _, service := range services {
+		if !service.HostProcess {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *SandboxManager) runSteadyDataPlaneHealthProbe(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	services []fastletinfra.ServiceEndpoint,
+	privateIP *string,
+	needsSandboxIP bool,
+) ([]fastletinfra.ComponentDiagnostic, error) {
+	probeContext, cancel := context.WithTimeout(ctx, dataPlaneHealthTimeout)
+	defer cancel()
+	targetIP := *privateIP
+	if needsSandboxIP && targetIP == "" {
+		resolvedIP, err := m.resolveSteadyProbeDirectIP(probeContext, identity)
+		if err != nil {
+			return nil, err
+		}
+		targetIP = resolvedIP
+		*privateIP = resolvedIP
+	}
+	return m.infraManager.ProbeServices(probeContext, services, targetIP)
+}
+
+func (m *SandboxManager) resolveSteadyProbeDirectIP(ctx context.Context, identity fastletapi.SandboxIdentity) (string, error) {
+	if m.caps.Access == nil {
+		return "", errors.New("runtime did not provide an Infra access descriptor")
+	}
+	access, err := m.caps.Access.GetAccessDescriptor(ctx, identity)
+	if err != nil {
+		return "", err
+	}
+	if access.Kind != dataplane.AccessKindDirectIP {
+		return "", fmt.Errorf("unsupported Infra access kind %q", access.Kind)
+	}
+	return access.Address, nil
+}
+
+func (m *SandboxManager) markDataPlaneUnhealthyWithDiagnostics(
+	metadata *SandboxMetadata,
+	diagnostics []fastletinfra.ComponentDiagnostic,
+	healthErr error,
+) {
 	sandboxUID := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	if !m.runtimeWorkAllowedLocked(metadata) || metadata.Phase != sandboxStateRunning {
 		m.mu.Unlock()
 		return
+	}
+	if len(diagnostics) > 0 {
+		metadata.InfraDiagnostics = append(metadata.InfraDiagnostics[:0], diagnostics...)
 	}
 	metadata.Phase = sandboxStateInfraUnavailable
 	m.recordDiagnosticLocked(
@@ -258,7 +330,7 @@ func (m *SandboxManager) reconcileDataPlaneOnce(ctx context.Context, metadata *S
 	case sandboxStateActionPending, sandboxStateActionUnavailable:
 		m.mu.Unlock()
 		return true, nil
-	case sandboxStateTerminating, sandboxStateDeleting, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
+	case sandboxStateTerminating, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
 		m.mu.Unlock()
 		return true, ctx.Err()
 	case sandboxStateInitializingInfra, sandboxStatePublishingRoute:

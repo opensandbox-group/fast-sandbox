@@ -62,7 +62,7 @@ func syncGuestClockForVM(ctx context.Context, sandboxID string, pid int, guestCo
 			"sandboxID", sandboxID, "err", err)
 		return err
 	}
-	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: "capabilities"})
+	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
 	if err != nil {
 		klog.InfoS("guest clock sync skipped; guest control did not answer",
 			"sandboxID", sandboxID, "err", err)

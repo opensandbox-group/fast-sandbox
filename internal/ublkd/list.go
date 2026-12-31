@@ -191,6 +191,16 @@ func PingSocketOnce(ctx context.Context, socket string) (PingInfo, error) {
 	return Ping(ctx, client)
 }
 
+func pingDialRetryBudget(ctx context.Context) time.Duration {
+	budget := DefaultDialRetryBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < budget {
+			budget = remaining
+		}
+	}
+	return budget
+}
+
 func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
@@ -200,10 +210,7 @@ func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-	budget := DefaultDialRetryBudget
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = time.Until(deadline)
-	}
+	budget := pingDialRetryBudget(ctx)
 	var info PingInfo
 	err := RetryDial(ctx, budget, func() error {
 		var callErr error

@@ -11,6 +11,7 @@ of each upstream runtime.
 | `kata-clh` | containerd/Kata | slot netns to guest NIC | guest-visible artifact mapping | Yes | Validated |
 | `kata-fc` | containerd/Kata | slot netns to guest NIC | guest-visible artifact mapping | Yes | Validated; block snapshotter required |
 | `kata-dragonball` | containerd/Kata Rust | slot netns to guest NIC | guest-visible artifact mapping | Yes | Validated; compatibility binding required |
+| `firecracker` | DirectVM / Firecracker (+ jailer) | slot netns + TAP to guest NIC | host-side guest copy (`RootfsOnly`/cold boot) or template-baked / `host-process` | No (`scripts/integration-env.sh`) | Validated; native S3 (XFS reflink) and OverlayBD OCI (`ublk`) templates, pause/resume, snapshots, and `spec.volumes` |
 
 ## Validation meaning
 
@@ -50,4 +51,6 @@ compatibility configuration. The validation covers runtime creation, resource
 limits, private networking, proxy access, Fastlet restart recovery, and
 idempotent cleanup under nested KVM.
 
-See [Secure runtimes](../guides/secure-runtimes.md).
+`firecracker` runs directly through Fastlet's `DirectVM` engine (`firecracker` + `jailer`, without containerd), restoring microVMs from `SandboxTemplate` or `SandboxSnapshot` artifacts (`Full` snapshot restore or `RootfsOnly` cold boot) stored either in S3-compatible object storage (`native` format on XFS reflink) or in an OCI registry (`overlaybd` format via `overlaybd-ublkd`).
+
+See [Secure runtimes](../guides/secure-runtimes.md) and [Firecracker integration environment](../guides/firecracker-integration-env.md).

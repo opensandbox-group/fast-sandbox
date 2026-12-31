@@ -264,7 +264,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			})
 			require.NoError(t, e)
 			defer func() { _ = restarted.Close() }()
-			_, e = restarted.Backend.Runtime.Recover(ctx, nil)
+			_, e = restarted.Backend.Runtime.Recover(ctx)
 			require.NoError(t, e)
 			journal, e = loadCaptureJournal(filepath.Join(directory, "rootfs-capture"))
 			require.NoError(t, e)

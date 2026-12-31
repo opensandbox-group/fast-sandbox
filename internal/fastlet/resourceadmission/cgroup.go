@@ -207,24 +207,34 @@ func readNodeAvailableRatio(path string) (float64, bool, error) {
 		return 0, false, err
 	}
 	defer file.Close()
-	values := make(map[string]uint64)
+	var (
+		total, available           uint64
+		totalFound, availableFound bool
+	)
 	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
+	for scanner.Scan() && (!totalFound || !availableFound) {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) < 2 {
 			continue
 		}
-		value, parseErr := strconv.ParseUint(fields[1], 10, 64)
-		if parseErr != nil {
-			return 0, false, parseErr
+		switch fields[0] {
+		case "MemTotal:":
+			value, parseErr := strconv.ParseUint(fields[1], 10, 64)
+			if parseErr != nil {
+				return 0, false, parseErr
+			}
+			total, totalFound = value, true
+		case "MemAvailable:":
+			value, parseErr := strconv.ParseUint(fields[1], 10, 64)
+			if parseErr != nil {
+				return 0, false, parseErr
+			}
+			available, availableFound = value, true
 		}
-		values[fields[0]] = value
 	}
 	if err := scanner.Err(); err != nil {
 		return 0, false, err
 	}
-	total, totalFound := values["MemTotal:"]
-	available, availableFound := values["MemAvailable:"]
 	if !totalFound || total == 0 || !availableFound {
 		return 0, false, nil
 	}

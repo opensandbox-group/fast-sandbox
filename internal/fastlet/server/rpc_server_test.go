@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/fastletauth"
 	"fast-sandbox/internal/fastletauth/fastletauthtest"
+	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -76,7 +78,7 @@ func (r *serverRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandb
 	}
 	return result, nil
 }
-func (r *serverRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r *serverRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	return r.ListSandboxes(ctx)
 }
 func (r *serverRuntime) ListImages(context.Context) ([]string, error) {
@@ -676,4 +678,94 @@ func TestFastletServerServePreCanceledContextClosesListener(t *testing.T) {
 	_, acceptErr := listener.Accept()
 	require.Error(t, acceptErr, "listener must be closed when Serve is called with a canceled context")
 	require.True(t, errors.Is(acceptErr, net.ErrClosed))
+}
+
+type fakeNodeVolumeReconciler struct {
+	mu   sync.Mutex
+	reqs []nodecleanup.ReconcileVolumeRequest
+	err  error
+}
+
+func (f *fakeNodeVolumeReconciler) ReconcileVolume(_ context.Context, req nodecleanup.ReconcileVolumeRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = append(f.reqs, req)
+	return f.err
+}
+
+func TestFastletServerReconcileVolumeAndCapability(t *testing.T) {
+	manager := newServerManager(t, newServerRuntime(), false)
+
+	t.Run("disabled by default omits capability and returns unsupported", func(t *testing.T) {
+		srv := NewFastletServer(":0", manager)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+
+		addr := ts.Listener.Addr().(*net.TCPAddr)
+		client := fastletapi.NewFastletClient(addr.Port)
+
+		hb, err := client.Heartbeat(context.Background(), addr.IP.String(), nil)
+		require.NoError(t, err)
+		require.NotContains(t, hb.Capabilities, fastletapi.CapabilityVolumeReconcile)
+
+		_, err = client.ReconcileVolume(context.Background(), addr.IP.String(), &fastletapi.ReconcileVolumeRequest{
+			Namespace: "tenant-a",
+			ClaimName: "vol-1",
+		})
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorVolumeReconcileUnsupported, failure.Code)
+	})
+
+	t.Run("configured reconciler advertises capability and forwards requests", func(t *testing.T) {
+		rec := &fakeNodeVolumeReconciler{}
+		srv := NewFastletServer(":0", manager)
+		srv.SetVolumeReconciler(rec)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+
+		addr := ts.Listener.Addr().(*net.TCPAddr)
+		client := fastletapi.NewFastletClient(addr.Port)
+
+		hb, err := client.Heartbeat(context.Background(), addr.IP.String(), nil)
+		require.NoError(t, err)
+		require.Contains(t, hb.Capabilities, fastletapi.CapabilityVolumeReconcile)
+
+		resp, err := client.ReconcileVolume(context.Background(), addr.IP.String(), &fastletapi.ReconcileVolumeRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "vol-1",
+			ExpectedSandboxUID: "uid-paused",
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Reconciled)
+		require.Equal(t, []nodecleanup.ReconcileVolumeRequest{{
+			Namespace:          "tenant-a",
+			ClaimName:          "vol-1",
+			ExpectedSandboxUID: "uid-paused",
+		}}, rec.reqs)
+
+		// Underlying janitor error maps to retryable ErrorRuntimeUnavailable.
+		rec.err = errors.New("janitor socket busy")
+		_, err = client.ReconcileVolume(context.Background(), addr.IP.String(), &fastletapi.ReconcileVolumeRequest{
+			Namespace: "tenant-a",
+			ClaimName: "vol-1",
+		})
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, failure.Code)
+	})
+}
+
+func TestDecodePostRejectsOversizedRequestBody(t *testing.T) {
+	manager := newServerManager(t, newServerRuntime(), false)
+	handler := NewFastletServer(":0", manager).Handler()
+	withinRelayBudget := `{"requestId":"` + strings.Repeat("x", 5<<20) + `"}`
+	okRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(okRecorder, httptest.NewRequest(http.MethodPost, "/api/v2/fastlet/create", strings.NewReader(withinRelayBudget)))
+	require.NotEqual(t, http.StatusRequestEntityTooLarge, okRecorder.Code, "5 MiB JSON body (e.g. base64-encoded ~3.7 MiB payload) must fit within control limit")
+
+	oversized := `{"requestId":"` + strings.Repeat("x", (8<<20)+1024) + `"}`
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v2/fastlet/create", strings.NewReader(oversized)))
+	require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
 }

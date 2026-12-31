@@ -74,18 +74,6 @@ func (a *backendPublishAgent) PublishImage(_ context.Context, _, kind, key, dir 
 	}, nil
 }
 
-type recordingCmdRunner struct {
-	mu       sync.Mutex
-	commands [][]string
-}
-
-func (r *recordingCmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.commands = append(r.commands, append([]string{name}, args...))
-	return nil, nil
-}
-
 func testFirecrackerProfile(stateRoot, vmmDir string) runtimecatalog.RuntimeProfile {
 	return runtimecatalog.RuntimeProfile{
 		Name:            apiv1alpha2.RuntimeFirecracker,
@@ -319,10 +307,8 @@ func TestFirecrackerBackendAdapters(t *testing.T) {
 	})
 
 	t.Run("guest_infra_adapter_delivers_offline_and_preserves_restore_guest_copy", func(t *testing.T) {
-		runner := &recordingCmdRunner{}
-		deliverer := NewGuestInfraDeliverer(runner)
-		deliverer.ensureLoopDevices = func() error { return nil }
-		deliverer.mkTempDir = func() (string, error) { return t.TempDir(), nil }
+		runner := &infraRunner{}
+		deliverer, _, mountpoint := newTestDeliverer(t, runner)
 		adapter := &guestInfraAdapter{deliverer: deliverer}
 
 		prepared := fastletinfra.PreparedInstance{
@@ -340,17 +326,8 @@ func TestFirecrackerBackendAdapters(t *testing.T) {
 		require.NoError(t, adapter.DeliverOffline(context.Background(), directvm.VMRef{}, fileDisk, prepared))
 		require.NoError(t, adapter.QualifyRestore(context.Background(), directvm.VMRef{}, directvm.BootParameters{Kind: directvm.BootKindFull}, ociDisk, prepared))
 
-		// First mount uses loop (-o loop) for file disk; restore mount mounts block device directly.
-		require.GreaterOrEqual(t, len(runner.commands), 8)
-		assert.Equal(t, "mount", runner.commands[0][0])
-		assert.Contains(t, runner.commands[0], "-o")
-		var sawBlockMount bool
-		for _, cmd := range runner.commands {
-			if cmd[0] == "mount" && len(cmd) == 3 && cmd[1] == "/dev/ublkb0" {
-				sawBlockMount = true
-			}
-		}
-		assert.True(t, sawBlockMount, "QualifyRestore must execute GuestCopy on Full/Checkpoint restore")
+		assert.Contains(t, runner.commands, "mount "+runner.loopDevice+" "+mountpoint)
+		assert.Contains(t, runner.commands, "mount /dev/ublkb0 "+mountpoint, "QualifyRestore must execute GuestCopy on Full/Checkpoint restore")
 	})
 }
 
@@ -374,6 +351,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	// Seed a native RootfsOnly image into local cache.
 	baseImage := "e2e-app:rootfs"
 	rootfsManifest := testBootManifestDoc(t, true, nil)
+	rootfsManifest["machine"].(map[string]any)["pciEnabled"] = true
 	rootfsManifest["guestControl"] = map[string]any{
 		"protocol":      guestcontrol.Protocol,
 		"transport":     "vsock",
@@ -483,6 +461,12 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, runtimecontract.ObservationRunningVerified, created.Observation.State)
 	assert.Greater(t, created.PID, 0)
+	require.Contains(t, launcher1.lastArgs, "--enable-pci")
+	booted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id1.SandboxUID))
+	require.NoError(t, err)
+	require.True(t, booted.BootPCIEnabled)
+	require.NotNil(t, booted.BootMachine)
+	require.Equal(t, booted.BootPCIEnabled, booted.BootMachine.PCIEnabled)
 
 	// 2. InspectSandbox confirms verified running.
 	inspected, err := rt.InspectSandbox(ctx, id1)
@@ -556,6 +540,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, runtimecontract.ObservationRunningVerified, resumed.Observation.State)
+	require.Contains(t, launcher1.lastArgs, "--enable-pci")
 
 	// 7. Seed a legacy meta.json (no Direct envelope) for a second running VM,
 	// then simulate a same-Pod Fastlet restart and run Recover.
@@ -599,9 +584,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	restarted := openTestBackend(t, launcher2, func(int) error { return syscall.ESRCH })
 	t.Cleanup(func() { require.NoError(t, restarted.Close()) })
 
-	recovered, err := restarted.Backend.Runtime.Recover(ctx, func(context.Context, *runtimecontract.Sandbox) error {
-		return nil
-	})
+	recovered, err := restarted.Backend.Runtime.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 2)
 
@@ -758,6 +741,8 @@ func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T)
 	// Persisted meta.json must carry Host B's BootCompatibility.
 	persisted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id.SandboxUID))
 	require.NoError(t, err)
+	assert.NotContains(t, launcher.lastArgs, "--enable-pci")
+	assert.False(t, persisted.BootPCIEnabled)
 	require.NotNil(t, persisted.BootCompatibility)
 	assert.Equal(t, "AuthenticAMD", persisted.BootCompatibility.Vendor)
 	assert.Equal(t, "AMD Runtime Host B", persisted.BootCompatibility.CPUModelName)
@@ -871,7 +856,9 @@ func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
 		require.ErrorContains(t, err, "atomic runtime placement probe")
 		assert.Equal(t, 1, runner.calls)
 		assert.Equal(t, "/bin/true", runner.lastName)
-		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		assert.Equal(t, cgMgr.PodFilesystemPath(), filepath.Dir(runner.lastCgroup),
+			"probe must run as a sibling of fast-sandbox so saturated sandbox PIDs cannot block restart recovery")
+		entries, readErr := os.ReadDir(cgMgr.PodFilesystemPath())
 		require.NoError(t, readErr)
 		for _, entry := range entries {
 			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "failed probe must clean up temporary leaf cgroup")
@@ -898,8 +885,9 @@ func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
 
 		assert.Equal(t, 1, runner.calls)
 		assert.Equal(t, "/bin/true", runner.lastName)
+		assert.Equal(t, cgMgr.PodFilesystemPath(), filepath.Dir(runner.lastCgroup))
 		assert.True(t, strings.HasPrefix(filepath.Base(runner.lastCgroup), ".launch-probe-"))
-		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		entries, readErr := os.ReadDir(cgMgr.PodFilesystemPath())
 		require.NoError(t, readErr)
 		for _, entry := range entries {
 			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "probe must remove temporary leaf cgroup")
@@ -1497,7 +1485,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		require.NoError(t, stErr)
 		require.NotNil(t, stA.Direct)
 		assert.Equal(t, "ckpt-oci-kp-a", stA.Direct.PausedForCheckpoint)
-		_, recErr := rt.Recover(ctx, nil)
+		_, recErr := rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmPaused, srvA.currentState(), "same-Pod startup recovery must preserve intentional checkpoint pause")
 
@@ -1505,7 +1493,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		// between captureAndStage commit and RecordPublishing persistence),
 		// Recover must resume the source VM and clear the stale marker.
 		require.NoError(t, caps.Snapshots.DeleteSnapshot(ctx, "snap-oci-kp-a"))
-		_, recErr = rt.Recover(ctx, nil)
+		_, recErr = rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmRunning, srvA.currentState(), "restart without a checkpoint recovery handle must resume the paused source VM")
 		stA, stErr = loadState(filepath.Join(stateRoot, sandboxStateDir, idA.SandboxUID))
@@ -1632,7 +1620,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		assert.Equal(t, vmPaused, srv.currentState(), "source VM must stay paused after OnPublishing to prevent split-brain")
 
 		// Same-Pod recovery must keep the source VM paused while the failed handle exists.
-		_, recErr := rt.Recover(ctx, nil)
+		_, recErr := rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmPaused, srv.currentState(), "same-Pod restart must keep paused source VM fenced while failed handle exists")
 

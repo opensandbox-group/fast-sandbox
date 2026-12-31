@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,20 +12,38 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
 )
+
+func stubFakeMountBarriers(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		return
+	}
+	prevSync := syncFilesystemChecked
+	prevWait := waitDeviceReleased
+	syncFilesystemChecked = func(string) error { return nil }
+	waitDeviceReleased = func(context.Context, string) error { return nil }
+	t.Cleanup(func() {
+		syncFilesystemChecked = prevSync
+		waitDeviceReleased = prevWait
+	})
+}
 
 func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool) error {
 	return packCapturedBundleWithInputs(ctx, bundle, outputName, maxLayers, squashLayers, rootfsOnly, packInputOverrides{})
@@ -94,6 +113,8 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			require.NoError(t, os.MkdirAll(global.buildWorkDir, 0750))
 			work, err := os.MkdirTemp(global.buildWorkDir, "snapshot_test-")
 			require.NoError(t, err)
+			resolvedWork, err := filepath.EvalSymlinks(work)
+			require.NoError(t, err)
 			config := filepath.Join(work, snapfilesConfigName)
 			require.NoError(t, os.WriteFile(config, []byte("backing-files"), 0600))
 			marker := filepath.Join(bundle, packActiveMarker)
@@ -115,7 +136,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			}
 			unmounted := false
 			err = recoverPack(context.Background(), bundle, devices, func(path string) error {
-				require.Equal(t, filepath.Join(work, "mnt-snapfiles"), path)
+				require.Equal(t, filepath.Join(resolvedWork, "mnt-snapfiles"), path)
 				require.FileExists(t, config)
 				require.Empty(t, devices.deleted)
 				unmounted = true
@@ -559,8 +580,7 @@ func TestPackRootfsSquashPreservesBaseLayers(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(layout.blobDir(), 0o750))
 	for _, layer := range chain {
-		// Blob contents are irrelevant to the merge stub, but sizes must
-		// match the descriptors or ensureLocalBlob would try to fetch.
+		// Blob contents are irrelevant to the merge stub, but sizes must match the descriptors.
 		require.NoError(t, os.WriteFile(layout.blobPath(layer.Digest), []byte("data"), 0o640))
 	}
 	upper := squashTestUpper(chain)
@@ -751,7 +771,8 @@ func TestCheckSquashCapacityIncludesRemoteInputsAndMergeOutput(t *testing.T) {
 	_, err = os.Stat(layout.root)
 	require.NoError(t, err)
 	layer := ocispec.Descriptor{Digest: digest.FromString("remote"), Size: int64(1) << 62}
-	require.Error(t, checkSquashCapacity(layout, []ocispec.Descriptor{layer}, 1<<30))
+	_, err = checkSquashCapacity(layout, []ocispec.Descriptor{layer}, 1<<30)
+	require.Error(t, err)
 }
 
 func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
@@ -763,17 +784,23 @@ func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifa
 }
 
 func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
-	previous := squashAvailableBytes
-	t.Cleanup(func() { squashAvailableBytes = previous })
-	layout, _, err := createStagedArtifactLayout(t.TempDir(), "budget")
-	require.NoError(t, err)
+	layout, upper := squashFetchFixture(t)
+	var gets atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	upper.Repository = strings.TrimPrefix(server.URL, "http://") + "/layers"
 	layers := []ocispec.Descriptor{{Digest: digest.FromString("base"), Size: 10}, {Digest: digest.FromString("remote"), Size: 10}, {Digest: digest.FromString("local"), Size: 10}}
 	require.NoError(t, os.WriteFile(layout.blobPath(layers[2].Digest), []byte("0123456789"), 0600))
-	upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 30, BaseLayers: 1}
-	var free int64 = 3 << 30
+	upper.VirtualSizeBytes = 1 << 30
+	free := int64(2*(1<<30+1<<27) + 64<<20 + 10)
 	squashAvailableBytes = func(string) (int64, error) { return free, nil }
-	require.NoError(t, checkSquashCapacity(layout, layers[1:], upper.VirtualSizeBytes))
-	free = 2 << 30 // tiny compressed inputs do not imply a tiny merge workspace
+	missing, err := checkSquashCapacity(layout, append(layers[1:], layers[1]), upper.VirtualSizeBytes)
+	require.NoError(t, err)
+	require.Equal(t, []squashInput{{desc: layers[1]}}, missing)
+	free--
 	called := false
 	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2, "rootfs")
 	require.ErrorContains(t, err, "insufficient space")
@@ -781,43 +808,145 @@ func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
 	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2)
 	require.NoError(t, err)
 	require.Equal(t, layers, got)
-	require.Error(t, checkSquashCapacity(layout, layers, math.MaxInt64))
+	require.Zero(t, gets.Load())
+	_, err = checkSquashCapacity(layout, layers, math.MaxInt64)
+	require.Error(t, err)
+}
+
+func squashFetchFixture(t *testing.T) (artifactLayout, *ocitemplate.RootfsUpper) {
+	t.Helper()
+	previous, previousSpace, previousClient := global, squashAvailableBytes, retry.DefaultClient
+	t.Cleanup(func() { global, squashAvailableBytes, retry.DefaultClient = previous, previousSpace, previousClient })
+	squashAvailableBytes = func(string) (int64, error) { return math.MaxInt64, nil }
+	dir := t.TempDir()
+	global.plainHTTP = true
+	global.credFile = filepath.Join(dir, "cred.json")
+	require.NoError(t, os.WriteFile(global.credFile, []byte(`{"auths":{}}`), 0600))
+	global.blobCacheDir = filepath.Join(dir, "cache")
+	global.blobCacheMaxBytes = 1 << 20
+	global.overlaybdServiceConfig = filepath.Join(dir, "service.json")
+	layout, _, err := createStagedArtifactLayout(dir, "squash")
+	require.NoError(t, err)
+	return layout, &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: "registry.example/layers"}
+}
+
+func squashTestLayer(payload string) ocispec.Descriptor {
+	return ocispec.Descriptor{Digest: digest.FromString(payload), Size: int64(len(payload)), MediaType: ocitemplate.OverlayBDLayerMediaType}
+}
+
+func TestSquashDownloadsUniqueBlobsAndMergesInChainOrder(t *testing.T) {
+	layout, upper := squashFetchFixture(t)
+	dir := t.TempDir()
+	squashTestStubs(t, dir)
+	global.overlaybdMerge = filepath.Join(dir, "overlaybd-merge")
+	base, first, second, third := squashTestLayer("base"), squashTestLayer("first"), squashTestLayer("second"), squashTestLayer("third")
+	chain := []ocispec.Descriptor{base, first, second, first, third}
+	firstStarted := make(chan struct{})
+	thirdStarted := make(chan struct{})
+	var firstGets, secondGets, thirdGets, active, peak atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inFlight := active.Add(1)
+		defer active.Add(-1)
+		for previous := peak.Load(); inFlight > previous && !peak.CompareAndSwap(previous, inFlight); previous = peak.Load() {
+		}
+		var payload string
+		switch filepath.Base(r.URL.Path) {
+		case first.Digest.String():
+			if firstGets.Add(1) == 1 {
+				close(firstStarted)
+			}
+			select {
+			case <-thirdStarted:
+			case <-r.Context().Done():
+				return
+			}
+			payload = "first"
+		case second.Digest.String():
+			secondGets.Add(1)
+			select {
+			case <-firstStarted:
+			case <-r.Context().Done():
+				return
+			}
+			payload = "second"
+		case third.Digest.String():
+			if thirdGets.Add(1) == 1 {
+				close(thirdStarted)
+			}
+			payload = "third"
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, payload)
+	}))
+	t.Cleanup(server.Close)
+	upper.Repository = strings.TrimPrefix(server.URL, "http://") + "/layers"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var credentialCalls int
+	resolve := func() (ocitemplate.CredentialFunc, error) { credentialCalls++; return nil, nil }
+	got, err := squashOnce(ctx, layout, chain, upper, resolve, 4, "rootfs")
+	require.NoError(t, err)
+	require.Equal(t, 1, credentialCalls)
+	require.Equal(t, int32(1), firstGets.Load())
+	require.Equal(t, int32(1), secondGets.Load())
+	require.Equal(t, int32(1), thirdGets.Load())
+	require.Equal(t, int32(squashFetchWorkers), peak.Load())
+	require.Len(t, got, 2)
+	require.Equal(t, base, got[0])
+	merged, err := os.ReadFile(layout.blobPath(got[1].Digest))
+	require.NoError(t, err)
+	require.Equal(t, "firstsecondfirstthird", string(merged))
+
+	conflict := first
+	conflict.Size++
+	_, err = squashOnce(ctx, layout, []ocispec.Descriptor{base, first, conflict}, upper, resolve, 2, "rootfs")
+	require.ErrorContains(t, err, "conflicting sizes")
+	require.Equal(t, 1, credentialCalls)
+	require.Equal(t, int32(1), firstGets.Load())
 }
 
 func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
-	for _, failure := range []string{"fetch", "merge"} {
+	for _, failure := range []string{"fetch", "corrupt", "oversize", "merge"} {
 		t.Run(failure, func(t *testing.T) {
-			previous, previousSpace := global, squashAvailableBytes
-			t.Cleanup(func() { global = previous; squashAvailableBytes = previousSpace })
-			squashAvailableBytes = func(string) (int64, error) { return math.MaxInt64, nil }
-			global.plainHTTP = true
-			global.overlaybdMerge = "/missing/merge"
-			global.overlaybdServiceConfig = filepath.Join(t.TempDir(), "service.json")
-			layout, _, err := createStagedArtifactLayout(t.TempDir(), "cleanup")
-			require.NoError(t, err)
-			payload := []byte("downloaded")
-			remote := ocispec.Descriptor{Digest: digest.FromBytes(payload), Size: int64(len(payload)), MediaType: ocitemplate.OverlayBDLayerMediaType}
-			local := ocispec.Descriptor{Digest: digest.FromString("existing"), Size: 4}
+			layout, upper := squashFetchFixture(t)
+			global.overlaybdMerge = filepath.Join(t.TempDir(), "missing-merge")
+			const payload = "downloaded"
+			remote, local := squashTestLayer(payload), squashTestLayer("keep")
 			require.NoError(t, os.WriteFile(layout.blobPath(local.Digest), []byte("keep"), 0600))
 			var fetched atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, remote.Digest.String()) {
-					fetched.Add(1)
-					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-					_, _ = w.Write(payload)
+				if !strings.HasSuffix(r.URL.Path, remote.Digest.String()) {
+					http.NotFound(w, r)
 					return
 				}
-				http.NotFound(w, r)
+				fetched.Add(1)
+				switch failure {
+				case "fetch":
+					http.NotFound(w, r)
+				case "corrupt":
+					_, _ = io.WriteString(w, strings.Repeat("x", len(payload)))
+				case "oversize":
+					w.(http.Flusher).Flush() // An unknown Content-Length exercises pack's bounded copy.
+					_, _ = io.WriteString(w, payload+"extra")
+				default:
+					_, _ = io.WriteString(w, payload)
+				}
 			}))
-			defer server.Close()
-			layers := []ocispec.Descriptor{{Digest: digest.FromString("base"), Size: 4}, local, remote}
-			if failure == "fetch" {
-				layers = append(layers, ocispec.Descriptor{Digest: digest.FromString("missing"), Size: 4})
+			t.Cleanup(server.Close)
+			layers := []ocispec.Descriptor{squashTestLayer("base"), local, remote}
+			upper.Repository = strings.TrimPrefix(server.URL, "http://") + "/layers"
+			_, err := squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, 2, "rootfs")
+			if failure == "corrupt" || failure == "oversize" {
+				require.ErrorContains(t, err, "digest or size mismatch")
+			} else {
+				require.Error(t, err)
 			}
-			upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(server.URL, "http://") + "/layers"}
-			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1, "rootfs")
-			require.Error(t, err)
-			require.Positive(t, fetched.Load())
+			got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2)
+			require.NoError(t, err)
+			require.Equal(t, layers, got)
+			require.Equal(t, int32(2), fetched.Load())
 			require.NoFileExists(t, layout.blobPath(remote.Digest))
 			content, err := os.ReadFile(layout.blobPath(local.Digest))
 			require.NoError(t, err)
@@ -827,6 +956,107 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 			require.Len(t, files, 1)
 		})
 	}
+}
+
+func TestSquashCleanupFailureBlocksFallback(t *testing.T) {
+	layout, upper := squashFetchFixture(t)
+	global.overlaybdMerge = filepath.Join(t.TempDir(), "overlaybd-merge")
+	require.NoError(t, os.WriteFile(global.overlaybdMerge, []byte("#!/bin/sh\nmkdir \"$2\" && touch \"$2/retained\"\nexit 1\n"), 0700))
+	chain := []ocispec.Descriptor{squashTestLayer("base"), squashTestLayer("first"), squashTestLayer("second")}
+	for _, payload := range []string{"first", "second"} {
+		require.NoError(t, os.WriteFile(layout.blobPath(digest.FromString(payload)), []byte(payload), 0600))
+	}
+	got, err := squashRootfsTail(t.Context(), layout, chain, upper, 3, 2)
+	require.ErrorIs(t, err, errSquashCleanup)
+	require.Nil(t, got)
+}
+
+type squashBlockedBody struct {
+	ctx     context.Context
+	reading chan struct{}
+	closing chan struct{}
+	release chan struct{}
+	sent    bool
+}
+
+func (b *squashBlockedBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, "x"), nil
+	}
+	close(b.reading)
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *squashBlockedBody) Close() error {
+	close(b.closing)
+	<-b.release
+	return nil
+}
+
+func TestSquashWaitsForCanceledDownloadsBeforeCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		layout, upper := squashFetchFixture(t)
+		local, cached := squashTestLayer("existing"), squashTestLayer("cached")
+		done, pending, failed, queued := squashTestLayer("downloaded"), squashTestLayer("pending"), squashTestLayer("failed"), squashTestLayer("queued")
+		chain := []ocispec.Descriptor{squashTestLayer("base"), local, cached, done, pending, failed, queued}
+		require.NoError(t, os.WriteFile(layout.blobPath(local.Digest), []byte("existing"), 0600))
+		cachePath := blobCachePath(cached.Digest)
+		require.NoError(t, os.MkdirAll(filepath.Dir(cachePath), 0700))
+		require.NoError(t, os.WriteFile(cachePath, []byte("cached"), 0600))
+		body := &squashBlockedBody{reading: make(chan struct{}), closing: make(chan struct{}), release: make(chan struct{})}
+		failure := errors.New("injected blob GET failure")
+		retry.DefaultClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r}
+			switch filepath.Base(r.URL.Path) {
+			case done.Digest.String():
+				response.ContentLength, response.Body = done.Size, io.NopCloser(bytes.NewBufferString("downloaded"))
+			case pending.Digest.String():
+				body.ctx = r.Context()
+				response.ContentLength, response.Body = pending.Size, body
+			case failed.Digest.String():
+				<-body.reading
+				return nil, failure
+			default:
+				t.Errorf("unexpected GET %s", r.URL.Path)
+				return nil, errors.New("unexpected request")
+			}
+			return response, nil
+		})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() {
+			_, err := squashOnce(ctx, layout, chain, upper, packCredentials, len(chain)-1, "rootfs")
+			finished <- err
+		}()
+		synctest.Wait()
+		defer func() {
+			close(body.release)
+			synctest.Wait()
+			require.ErrorIs(t, <-finished, failure)
+			files, err := os.ReadDir(layout.blobDir())
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			require.Equal(t, local.Digest.Encoded(), files[0].Name())
+			content, err := os.ReadFile(cachePath)
+			require.NoError(t, err)
+			require.Equal(t, "cached", string(content))
+		}()
+		select {
+		case <-body.closing:
+		default:
+			t.Error("in-flight response was not canceled after the first GET failure")
+			cancel()
+		}
+		require.Empty(t, finished, "squash returned before the canceled worker closed the response")
+		require.FileExists(t, layout.blobPath(done.Digest))
+		require.FileExists(t, layout.blobPath(cached.Digest))
+		tempFiles, err := filepath.Glob(filepath.Join(layout.blobDir(), ".fetch-*.tmp"))
+		require.NoError(t, err)
+		require.Len(t, tempFiles, 1)
+	})
 }
 
 func TestPackCommandRejectsSpillOverridesWithRootfsOnly(t *testing.T) {
@@ -935,12 +1165,12 @@ case "$out" in
   *rootfs.zfile)
     : > %q
     i=0
-    while [ "$i" -lt 100 ]; do
+    while [ "$i" -lt 200 ]; do
       if [ -f %q ]; then
         : > %q
         break
       fi
-      sleep 0.01
+      sleep 0.05
       i=$((i + 1))
     done
     printf 'rootfs-zfile-payload' > "$out"
@@ -957,6 +1187,7 @@ esac
 
 	snapBacking := filepath.Join(root, "snap-fs")
 	require.NoError(t, os.MkdirAll(snapBacking, 0o750))
+	stubFakeMountBarriers(t)
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
@@ -1048,6 +1279,7 @@ printf 'merged-snapfiles-layer' > "$2"
 
 	parentBacking := filepath.Join(root, "parent-snap-fs")
 	require.NoError(t, os.MkdirAll(parentBacking, 0o750))
+	stubFakeMountBarriers(t)
 	writePackSnapshotFiles(t, filepath.Join(parentBacking, inDiskVMState), filepath.Join(parentBacking, inDiskMemfile), "old-vmstate", "old-mem")
 	require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskManifest), []byte("{}"), 0o600))
 
@@ -1122,6 +1354,42 @@ func TestSnapfilesMkfsAndMountOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"-t", "ext4", "-o", "rw,noatime,barrier=0,nodev,nosuid", "/dev/ublkb9", mnt},
 		strings.Split(strings.TrimSpace(string(rawMount)), "\n"))
+}
+
+func TestMountReadOnlyReportsUnrecoveredJournal(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mnt := filepath.Join(dir, "mnt")
+	stub := func(name, script string) {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o755))
+	}
+	features := func(list string) string {
+		return "echo 'dumpe2fs 1.47.0' >&2\nprintf 'Filesystem volume name:   <none>\\nFilesystem features:      " + list + "\\nBlock size:               4096\\n'\n"
+	}
+	mountFails := "echo \"mount: $6: cannot mount $5 read-only.\" >&2\nexit 32\n"
+
+	stub("mount", mountFails)
+	stub("dumpe2fs", features("has_journal ext_attr needs_recovery extent"))
+	err := mountReadOnly("/dev/ublkb5", mnt)
+	require.ErrorIs(t, err, errSnapfilesNeedsRecovery)
+	require.ErrorContains(t, err, "re-create the checkpoint or rebuild the template")
+	require.ErrorContains(t, err, "cannot mount /dev/ublkb5 read-only")
+
+	stub("dumpe2fs", features("has_journal ext_attr extent"))
+	err = mountReadOnly("/dev/ublkb5", mnt)
+	require.ErrorContains(t, err, "exit status 32")
+	require.NotErrorIs(t, err, errSnapfilesNeedsRecovery)
+
+	stub("dumpe2fs", "exit 1\n")
+	require.NotErrorIs(t, mountReadOnly("/dev/ublkb5", mnt), errSnapfilesNeedsRecovery)
+
+	probed := filepath.Join(dir, "probed")
+	stub("mount", "exit 0\n")
+	stub("dumpe2fs", ": > "+probed+"\n")
+	require.NoError(t, mountReadOnly("/dev/ublkb5", mnt))
+	require.NoFileExists(t, probed, "a successful mount must not probe the superblock")
 }
 
 func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
@@ -1244,16 +1512,12 @@ func TestPackRootfsCommitSealedUsesConfiguredCommitOptions(t *testing.T) {
 	}, strings.Split(strings.TrimSpace(string(raw)), "\n"))
 }
 
-func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, syncFilesystemChecked(dir))
+func TestPackAbortsBeforeSealingOnWritebackError(t *testing.T) {
+	stubFakeMountBarriers(t)
+	orig := syncFilesystemChecked
+	syncFilesystemChecked = func(string) error { return errors.New("injected EIO") }
+	t.Cleanup(func() { syncFilesystemChecked = orig })
 
-	orig := syncfsFD
-	syncfsFD = func(int) error { return errors.New("injected EIO") }
-	t.Cleanup(func() { syncfsFD = orig })
-	require.ErrorContains(t, syncFilesystemChecked(dir), "injected EIO")
-
-	// Verify captureSnapfiles aborts before sealing when syncfs reports a writeback error.
 	root, bundle, _ := setupPackTestEnv(t, "#!/bin/sh\neval \"out=\\${$#}\"\nprintf 'payload' > \"$out\"\n", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
 	})

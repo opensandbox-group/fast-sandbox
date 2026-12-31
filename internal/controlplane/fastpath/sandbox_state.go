@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -109,7 +110,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	pauseCtx, cancelPause := context.WithTimeout(ctx, defaultFastPathPauseTimeout)
 	defer cancelPause()
 
-	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid, lifecycle.PauseOptions{Optimize: request.Optimize})
 	if err != nil {
 		return nil, err
 	}
@@ -1007,6 +1008,16 @@ func (s *Server) executeFastPathResume(
 	if err != nil {
 		return nil, err
 	}
+	if observed.Runtime.State == fastletapi.RuntimeStateFailed && observed.Runtime.CheckpointPreserved {
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume aborted before VM launch"
+		}
+		if rbErr := s.rollbackRejectedResume(ctx, orchestrator, accepted, errors.New(msg)); rbErr != nil {
+			return nil, rbErr
+		}
+		return nil, status.Error(codes.FailedPrecondition, msg)
+	}
 	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, orchestrator, accepted.sandbox, accepted.assignment, observed)
 	if err != nil {
 		return nil, err
@@ -1803,21 +1814,7 @@ func (s *Server) projectFastPathResumeStatus(
 		projectionTarget := resumed.DeepCopy()
 		projectionTarget.Generation = generation
 		orchestration.ProjectObservedStatus(status, projectionTarget, observed)
-		if observed.Runtime.State == fastletapi.RuntimeStateReady {
-			if status.Runtime.Checkpoint != nil &&
-				apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
-				prevPublishing = status.Runtime.Checkpoint.DeepCopy()
-			}
-			status.Runtime.Checkpoint = nil
-			status.Runtime.PauseAttempt = 0
-			status.Runtime.PausedExpireTime = nil
-			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
-				"Resumed", "Sandbox resumed from its checkpoint")
-			return
-		}
-		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
-		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
-			"Resuming", "Sandbox is resuming from its checkpoint")
+		prevPublishing = applyFastPathResumeObservation(status, generation, observed)
 	})
 	if err != nil {
 		if errors.Is(err, errResumeSupersededByPause) {
@@ -1833,6 +1830,51 @@ func (s *Server) projectFastPathResumeStatus(
 		return nil, nil, grpcKubernetesError(err)
 	}
 	return updated, prevPublishing, nil
+}
+
+func applyFastPathResumeObservation(status *apiv1alpha2.SandboxStatus, generation int64, observed *fastletapi.SandboxStatus) *apiv1alpha2.CheckpointStatus {
+	var prevPublishing *apiv1alpha2.CheckpointStatus
+	switch observed.Runtime.State {
+	case fastletapi.RuntimeStateReady:
+		prevPublishing = takePublishingCheckpoint(status)
+		clearResumeCheckpoint(status)
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"Resumed", "Sandbox resumed from its checkpoint")
+	case fastletapi.RuntimeStateFailed:
+		// Preserve RuntimeFailed projected by ProjectObservedStatus and clear
+		// status.Runtime.Checkpoint so CheckpointActive() stays consistent and
+		// any Publishing upload is canceled (pre-launch EnsureSandbox failures
+		// return an RPC error and keep the checkpoint intact for retry).
+		prevPublishing = takePublishingCheckpoint(status)
+		clearResumeCheckpoint(status)
+		msg := strings.TrimSpace(observed.Runtime.Message)
+		if msg == "" {
+			msg = "Sandbox resume from checkpoint failed"
+		}
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"ResumeFailed", msg)
+	default:
+		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"Resuming", "Sandbox is resuming from its checkpoint")
+	}
+	return prevPublishing
+}
+
+func takePublishingCheckpoint(status *apiv1alpha2.SandboxStatus) *apiv1alpha2.CheckpointStatus {
+	if status.Runtime.Checkpoint == nil {
+		return nil
+	}
+	if apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
+		return nil
+	}
+	return status.Runtime.Checkpoint.DeepCopy()
+}
+
+func clearResumeCheckpoint(status *apiv1alpha2.SandboxStatus) {
+	status.Runtime.Checkpoint = nil
+	status.Runtime.PauseAttempt = 0
+	status.Runtime.PausedExpireTime = nil
 }
 
 // cleanupSupersededRestoredRuntime best-effort deletes the newly restored VM
@@ -1971,7 +2013,7 @@ func applyStateTraceAnnotations(ctx context.Context, current *apiv1alpha2.Sandbo
 // optional expected generation and UID. A no-op patch (state already
 // desired) still returns the current object, which makes both RPCs replay
 // safe.
-func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, expectedUID string) (*apiv1alpha2.Sandbox, error) {
+func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, expectedUID string, pauseOpts lifecycle.PauseOptions) (*apiv1alpha2.Sandbox, error) {
 	key := client.ObjectKeyFromObject(sandbox)
 	var updated apiv1alpha2.Sandbox
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -1982,7 +2024,7 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 		if err := checkReferenceUID(&current, expectedUID); err != nil {
 			return err
 		}
-		changed, err := s.applyDesiredStateTransition(&current, state, requestID, expectedGeneration)
+		changed, err := s.applyDesiredStateTransition(&current, state, requestID, expectedGeneration, pauseOpts)
 		if err != nil {
 			return err
 		}
@@ -2009,7 +2051,7 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 	return &updated, nil
 }
 
-func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64) (bool, error) {
+func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, pauseOpts lifecycle.PauseOptions) (bool, error) {
 	if state == apiv1alpha2.SandboxStatePaused {
 		if err := checkPauseExpectedGeneration(current, requestID, expectedGeneration); err != nil {
 			return false, err
@@ -2022,7 +2064,7 @@ func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state
 		if current.Spec.State == apiv1alpha2.SandboxStatePaused && current.Annotations[lifecycle.AnnotationPause] != "" {
 			return false, nil
 		}
-		if _, err := lifecycle.AcceptPause(current, requestID, now, cfg); err != nil {
+		if _, err := lifecycle.AcceptPauseWithOptions(current, requestID, now, cfg, pauseOpts); err != nil {
 			if errors.Is(err, lifecycle.ErrExpired) {
 				return false, status.Error(codes.FailedPrecondition, err.Error())
 			}

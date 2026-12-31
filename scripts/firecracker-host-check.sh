@@ -23,6 +23,7 @@
 # Warned (informational, not blocking):
 #   nested-virtualization  vmx/svm CPU flag (nested VMs cannot run FC without it)
 #   memory-available       MemAvailable >= --min-memory
+#   vm-max-map-count       vm.max_map_count >= 262144 (recommended for File-backed snapshot restore with balloon/FPR)
 #   stateroot-filesystem   XFS/reflink validation skipped when OCI is enabled
 #
 # Exit code: 0 = every hard check passed (node would be labeled ready),
@@ -34,6 +35,7 @@ STATE_ROOT="${FAST_SANDBOX_STATE_ROOT:-/var/lib/fast-sandbox/firecracker}"
 ASSETS_DIR="${FAST_SANDBOX_FC_ASSETS_DIR:-/opt/fast-sandbox/firecracker}"
 MIN_FREE=$((10 << 30))   # 10GiB
 MIN_MEMORY=$((2 << 30))  # 2GiB
+MIN_MAX_MAP_COUNT=262144
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -139,6 +141,20 @@ elif [[ $((MEM_KIB << 10)) -lt "$MIN_MEMORY" ]]; then
 	warn "memory-available" "$((MEM_KIB >> 10)) MiB available (minimum $((MIN_MEMORY >> 20)) MiB)"
 else
 	pass "memory-available" "$((MEM_KIB >> 10)) MiB available (minimum $((MIN_MEMORY >> 20)) MiB)"
+fi
+
+# --- vm-max-map-count (warning) --------------------------------------------------------
+if [[ -r /proc/sys/vm/max_map_count ]]; then
+	MAX_MAP_COUNT="$(tr -d '[:space:]' < /proc/sys/vm/max_map_count 2>/dev/null)"
+	if [[ ! "$MAX_MAP_COUNT" =~ ^[0-9]+$ ]]; then
+		warn "vm-max-map-count" "unparseable /proc/sys/vm/max_map_count ($MAX_MAP_COUNT)"
+	elif [[ "$MAX_MAP_COUNT" -lt "$MIN_MAX_MAP_COUNT" ]]; then
+		warn "vm-max-map-count" "$MAX_MAP_COUNT (recommended >= $MIN_MAX_MAP_COUNT for File-backed snapshot restore with balloon/FPR)"
+	else
+		pass "vm-max-map-count" "$MAX_MAP_COUNT (recommended >= $MIN_MAX_MAP_COUNT)"
+	fi
+else
+	warn "vm-max-map-count" "/proc/sys/vm/max_map_count unavailable"
 fi
 
 # --- stateroot-dirs --------------------------------------------------------------------

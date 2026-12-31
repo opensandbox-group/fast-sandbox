@@ -44,39 +44,50 @@ type PodServiceAccountIdentity struct {
 // ResolvePodServiceAccountIdentity reads the in-pod ServiceAccount identity:
 // namespace from the projected namespace file, name from the projected
 // token's `sub` claim (parsed, not verified — the kubelet wrote it for this
-// Pod). Env overrides cover processes running outside a Pod.
+// Pod). Env overrides cover processes running outside a Pod and must supply
+// both namespace and service account together.
 func ResolvePodServiceAccountIdentity(namespaceEnv, serviceAccountEnv string) (PodServiceAccountIdentity, error) {
-	identity := PodServiceAccountIdentity{Namespace: namespaceEnv, ServiceAccount: serviceAccountEnv}
+	return resolvePodServiceAccountIdentity(namespaceEnv, serviceAccountEnv, serviceAccountNamespaceFile, ServiceAccountTokenFile)
+}
+
+func resolvePodServiceAccountIdentity(namespaceEnv, serviceAccountEnv, namespaceFile, tokenFile string) (PodServiceAccountIdentity, error) {
+	namespaceEnv = strings.TrimSpace(namespaceEnv)
+	serviceAccountEnv = strings.TrimSpace(serviceAccountEnv)
+	if (namespaceEnv != "") != (serviceAccountEnv != "") {
+		return PodServiceAccountIdentity{}, fmt.Errorf("service account identity override is incomplete: namespace=%q serviceAccount=%q", namespaceEnv, serviceAccountEnv)
+	}
+	if namespaceEnv != "" {
+		return PodServiceAccountIdentity{Namespace: namespaceEnv, ServiceAccount: serviceAccountEnv}, nil
+	}
+	rawNamespace, err := os.ReadFile(namespaceFile)
+	if err != nil {
+		return PodServiceAccountIdentity{}, fmt.Errorf("read pod namespace: %w", err)
+	}
+	identity := PodServiceAccountIdentity{Namespace: strings.TrimSpace(string(rawNamespace))}
 	if identity.Namespace == "" {
-		raw, err := os.ReadFile(serviceAccountNamespaceFile)
-		if err != nil {
-			return PodServiceAccountIdentity{}, fmt.Errorf("read pod namespace: %w", err)
-		}
-		identity.Namespace = strings.TrimSpace(string(raw))
+		return PodServiceAccountIdentity{}, fmt.Errorf("pod namespace file %s is empty", namespaceFile)
 	}
-	if identity.ServiceAccount == "" {
-		raw, err := os.ReadFile(ServiceAccountTokenFile)
-		if err != nil {
-			return PodServiceAccountIdentity{}, fmt.Errorf("read pod service account token: %w", err)
-		}
-		subject, err := unverifiedJWTStringClaim(strings.TrimSpace(string(raw)), "sub")
-		if err != nil {
-			return PodServiceAccountIdentity{}, err
-		}
-		const serviceAccountSubjectPrefix = "system:serviceaccount:"
-		subject, found := strings.CutPrefix(subject, serviceAccountSubjectPrefix)
-		if !found {
-			return PodServiceAccountIdentity{}, fmt.Errorf("pod token subject is not a %s<namespace>:<name> identity", serviceAccountSubjectPrefix)
-		}
-		namespace, name, found := strings.Cut(subject, ":")
-		if !found || namespace == "" || name == "" {
-			return PodServiceAccountIdentity{}, fmt.Errorf("pod token subject is not a parseable service account identity")
-		}
-		identity.Namespace, identity.ServiceAccount = namespace, name
+	rawToken, err := os.ReadFile(tokenFile)
+	if err != nil {
+		return PodServiceAccountIdentity{}, fmt.Errorf("read pod service account token: %w", err)
 	}
-	if identity.Namespace == "" || identity.ServiceAccount == "" {
-		return PodServiceAccountIdentity{}, fmt.Errorf("service account identity is incomplete: namespace=%q serviceAccount=%q", identity.Namespace, identity.ServiceAccount)
+	subject, err := unverifiedJWTStringClaim(strings.TrimSpace(string(rawToken)), "sub")
+	if err != nil {
+		return PodServiceAccountIdentity{}, err
 	}
+	const serviceAccountSubjectPrefix = "system:serviceaccount:"
+	subject, found := strings.CutPrefix(subject, serviceAccountSubjectPrefix)
+	if !found {
+		return PodServiceAccountIdentity{}, fmt.Errorf("pod token subject is not a %s<namespace>:<name> identity", serviceAccountSubjectPrefix)
+	}
+	namespace, name, found := strings.Cut(subject, ":")
+	if !found || namespace == "" || name == "" {
+		return PodServiceAccountIdentity{}, fmt.Errorf("pod token subject is not a parseable service account identity")
+	}
+	if namespace != identity.Namespace {
+		return PodServiceAccountIdentity{}, fmt.Errorf("pod token subject namespace %q does not match pod namespace %q", namespace, identity.Namespace)
+	}
+	identity.ServiceAccount = name
 	return identity, nil
 }
 

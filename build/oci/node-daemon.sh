@@ -21,6 +21,17 @@ fi
 boot_sock_name="ublkd.${boot_id}.sock"
 boot_sock="$socket_dir/$boot_sock_name"
 ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
+cache_size_gb=${OVERLAYBD_CACHE_SIZE_GB:-16}
+case "$cache_size_gb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+    exit 1
+    ;;
+esac
+if [ "$cache_size_gb" -lt 1 ] 2>/dev/null; then
+  echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+  exit 1
+fi
 cache_refill_size=${OVERLAYBD_CACHE_REFILL_SIZE:-1048576}
 # Photon's full_file_cache requires refillSize to be a 4 KiB-aligned power of two.
 case "$cache_refill_size" in
@@ -30,10 +41,59 @@ case "$cache_refill_size" in
     exit 1
     ;;
 esac
+log_path=${OVERLAYBD_LOG_PATH:-/dev/stdout}
+case "$log_path" in
+  /*) ;;
+  *)
+    echo 'OVERLAYBD_LOG_PATH must be an absolute file path' >&2
+    exit 1
+    ;;
+esac
+case "$log_path" in
+  */|*/..|*/../*|*[![:alnum:]._/+-]*)
+    echo 'OVERLAYBD_LOG_PATH must be a clean absolute file path without spaces, quotes, or .. segments' >&2
+    exit 1
+    ;;
+esac
+log_level=${OVERLAYBD_LOG_LEVEL:-1}
+case "$log_level" in
+  0|1|2|3|4|5) ;;
+  *)
+    echo 'OVERLAYBD_LOG_LEVEL must be an integer between 0 and 5' >&2
+    exit 1
+    ;;
+esac
+# OverlayBD multiplies logSizeMB by 1024*1024 into a uint32_t; cap at 2047 MiB
+# to prevent 32-bit overflow.
+log_size_mb=${OVERLAYBD_LOG_SIZE_MB:-10}
+case "$log_size_mb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_size_mb}" -gt 4 ] || [ "$log_size_mb" -lt 1 ] || [ "$log_size_mb" -gt 2047 ]; then
+  echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+  exit 1
+fi
+log_rotate_num=${OVERLAYBD_LOG_ROTATE_NUM:-3}
+case "$log_rotate_num" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_rotate_num}" -gt 3 ] || [ "$log_rotate_num" -lt 1 ] || [ "$log_rotate_num" -gt 100 ]; then
+  echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+  exit 1
+fi
+if [ "$log_path" != "/dev/stdout" ] && [ "$log_path" != "/dev/stderr" ]; then
+  mkdir -p "$(dirname -- "$log_path")"
+fi
 cat > "$socket_dir/service.json" <<EOF_JSON
 {
-  "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
-  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": ${OVERLAYBD_CACHE_SIZE_GB:-16}, "refillSize": $cache_refill_size},
+  "logConfig": {"logLevel": $log_level, "logPath": "$log_path", "logSizeMB": $log_size_mb, "logRotateNum": $log_rotate_num},
+  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": $cache_size_gb, "refillSize": $cache_refill_size},
   "gzipCacheConfig": {"enable": false},
   "credentialConfig": {"mode": "file", "path": "$socket_dir/cred.json"},
   "ioEngine": 0, "workpoolSize": 8,
@@ -42,15 +102,26 @@ cat > "$socket_dir/service.json" <<EOF_JSON
   "registryFsVersion": "v2", "serviceConfig": {"enable": false}
 }
 EOF_JSON
-# LOW=0 disables the warm pool; otherwise SIZE_GB is required. All three values must be nonnegative integers.
+# LOW=0 and HIGH=0 disable the warm pool; otherwise SIZE_GB is required and HIGH >= LOW. All three values must be non-negative integers.
 pool_low=${OVERLAYBD_POOL_LOW:-0}
 pool_high=${OVERLAYBD_POOL_HIGH:-$pool_low}
 pool_size=${OVERLAYBD_POOL_SIZE_GB:-0}
+for pool_val in "$pool_low" "$pool_high" "$pool_size"; do
+  case "$pool_val" in
+    ''|*[!0-9]*)
+      echo 'pool values must be non-negative integers' >&2
+      exit 1
+      ;;
+  esac
+done
 if ! { [ "$pool_low" -ge 0 ] && [ "$pool_high" -ge 0 ] && [ "$pool_size" -ge 0 ]; } 2>/dev/null; then
   echo 'pool values must be non-negative integers' >&2
   exit 1
-elif [ "$pool_low" != 0 ] && [ "$pool_size" = 0 ]; then
-  echo 'OVERLAYBD_POOL_SIZE_GB must be set when pool-low > 0' >&2
+elif [ "$pool_high" -lt "$pool_low" ]; then
+  echo 'OVERLAYBD_POOL_HIGH must be greater than or equal to OVERLAYBD_POOL_LOW' >&2
+  exit 1
+elif [ "$pool_high" -gt 0 ] && [ "$pool_size" -eq 0 ]; then
+  echo 'OVERLAYBD_POOL_SIZE_GB must be greater than 0 when pool-high > 0' >&2
   exit 1
 fi
 recovery_mode=${OVERLAYBD_RECOVERY_MODE:-auto}

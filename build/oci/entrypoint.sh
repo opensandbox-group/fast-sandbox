@@ -51,7 +51,14 @@ until curl -fsS --max-time 1 --unix-socket /var/run/overlaybd-ublk/ublkd.sock ht
     echo 'ublkd exited before becoming ready' >&2
     exit 1
   fi
-  attempts=$((attempts+1)); if [ "$attempts" -ge 100 ]; then echo 'ublkd startup timed out' >&2; exit 1; fi
+  attempts=$((attempts+1))
+  if [ "$attempts" -ge 100 ]; then
+    if [ -r /tmp/overlaybd-ublkd.log ]; then
+      cat /tmp/overlaybd-ublkd.log >&2
+    fi
+    echo 'ublkd startup timed out' >&2
+    exit 1
+  fi
   sleep 0.1
 done
 "$@" &
@@ -62,7 +69,7 @@ while kill -0 "$component_pid" 2>/dev/null; do
     echo 'ublkd exited while component was running' >&2
     exit 1
   fi
-  sleep 0.1
+  sleep 1
 done
 status=0
 wait "$component_pid" || status=$?

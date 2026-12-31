@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,13 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		observability.End(span, requestErr)
 		observeFastletProxy(metricAccess, metricResult, started)
 	}()
-	sandboxUID, targetPort, componentName, suffix, err := parseTarget(request.URL.Path)
+	// Parse the escaped path so the suffix keeps escapes such as %2F, which
+	// the decoded Path would turn into separators.
+	sandboxUID, targetPort, componentName, suffix, err := parseTarget(request.URL.EscapedPath())
+	var upstreamPath string
+	if err == nil {
+		upstreamPath, err = url.PathUnescape(suffix)
+	}
 	if err != nil {
 		metricResult = "invalid_route"
 		requestErr = err
@@ -51,7 +58,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeProxyError(writer, http.StatusServiceUnavailable, dataplane.ProxyErrorRouteUnavailable, requestErr.Error())
 		return
 	}
-	route, err := p.Store.Lookup(sandboxUID)
+	route, routeTransport, err := p.Store.lookupTransport(sandboxUID)
 	if err != nil {
 		metricResult = "route_unavailable"
 		requestErr = err
@@ -120,10 +127,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		upstream = net.JoinHostPort(route.Access.Address, strconv.Itoa(int(targetPort)))
 		if transport == nil {
-			transport = &http.Transport{
-				Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
-				MaxIdleConns: 256, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second,
-			}
+			transport = routeTransport
+		}
+		if transport == nil {
+			ephemeral := newRouteTransport()
+			defer ephemeral.CloseIdleConnections()
+			transport = ephemeral
 		}
 	default:
 		metricResult = "unsupported_access"
@@ -137,8 +146,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
 			proxyRequest.Out.URL.Scheme = "http"
 			proxyRequest.Out.URL.Host = upstream
-			proxyRequest.Out.URL.Path = suffix
-			proxyRequest.Out.URL.RawPath = ""
+			proxyRequest.Out.URL.Path = upstreamPath
+			proxyRequest.Out.URL.RawPath = suffix
+			// ReverseProxy drops query parameters it cannot parse before
+			// Rewrite runs; the proxy does not read them, so forward the
+			// query as received.
+			proxyRequest.Out.URL.RawQuery = proxyRequest.In.URL.RawQuery
 			proxyRequest.Out.Host = proxyRequest.In.Host
 			stripRouteHeaders(proxyRequest.Out.Header)
 			observability.InjectHTTP(proxyRequest.Out.Context(), proxyRequest.Out.Header)
@@ -184,13 +197,4 @@ func stripRouteHeaders(headers http.Header) {
 	headers.Del(dataplane.HeaderAssignmentAttempt)
 	headers.Del(dataplane.HeaderRouteGeneration)
 	headers.Del(dataplane.HeaderForwardedNamespace)
-}
-
-func RouteHeaders(route Route) http.Header {
-	headers := make(http.Header)
-	headers.Set(dataplane.HeaderFastletPodUID, route.FastletPodUID)
-	headers.Set(dataplane.HeaderAssignmentAttempt, strconv.FormatInt(route.AssignmentAttempt, 10))
-	headers.Set(dataplane.HeaderRouteGeneration, strconv.FormatInt(route.RouteGeneration, 10))
-	headers.Set(dataplane.HeaderForwardedNamespace, route.Namespace)
-	return headers
 }

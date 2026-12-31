@@ -46,11 +46,11 @@ func main() {
 	defer signal.Stop(signals)
 	go func() {
 		for received := range signals {
-			supervisor.Forward(received)
-			switch received {
-			case syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT:
-				cancel()
+			if received == syscall.SIGHUP {
+				supervisor.Forward(received)
+				continue
 			}
+			cancel()
 		}
 	}()
 	exitCode, runErr := supervisor.Run(ctx, config, userArgs)

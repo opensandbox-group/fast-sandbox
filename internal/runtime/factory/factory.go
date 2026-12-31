@@ -22,20 +22,15 @@ const (
 type backendOpener func(context.Context, BackendConfig) (AssembledBackend, error)
 
 type Factory struct {
-	catalog     *runtimecatalog.Catalog
 	prober      CapabilityProber
 	openBackend backendOpener
 }
 
-func New(catalog *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
-	if catalog == nil {
-		catalog = runtimecatalog.Builtin()
-	}
+func New(_ *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
 	if prober == nil {
 		prober = NewHostCapabilityProber()
 	}
 	return &Factory{
-		catalog:     catalog,
 		prober:      prober,
 		openBackend: openBackendByDriver,
 	}
@@ -154,6 +149,7 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			StateMover:        cfg.StateMover,
 			AgentSocket:       cfg.AgentSocket,
 			BoundedRootfsBoot: cfg.BoundedRootfsBoot,
+			VolumeDriver:      cfg.VolumeDriver,
 		})
 		if err != nil {
 			return AssembledBackend{}, err

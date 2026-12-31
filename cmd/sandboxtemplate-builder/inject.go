@@ -417,7 +417,15 @@ func mergeGuestEnvs(spec apiv1alpha2.SandboxTemplateSpec, workdir string) (map[s
 func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool, workingDir string) string {
 	controlStart := ""
 	if control {
-		controlStart = fmt.Sprintf("setsid /%s --mount / --port %d </dev/null >/dev/console 2>&1 &\n", guestControlGuestPath, guestControlPort)
+		controlStart = fmt.Sprintf("setsid /%s --mount / --port %d </dev/null >/dev/console 2>&1 &\n", guestControlGuestPath, guestControlPort) +
+			`case " $(cat /proc/cmdline 2>/dev/null || true) " in
+  *" fsb.vol_init=1 "*)
+    ms=0; until [ -f /run/fsb-boot-mounts.ready ]; do
+      [ "$ms" -lt 30000 ] || { echo "` + startupFailedMarker + ` volume_mount_timeout"; exit 1; }
+      if ` + guestBusyboxPath + ` usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null; then ms=$((ms+20)); else sleep 1; ms=$((ms+1000)); fi
+    done ;;
+esac
+`
 	}
 	workdirStart := ""
 	workdirCommand := ""
@@ -430,6 +438,18 @@ func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bo
 }
 `
 		workdirCommand = shellQuote(cd + " || exit 1; ")
+	}
+	var pciCheck string
+	if buildPCIEnabled(spec) {
+		pciCheck = `
+disk=/sys/class/block/vda/device
+if ! [ -w /sys/bus/pci/rescan ] ||
+   ! [ "$disk/driver" -ef /sys/bus/virtio/drivers/virtio_blk ] ||
+   ! [ "$disk/../driver" -ef /sys/bus/pci/drivers/virtio-pci ]; then
+  echo "` + startupFailedMarker + ` expected virtio-blk root disk on PCI"
+  exit 1
+fi
+`
 	}
 	var readiness []string
 	if spec.Readiness.Probe != "" {
@@ -464,18 +484,27 @@ mkdir -p /dev/pts /dev/shm /run /tmp
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
 mountpoint -q /run || mount -t tmpfs tmpfs /run
 mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
+mkdir -p /sys/fs/cgroup 2>/dev/null || true
+mountpoint -q /sys/fs/cgroup 2>/dev/null || mount -t cgroup2 -o nosuid,nodev,noexec none /sys/fs/cgroup 2>/dev/null || true
+if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  mkdir -p /sys/fs/cgroup/fsb-system /sys/fs/cgroup/fsb-workload 2>/dev/null || true
+  [ -w /sys/fs/cgroup/fsb-system/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-system/cgroup.procs; } 2>/dev/null || true
+  for ctrl in cpu memory pids; do
+    [ -w /sys/fs/cgroup/cgroup.subtree_control ] && { echo "+$ctrl" > /sys/fs/cgroup/cgroup.subtree_control; } 2>/dev/null || true
+  done
+fi
 ` + loGate + `
 exec </dev/console >/dev/console 2>&1
 hostname sandbox
 grep -Eq '^[[:space:]]*[^#].*[[:space:]]sandbox([[:space:]]|$)' /etc/hosts 2>/dev/null || echo "127.0.0.1 sandbox" >> /etc/hosts
-` + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
+` + pciCheck + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
 [ -f /etc/sandbox-init.env ] && . /etc/sandbox-init.env
 ` + workdirStart + `if [ -x /opt/opensandbox/bootstrap.sh ]; then
   # Pass entrypoint as BOOTSTRAP_CMD: bootstrap.sh stops execd on exit, and its
   # no-command shell exits immediately on the EOF serial console stdin.
-  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
+  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh -c '[ -w /sys/fs/cgroup/fsb-workload/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-workload/cgroup.procs; } 2>/dev/null || true; exec /bin/sh "$1"' _ /opt/opensandbox/bootstrap.sh &
 elif [ -n "${ENTRYPOINT:-}" ]; then
-  setsid /bin/sh -c ` + workdirCommand + `"$ENTRYPOINT" &
+  setsid /bin/sh -c '[ -w /sys/fs/cgroup/fsb-workload/cgroup.procs ] && { echo "$$" > /sys/fs/cgroup/fsb-workload/cgroup.procs; } 2>/dev/null || true; exec /bin/sh -c "$1"' _ ` + workdirCommand + `"$ENTRYPOINT" &
 fi
 ` + readinessBlock + `
 select_nc() {
@@ -488,18 +517,19 @@ select_nc() {
     exit 1
   fi
 }
+ready_sleep() { ` + guestBusyboxPath + ` usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null || sleep 1; }
 ready_tcp() { host=${1#tcp://}; host=${host%%:*}; port=${1##*:}; guest_nc -w 1 "$host" "$port" </dev/null >/dev/null 2>&1; }
 ready_cmd() { /bin/sh -c "${1#cmd://}" >/dev/null 2>&1; }
 ready_execd_ping() { guest_nc -w 1 127.0.0.1 44772 </dev/null >/dev/null 2>&1; }
 if [ -n "${READINESS_PROBE:-}" ]; then
   case "$READINESS_PROBE" in
-    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do sleep 1; done ;;
-    cmd://*) until ready_cmd "$READINESS_PROBE"; do sleep 1; done ;;
+    tcp://*) select_nc; until ready_tcp "$READINESS_PROBE"; do ready_sleep; done ;;
+    cmd://*) until ready_cmd "$READINESS_PROBE"; do ready_sleep; done ;;
     *) echo "` + startupFailedMarker + ` invalid_probe"; exit 1 ;;
   esac
 elif [ -x /opt/opensandbox/execd ]; then
   select_nc
-  until ready_execd_ping; do sleep 1; done
+  until ready_execd_ping; do ready_sleep; done
 else
   sleep "${WARMUP_SECONDS:-60}"
   if [ -n "${HEALTHCHECK:-}" ]; then

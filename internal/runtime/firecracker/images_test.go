@@ -546,3 +546,51 @@ func TestLocalFileStoragePrepareClonesAndIsolates(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, original, stillOriginal)
 }
+
+func TestGarbageCollectImagesCountsAllocatedBytesAndPinsSnapshotFiles(t *testing.T) {
+	root := t.TempDir()
+
+	// Entry A has a 64 MiB sparse rootfs.img with <4 MiB actually allocated on disk.
+	// Using logical size would falsely exceed the 16 MiB cache limit and evict it.
+	sparsePath, err := imageCachePath(root, "example.com/sparse:v1")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(sparsePath), 0o750))
+	f, err := os.Create(sparsePath)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte("sparse-ext4"), 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(64<<20))
+	require.NoError(t, f.Close())
+
+	var pins imageCachePins
+	removed, err := pins.garbageCollectImages(root, 16<<20, map[string]int64{})
+	require.NoError(t, err)
+	require.Empty(t, removed, "sparse rootfs within allocated-byte limit must not be evicted")
+
+	// Adding dense memory.snap + vmstate.snap bytes pushes allocated total above a small limit.
+	denseMem := filepath.Join(filepath.Dir(sparsePath), memorySnapshotName)
+	denseState := filepath.Join(filepath.Dir(sparsePath), vmstateSnapshotName)
+	require.NoError(t, os.WriteFile(denseMem, make([]byte, 32<<10), 0o640))
+	require.NoError(t, os.WriteFile(denseState, make([]byte, 8<<10), 0o640))
+
+	// Hardlinking memory.snap or vmstate.snap into staging pins the entry even if rootfs.img has Nlink == 1.
+	staging := filepath.Join(root, snapshotStagingDir, "snap-mem-pin")
+	require.NoError(t, os.MkdirAll(staging, 0o750))
+	require.NoError(t, os.Link(denseMem, filepath.Join(staging, memorySnapshotName)))
+
+	removed, err = pins.garbageCollectImages(root, 1024, map[string]int64{})
+	require.NoError(t, err)
+	require.Empty(t, removed, "hardlinked memory.snap must pin cache entry against GC")
+
+	require.NoError(t, os.Remove(filepath.Join(staging, memorySnapshotName)))
+	require.NoError(t, os.Link(denseState, filepath.Join(staging, vmstateSnapshotName)))
+	removed, err = pins.garbageCollectImages(root, 1024, map[string]int64{})
+	require.NoError(t, err)
+	require.Empty(t, removed, "hardlinked vmstate.snap must pin cache entry against GC")
+
+	// Once staging links are removed, allocated memory.snap + vmstate.snap bytes trigger eviction.
+	require.NoError(t, os.RemoveAll(staging))
+	removed, err = pins.garbageCollectImages(root, 1024, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey("example.com/sparse:v1")}, removed)
+}

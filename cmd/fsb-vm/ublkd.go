@@ -100,12 +100,13 @@ func statSocketTarget(path string) (ublkdSocketStamp, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		return ublkdSocketStamp{}, dialUnixError(fmt.Errorf("%s is not a unix socket", path))
 	}
+	sec, nsec := statCtime(&st)
 	return ublkdSocketStamp{
 		target: path,
 		dev:    uint64(st.Dev),
 		ino:    st.Ino,
-		sec:    st.Ctim.Sec,
-		nsec:   st.Ctim.Nsec,
+		sec:    sec,
+		nsec:   nsec,
 	}, nil
 }
 

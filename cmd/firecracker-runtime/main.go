@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 	agenthostready "fast-sandbox/internal/runtime/firecracker/agent/hostready"
 	agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
 	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
+	"fast-sandbox/internal/volume/fsimage"
 )
 
 const (
@@ -193,21 +195,35 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	var backgroundWG sync.WaitGroup
 	if dartManager != nil {
+		backgroundWG.Add(1)
 		go func() {
+			defer backgroundWG.Done()
 			if err := dartManager.Run(ctx); err != nil {
 				klog.ErrorS(err, "P2P supervisor stopped with an error")
 			}
 		}()
 	}
 	for _, prober := range gatewayProbers {
-		go prober.Run(ctx)
+		backgroundWG.Add(1)
+		go func(prober *gatewayProber) {
+			defer backgroundWG.Done()
+			prober.Run(ctx)
+		}(prober)
 	}
 	if hostReadyManager != nil {
-		go hostReadyManager.Run(ctx)
+		backgroundWG.Add(1)
+		go func() {
+			defer backgroundWG.Done()
+			hostReadyManager.Run(ctx)
+		}()
 	}
-	if err := server.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		return err
+	serveErr := server.Serve(ctx)
+	stop()
+	backgroundWG.Wait()
+	if serveErr != nil && !errors.Is(serveErr, context.Canceled) {
+		return serveErr
 	}
 	klog.InfoS("firecracker-runtime stopped")
 	return nil
@@ -372,6 +388,7 @@ func (p *gatewayProber) probe() {
 		p.up.Store(false)
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	_ = response.Body.Close()
 	p.up.Store(response.StatusCode < http.StatusInternalServerError)
 }
@@ -446,6 +463,12 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				return agenthostready.Settings{}, err
 			}
 		}
+		var volumeStore *agenthostready.VolumeStoreConfig
+		if config.VolumeStore.MountPath != "" {
+			if volumeStore, err = volumeStoreConfigFromAgent(config.VolumeStore); err != nil {
+				return agenthostready.Settings{}, err
+			}
+		}
 		return agenthostready.Settings{
 			Check: agenthostready.CheckConfig{
 				StateRoot:       stateRoot,
@@ -459,9 +482,27 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				Dir:       readiness.AssetsDir,
 				FCVersion: readiness.FCVersion,
 			},
-			Interval: interval,
+			VolumeStore: volumeStore,
+			Interval:    interval,
 		}, nil
 	}
+}
+
+func volumeStoreConfigFromAgent(cfg agentVolumeStoreConfig) (*agenthostready.VolumeStoreConfig, error) {
+	seedSizes := make([]int64, 0, len(cfg.SeedSizes))
+	for _, raw := range cfg.SeedSizes {
+		size, parseErr := fsimage.ParseTier(raw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("volumeStore.seedSizes %q: %w", raw, parseErr)
+		}
+		seedSizes = append(seedSizes, size)
+	}
+	return &agenthostready.VolumeStoreConfig{
+		MountPath:    cfg.MountPath,
+		Driver:       cfg.Driver,
+		DeliveryMode: getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
+		SeedSizes:    seedSizes,
+	}, nil
 }
 
 func ociCheckTimeoutFromEnv() (time.Duration, error) {

@@ -51,6 +51,12 @@ func TestReadNodeAvailableRatioDistinguishesZeroFromMissing(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, observed)
 	require.Zero(t, ratio)
+
+	writeTestFile(t, meminfo, "MemTotal:       1000000 kB\nVendorExtra:    unavailable\nMemAvailable:    500000 kB\nVendorTail:     N/A\n")
+	ratio, observed, err = readNodeAvailableRatio(meminfo)
+	require.NoError(t, err)
+	require.True(t, observed)
+	require.Equal(t, 0.5, ratio)
 }
 
 func writeTestFile(t *testing.T, path, content string) {

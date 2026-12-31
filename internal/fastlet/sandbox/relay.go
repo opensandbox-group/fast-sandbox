@@ -57,13 +57,13 @@ func (m *SandboxManager) InvokeHandler(ctx context.Context, req *fastletapi.Invo
 		m.mu.Unlock()
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure
 	}
-	if metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting {
+	if metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateTerminating {
 		m.mu.Unlock()
 		failure := fastletError(fastletapi.ErrorInProgress, "runtime is not ready for handler relay", true)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure
 	}
 	actionManager := m.actionManager
-	attachment := actionAttachment(metadata)
+	sandboxUID := req.Identity.SandboxUID
 	reclaimHooks := m.reclaimHooks
 	m.mu.Unlock()
 	if reclaimHooks != nil {
@@ -73,7 +73,7 @@ func (m *SandboxManager) InvokeHandler(ctx context.Context, req *fastletapi.Invo
 		failure := fastletError(fastletapi.ErrorActionUnavailable, "Fastlet has no Sandbox Action configuration", false)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure
 	}
-	status, body, relayErr := actionManager.RelayHandler(ctx, attachment, req.Handler, req.Method, req.Path, req.Payload)
+	status, body, relayErr := actionManager.RelayHandler(ctx, sandboxUID, req.Handler, req.Method, req.Path, req.Payload)
 	if errors.Is(relayErr, fastletaction.ErrUnknownHandler) {
 		failure := fastletError(fastletapi.ErrorNotFound, fmt.Sprintf("Action Handler %q is not declared", req.Handler), false)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure

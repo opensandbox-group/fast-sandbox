@@ -3,20 +3,25 @@ package firecracker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
@@ -742,4 +747,635 @@ func TestArtifactStoreNotifiesSpillFreed(t *testing.T) {
 	store.oci.cleanupDirectSpillDir(&directvm.VMStateFiles{StatePath: statePath})
 	assert.NoDirExists(t, dir2)
 	assert.Equal(t, int32(2), freedCount.Load())
+}
+
+func TestCollectSnapshotManifestEntriesOCIAllocatedSizeBytes(t *testing.T) {
+	stateRoot := t.TempDir()
+	ociRoot := ociRootForPod(stateRoot, "pod-oci-size")
+	uid := "sb-oci-size"
+	sandboxDir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o750))
+
+	home := filepath.Join(ociRoot, "sandboxes", uid)
+	mntDir := filepath.Join(home, "mnt")
+	require.NoError(t, os.MkdirAll(mntDir, 0o750))
+	manifestDoc := testBootManifestDoc(t, false, nil)
+	manifestRaw, err := json.Marshal(manifestDoc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(mntDir, snapshotManifestName), manifestRaw, 0o600))
+
+	require.NoError(t, saveState(sandboxDir, &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: testIdentity(uid),
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "oci://r.example/templates/base:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "4", Memory: "8Gi", PIDs: 256},
+		},
+		Phase:            PhaseRunning,
+		BootKernelSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}))
+
+	staging := t.TempDir()
+	spillDir := t.TempDir()
+
+	// Write a 60 GiB logical rootfs upper metadata with small allocated upper files.
+	const virtualDiskBytes = int64(60) << 30
+	upperMeta, err := json.Marshal(ocitemplate.RootfsUpper{
+		Repository:       "r.example/templates/base",
+		VirtualSizeBytes: virtualDiskBytes,
+		Lowers: []oci.Descriptor{{
+			MediaType: ocitemplate.OverlayBDLayerMediaType,
+			Digest:    digest.Digest("sha256:" + strings.Repeat("1", 64)),
+			Size:      4096,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName), upperMeta, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.UpperDataName), make([]byte, 32<<10), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.UpperIndexName), make([]byte, 8<<10), 0o600))
+	vaultPayload := []byte(`{"vault":"secret-ref"}`)
+	require.NoError(t, os.WriteFile(filepath.Join(staging, vaultBundleName), vaultPayload, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.SnapfilesParentName), []byte(`{"repository":"r.example/templates/base"}`), 0o600))
+
+	// Write vmstate and a sparse 8 GiB memory.snap with only 64 KiB allocated.
+	vmstatePath := filepath.Join(spillDir, jailedDumpVMStateName)
+	memoryPath := filepath.Join(spillDir, jailedDumpMemoryName)
+	require.NoError(t, os.WriteFile(vmstatePath, make([]byte, 16<<10), 0o600))
+	memFile, err := os.Create(memoryPath)
+	require.NoError(t, err)
+	const logicalMemBytes = int64(8) << 30
+	_, err = memFile.WriteAt(make([]byte, 64<<10), 0)
+	require.NoError(t, err)
+	require.NoError(t, memFile.Truncate(logicalMemBytes))
+	require.NoError(t, memFile.Close())
+
+	_, allocVMState, err := artifacts.AllocatedFileBytes(vmstatePath)
+	require.NoError(t, err)
+	logicalMem, allocMem, err := artifacts.AllocatedFileBytes(memoryPath)
+	require.NoError(t, err)
+	require.Equal(t, logicalMemBytes, logicalMem)
+	require.Less(t, allocMem, int64(4<<20), "test filesystem must allocate sparse holes")
+	_, allocUpperData, err := artifacts.AllocatedFileBytes(filepath.Join(staging, ocitemplate.UpperDataName))
+	require.NoError(t, err)
+	_, allocUpperIndex, err := artifacts.AllocatedFileBytes(filepath.Join(staging, ocitemplate.UpperIndexName))
+	require.NoError(t, err)
+	wantSize := allocVMState + allocMem + allocUpperData + allocUpperIndex + int64(len(vaultPayload))
+
+	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, true)
+	require.NoError(t, err)
+	assert.Equal(t, virtualDiskBytes, entries.RootfsSize, "RootfsSize must preserve virtual disk size for machine.rootfsSizeMiB")
+	assert.Equal(t, wantSize, entries.SizeBytes, "OCI SizeBytes must sum allocated bytes rather than virtual disk + logical sparse RAM")
+	require.NotNil(t, entries.MemorySnapshot)
+	assert.Equal(t, artifacts.MemorySnapshotTypeDiff, entries.MemorySnapshot.Type)
+	assert.Equal(t, logicalMemBytes, entries.MemorySnapshot.LogicalBytes)
+	assert.Equal(t, allocMem, entries.MemorySnapshot.AllocatedBytes)
+
+	assembledSize, err := assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir, fastletapi.SnapshotKindCheckpoint, vmstatePath, memoryPath)
+	require.NoError(t, err)
+	assert.Equal(t, wantSize, assembledSize)
+
+	rawManifest, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
+	require.NoError(t, err)
+	decoded, err := artifacts.DecodeVMManifest(rawManifest)
+	require.NoError(t, err)
+	assert.Equal(t, int64(60<<10), decoded.Machine.RootfsSizeMiB, "machine.rootfsSizeMiB must remain 60 GiB in MiB")
+
+	// Non-ENOENT stat errors (e.g. ELOOP symlink loop) on upper files must fail rather than silently count as 0.
+	loopPath := filepath.Join(staging, ocitemplate.UpperDataName)
+	require.NoError(t, os.Remove(loopPath))
+	require.NoError(t, os.Symlink(loopPath, loopPath))
+	_, err = collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, true)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, ocitemplate.UpperDataName)
+}
+
+func TestDiffSpillNeedBytesUnit(t *testing.T) {
+	const GiB = int64(1 << 30)
+	const MiB = int64(1 << 20)
+
+	full8GiB := spillNeedBytes(8 * GiB)
+	assert.Equal(t, full8GiB, diffSpillNeedBytes(8*GiB, 0), "unobserved live memory falls back to full limit")
+	assert.Equal(t, full8GiB, diffSpillNeedBytes(8*GiB, -1), "negative live memory falls back to full limit")
+	assert.Equal(t, full8GiB, diffSpillNeedBytes(8*GiB, 8*GiB+32*MiB), "live memory above limit is capped at full limit")
+	assert.Equal(t, spillNeedBytes(200*MiB), diffSpillNeedBytes(8*GiB, 200*MiB))
+	assert.Less(t, diffSpillNeedBytes(8*GiB, 200*MiB), GiB)
+
+	assert.True(t, isSpillENOSPCError(syscall.ENOSPC))
+	assert.True(t, isSpillENOSPCError(&APIError{
+		Method:     http.MethodPut,
+		Path:       "/snapshot/create",
+		StatusCode: http.StatusBadRequest,
+		Body:       `{"fault_message":"Cannot create snapshot: No space left on device (os error 28)"}`,
+	}))
+	assert.True(t, isSpillENOSPCError(errors.New("write failed: ENOSPC")))
+	assert.False(t, isSpillENOSPCError(errors.New("connection refused")))
+
+	cgDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cgDir, "memory.current"), []byte("134217728\n"), 0o600))
+	cur, err := readCgroupMemoryCurrentBytes(cgDir)
+	require.NoError(t, err)
+	assert.Equal(t, int64(128*MiB), cur)
+	_, err = readCgroupMemoryCurrentBytes(filepath.Join(cgDir, "missing"))
+	require.Error(t, err)
+}
+
+func seedOCIDiffSpillSandbox(
+	t *testing.T,
+	stateRoot, ociRoot, uid, snapID, socket, memoryLimit, cgroupPath string,
+) directvm.CaptureSpec {
+	t.Helper()
+	dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	device := filepath.Join(dir, rootfsDeviceName)
+	require.NoError(t, os.WriteFile(device, []byte("dev"), 0o640))
+
+	home := filepath.Join(ociRoot, "sandboxes", uid)
+	upperDir := filepath.Join(home, "upper")
+	mntDir := filepath.Join(home, "mnt")
+	require.NoError(t, os.MkdirAll(upperDir, 0o750))
+	require.NoError(t, os.MkdirAll(mntDir, 0o750))
+	upperData := filepath.Join(upperDir, "writable_data")
+	upperIndex := filepath.Join(upperDir, "writable_index")
+	require.NoError(t, os.WriteFile(upperData, make([]byte, 16<<10), 0o600))
+	require.NoError(t, os.WriteFile(upperIndex, make([]byte, 4<<10), 0o600))
+
+	obdRaw, err := json.Marshal(map[string]any{
+		"repoBlobUrl": "https://r.example/v2/templates/base/blobs",
+		"lowers":      []map[string]any{{"digest": "sha256:" + strings.Repeat("1", 64), "size": 4096}},
+		"upper":       map[string]string{"data": upperData, "index": upperIndex},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "rootfs.config.v1.json"), obdRaw, 0o600))
+	ociStateRaw, err := json.Marshal(map[string]any{
+		"format_version":        2,
+		"sandbox_id":            uid,
+		"phase":                 "running",
+		"rootfs_ref":            "r.example/templates/base:v1",
+		"rootfs_base_layers":    1,
+		"shared_snapfiles":      "shared-base",
+		"snapfiles_base_layers": 1,
+		"snapfiles_vsize_bytes": int64(8 << 30),
+		"rootfs_device": map[string]any{
+			"config":   filepath.Join(home, "rootfs.config.v1.json"),
+			"dev_id":   42,
+			"dev_path": device,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), ociStateRaw, 0o600))
+	sharedSnapDir := filepath.Join(ociRoot, "sandboxes", ".snapfiles", "shared-base")
+	require.NoError(t, os.MkdirAll(sharedSnapDir, 0o750))
+	snapConfigRaw, err := json.Marshal(map[string]any{
+		"repoBlobUrl": "https://r.example/v2/templates/base/blobs",
+		"lowers":      []map[string]any{{"digest": "sha256:" + strings.Repeat("2", 64), "size": 4096}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(sharedSnapDir, "snapfiles.config.v1.json"), snapConfigRaw, 0o600))
+
+	manifestDoc := testBootManifestDoc(t, false, nil)
+	manifestDoc["machine"].(map[string]any)["rootfsSizeMiB"] = 61440
+	manifestRaw, err := json.Marshal(manifestDoc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(mntDir, snapshotManifestName), manifestRaw, 0o600))
+
+	id := testIdentity(uid)
+	state := &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "oci://r.example/templates/base:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "4", Memory: memoryLimit, PIDs: 256},
+		},
+		Phase:             PhaseRunning,
+		DirtyPagesTracked: true,
+		PID:               0,
+		APIAddress:        socket,
+		BootKernelSHA256:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	if cgroupPath != "" {
+		state.Direct = &directInstanceEnvelope{CgroupPath: cgroupPath}
+	}
+	require.NoError(t, saveState(dir, state))
+
+	return directvm.CaptureSpec{
+		VM:         directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: socket},
+		SnapshotID: snapID,
+		Mode:       fastletapi.SnapshotModeFull,
+		Kind:       fastletapi.SnapshotKindCheckpoint,
+		Disk:       directvm.DiskAttachment{Ref: directvm.DiskRef{Identity: id, Path: device, Provider: ArtifactProviderOCI}, Path: device},
+		StagingDir: filepath.Join(stateRoot, snapshotStagingDir, snapID),
+	}
+}
+
+func TestVMMEngineDiffSpillBudgetReservation(t *testing.T) {
+	const GiB = int64(1 << 30)
+	const MiB = int64(1 << 20)
+
+	origDistinct := distinctFilesystems
+	distinctFilesystems = func(a, b string) bool { return a != "" && b != "" && a != b }
+	defer func() { distinctFilesystems = origDistinct }()
+
+	t.Run("diff_memory_uses_live_rss_on_small_spill_tmpfs_and_allows_concurrency", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-diff-spill")
+
+		const count = 4
+		entered := make(chan struct{}, count)
+		release := make(chan struct{})
+		specs := make([]directvm.CaptureSpec, count)
+		snapTypes := make([]string, count)
+		memPaths := make([]string, count)
+
+		for i := range count {
+			idx := i
+			sock, _, _ := startSnapshotHookFakeVMM(t, func(req SnapshotCreateRequest) {
+				snapTypes[idx] = req.SnapshotType
+				memPaths[idx] = req.MemFilePath
+				entered <- struct{}{}
+				<-release
+			})
+			uid := "sb-diff-conc-" + string(rune('a'+i))
+			snapID := "snap-diff-conc-" + string(rune('a'+i))
+			specs[i] = seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, uid, snapID, sock, "8Gi", "")
+		}
+
+		// 8 GiB /spill cannot even fit ONE full 8 GiB reservation (9.06 GiB),
+		// but with 150 MiB live RSS (~233 MiB per diff reservation), all 4
+		// concurrent 8 GiB diff dumps fit comfortably on /spill at once.
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-diff-spill",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return 64 * GiB },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			MaxConcurrentDumps:  count,
+			SpillBudgetWait:     5 * time.Second,
+		})
+
+		var wg sync.WaitGroup
+		artifactsOut := make([]directvm.BootArtifact, count)
+		errs := make([]error, count)
+		for i := range count {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				artifactsOut[idx], errs[idx] = engine.Capture(t.Context(), specs[idx])
+			}(i)
+		}
+
+		for range count {
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatal("all 4 concurrent 8 GiB Diff dumps should enter CreateSnapshot simultaneously on 8 GiB /spill")
+			}
+		}
+		_, inflightBytes := testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+		assert.LessOrEqual(t, inflightBytes, int64(count)*diffSpillNeedBytes(8*GiB, 150*MiB))
+		assert.Less(t, inflightBytes, 2*GiB, "4 concurrent 8 GiB Diff dumps must not reserve 36 GiB")
+
+		close(release)
+		wg.Wait()
+
+		for i := range count {
+			require.NoError(t, errs[i])
+			assert.Equal(t, "Diff", snapTypes[i])
+			assert.True(t, isPathWithinDir(memPaths[i], spillRoot), "dump %d must land on /spill, got %s", i, memPaths[i])
+			assert.Less(t, artifactsOut[i].SizeBytes, int64(1*MiB), "OCI Full Diff SizeBytes must not include 60 GiB virtual disk")
+		}
+	})
+
+	t.Run("diff_memory_falls_back_to_cgroup_memory_current", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-diff-cg")
+
+		cgDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(cgDir, "memory.current"), []byte("134217728\n"), 0o600))
+
+		var gotType, gotMemPath string
+		sock, _, _ := startSnapshotHookFakeVMM(t, func(req SnapshotCreateRequest) {
+			gotType = req.SnapshotType
+			gotMemPath = req.MemFilePath
+		})
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-diff-cg", "snap-diff-cg", sock, "8Gi", cgDir)
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:          testVMMConfig(stateRoot),
+			PodUID:          "pod-diff-cg",
+			OCIRoot:         ociRoot,
+			UpperCopyPolicy: &upperCopyPolicy{},
+			SnapshotFree:    func(string) int64 { return 64 * GiB },
+			SpillFree:       func(string) int64 { return 8 * GiB },
+			SpillTotal:      func(string) int64 { return 8 * GiB },
+			SpillBudgetWait: time.Second,
+		})
+
+		_, err := engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, "Diff", gotType)
+		assert.True(t, isPathWithinDir(gotMemPath, spillRoot))
+	})
+
+	t.Run("diff_fallback_to_full_releases_tightened_spill_and_uses_stateroot", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-diff-degrade")
+
+		var gotType, gotMemPath string
+		sock, _, _ := startSnapshotHookFakeVMM(t, func(req SnapshotCreateRequest) {
+			gotType = req.SnapshotType
+			gotMemPath = req.MemFilePath
+		})
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-diff-degrade", "snap-diff-degrade", sock, "8Gi", "")
+
+		// /spill is 8 GiB: fits tightened Diff (~233 MiB), cannot fit Full (9.06 GiB).
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-diff-degrade",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return 64 * GiB },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			SpillBudgetWait:     time.Second,
+		})
+
+		// Pass sparse probe on staging and spillRoot, then fail ONLY on the exact
+		// per-snapshot spillDir inside resolveDiffSnapshotParentFor so the initial
+		// tightened Diff reservation is acquired first and reacquireFullDumpSlotAfterDiffFallback
+		// must release it and fall back to StateRoot.
+		targetSpillDir := filepath.Clean(filepath.Join(spillRoot, "snap-diff-degrade"))
+		var probeHitTarget bool
+		var inflightAtDegrade int64
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(dir string) bool {
+			if filepath.Clean(dir) == targetSpillDir {
+				probeHitTarget = true
+				_, inflightAtDegrade = testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+				return false
+			}
+			return true
+		}
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		artifact, err := engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		require.True(t, probeHitTarget, "probe must reach the per-snapshot spillDir after acquiring a tightened Diff slot")
+		assert.Equal(t, diffSpillNeedBytes(8*GiB, 150*MiB), inflightAtDegrade, "tightened Diff spill reservation must be held before degradation")
+		assert.Equal(t, "Full", gotType)
+		assert.True(t, isPathWithinDir(gotMemPath, spec.StagingDir), "degraded Full dump must fall back to StateRoot staging, got %s", gotMemPath)
+		assert.NoDirExists(t, targetSpillDir)
+		assert.NoFileExists(t, filepath.Join(spec.StagingDir, ocitemplate.SnapfilesParentName))
+		require.NotNil(t, artifact.StateFiles)
+		assert.True(t, isPathWithinDir(artifact.StateFiles.MemoryPath, spec.StagingDir))
+		_, inflightBytes := testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+		assert.Zero(t, inflightBytes)
+	})
+
+	t.Run("diff_memory_reads_runtime_cgroups_and_preserves_pre_optimize_rss_floor", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-diff-opt")
+
+		// 1. Verify RuntimeCgroups branch of readLiveSandboxMemoryBytes and ReadLiveMemoryBytes error fallback.
+		cgID := testIdentity("sb-cg-mgr")
+		cgMgr, leaf := interruptedStartCgroup(t, cgID)
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "memory.current"), []byte("268435456\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "memory.stat"), []byte("anon 134217728\nfile_mapped 67108864\n"), 0o600))
+
+		cgEngine := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgMgr,
+		})
+		gotLive, ok := cgEngine.readLiveSandboxMemoryBytes(cgID.SandboxUID, nil, 0)
+		require.True(t, ok)
+		assert.Equal(t, int64(256*MiB), gotLive)
+
+		errHookEngine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			RuntimeCgroups:      cgMgr,
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 0, errors.New("statm unavailable") },
+		})
+		_, ok = errHookEngine.readLiveSandboxMemoryBytes(cgID.SandboxUID, nil, 0)
+		assert.False(t, ok, "explicit ReadLiveMemoryBytes error must degrade cleanly")
+
+		// 2. Verify optimize=true retains pre-FPR rssBefore as the lower bound for /spill reservation.
+		var observedInflight int64
+		var engine *VMMEngine
+		sock := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /version":
+				_ = json.NewEncoder(w).Encode(map[string]string{"firecracker_version": managedRootfsCaptureVersion})
+			case "GET /":
+				_ = json.NewEncoder(w).Encode(map[string]string{"state": vmRunning})
+			case "GET /balloon":
+				_ = json.NewEncoder(w).Encode(BalloonConfigResponse{FreePageReporting: true})
+			case "PATCH /vm":
+				w.WriteHeader(http.StatusNoContent)
+			case "PUT /snapshot/create":
+				var req SnapshotCreateRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				_, observedInflight = testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+				_ = os.WriteFile(req.SnapshotPath, []byte("vmstate-opt"), 0o600)
+				_ = os.WriteFile(req.MemFilePath, []byte("memory-opt"), 0o600)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-diff-opt", "snap-diff-opt", sock, "8Gi", "")
+		spec.Optimize = true
+		optState, err := loadState(spec.VM.Dir)
+		require.NoError(t, err)
+		optState.PID = 4242
+		require.NoError(t, saveState(spec.VM.Dir, optState))
+
+		// Pre-FPR RSS is 2 GiB (optimize skipped after reading rssBefore because guest is unavailable),
+		// while post-optimize live RSS hook reports 150 MiB. Reservation must honor max(2 GiB, 150 MiB).
+		engine = NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-diff-opt",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return 64 * GiB },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			PauseOptimizeHooks: &pauseOptimizeHooks{
+				readVMMRSS: func(int) (uint64, error) { return uint64(2 * GiB), nil },
+				loadManifest: func(string, string, *SandboxState) (artifacts.VMManifest, bool, error) {
+					return artifacts.VMManifest{}, false, nil
+				},
+			},
+			SpillBudgetWait: time.Second,
+		})
+
+		_, err = engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, diffSpillNeedBytes(8*GiB, 2*GiB), observedInflight,
+			"optimize=true must reserve using max(rssBefore, post-FPR liveBytes)")
+	})
+
+	t.Run("spill_enospc_during_diff_dump_retries_full_on_stateroot", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-enospc")
+
+		var calls []SnapshotCreateRequest
+		var resumedCalls atomic.Int32
+		socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /version":
+				_ = json.NewEncoder(w).Encode(map[string]string{"firecracker_version": managedRootfsCaptureVersion})
+			case "GET /":
+				_ = json.NewEncoder(w).Encode(map[string]string{"state": vmRunning})
+			case "PATCH /vm":
+				var req map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req["state"] == "Resumed" {
+					resumedCalls.Add(1)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case "PUT /snapshot/create":
+				var req SnapshotCreateRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				calls = append(calls, req)
+				if len(calls) == 1 {
+					// Simulate partial file written before tmpfs ENOSPC.
+					_ = os.WriteFile(req.MemFilePath, []byte("partial"), 0o600)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"fault_message":"Cannot create snapshot: No space left on device (os error 28)"}`))
+					return
+				}
+				_ = os.WriteFile(req.SnapshotPath, []byte("vmstate-full"), 0o600)
+				_ = os.WriteFile(req.MemFilePath, []byte("memory-full"), 0o600)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-enospc", "snap-enospc", socket, "8Gi", "")
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-enospc",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return 64 * GiB },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			SpillBudgetWait:     time.Second,
+		})
+
+		artifact, err := engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		assert.Equal(t, "Diff", calls[0].SnapshotType)
+		assert.True(t, isPathWithinDir(calls[0].MemFilePath, spillRoot))
+		assert.Equal(t, "Full", calls[1].SnapshotType, "retry after spill ENOSPC must upgrade to Full because KVM dirty bitmap may be cleared")
+		assert.True(t, isPathWithinDir(calls[1].MemFilePath, spec.StagingDir))
+		assert.Equal(t, int32(1), resumedCalls.Load())
+		assert.NoDirExists(t, filepath.Join(spillRoot, "snap-enospc"))
+		assert.NoFileExists(t, filepath.Join(spec.StagingDir, ocitemplate.SnapfilesParentName))
+		require.NotNil(t, artifact.StateFiles)
+		assert.True(t, isPathWithinDir(artifact.StateFiles.MemoryPath, spec.StagingDir))
+
+		meta, ok, err := readDirtyCaptureMeta(spec.StagingDir)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, uint64(2), meta.Epoch, "retry must advance dirty capture epoch")
+		_, inflightBytes := testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+		assert.Zero(t, inflightBytes)
+	})
+
+	t.Run("spill_enospc_with_insufficient_stateroot_resumes_vm_and_fails", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-enospc-nospace")
+
+		var createCalls atomic.Int32
+		var resumedCalls atomic.Int32
+		var stateRootFree atomic.Int64
+		stateRootFree.Store(64 * GiB)
+
+		socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /version":
+				_ = json.NewEncoder(w).Encode(map[string]string{"firecracker_version": managedRootfsCaptureVersion})
+			case "GET /":
+				_ = json.NewEncoder(w).Encode(map[string]string{"state": vmRunning})
+			case "PATCH /vm":
+				var req map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req["state"] == "Resumed" {
+					resumedCalls.Add(1)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case "PUT /snapshot/create":
+				createCalls.Add(1)
+				// Shrink StateRoot free space before returning ENOSPC so fallback rejects fast.
+				stateRootFree.Store(1 * GiB)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"fault_message":"No space left on device (os error 28)"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-enospc-low", "snap-enospc-low", socket, "8Gi", "")
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-enospc-nospace",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return stateRootFree.Load() },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			SpillBudgetWait:     time.Second,
+		})
+
+		_, err := engine.Capture(t.Context(), spec)
+		require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+		assert.Equal(t, int32(1), createCalls.Load())
+		assert.Equal(t, int32(1), resumedCalls.Load(), "VM must be resumed on failed ENOSPC fallback")
+		assert.NoDirExists(t, filepath.Join(spillRoot, "snap-enospc-low"))
+		_, inflightBytes := testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+		assert.Zero(t, inflightBytes)
+	})
 }

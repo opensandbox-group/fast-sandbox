@@ -12,9 +12,11 @@ import (
 	"text/template"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -383,6 +385,30 @@ func (m *Manager) runExecAction(
 	argvTemplate []string,
 ) (resultErr error) {
 	started := time.Now()
+	spanAttrs := []attribute.KeyValue{
+		attribute.String("fast_sandbox.action_mode", "exec"),
+		attribute.String("fast_sandbox.action_handler", handler.Name),
+		attribute.String("fast_sandbox.action_operation", op),
+	}
+	if hookName != "" {
+		spanAttrs = append(spanAttrs, attribute.String("fast_sandbox.action_hook", hookName))
+	}
+	ctx, span := observability.Start(ctx, "action.handler.exec", spanAttrs...)
+	var finalized bool
+	defer func() {
+		if !finalized {
+			earlyOutcome := execResultError
+			if errors.Is(resultErr, errExecRevisionObsolete) {
+				earlyOutcome = execResultObsolete
+			}
+			span.SetAttributes(
+				attribute.Int("fast_sandbox.action_attempts", 0),
+				attribute.String("fast_sandbox.action_outcome", earlyOutcome),
+				attribute.Int64("fast_sandbox.action_preparation_ms", time.Since(started).Milliseconds()),
+			)
+		}
+		observability.End(span, resultErr)
+	}()
 	cfg := handler.Exec
 	sensitiveFile := ""
 	if sensitiveInput != "" || argvUsesSensitive(argvTemplate) {
@@ -443,7 +469,16 @@ func (m *Manager) runExecAction(
 	// Registered after budget/exec cancels so LIFO defers inspect the true
 	// cancellation cause before those contexts are canceled on return.
 	defer func() {
-		resultErr = m.finalizeExecAction(ctx, retryCtx, &spec, started, preparation, retryWait, attempts, lastErr, resultErr)
+		finalized = true
+		var outcome string
+		resultErr, outcome = m.finalizeExecAction(ctx, retryCtx, &spec, started, preparation, retryWait, attempts, lastErr, resultErr)
+		span.SetAttributes(
+			attribute.Int("fast_sandbox.action_attempts", attempts),
+			attribute.String("fast_sandbox.action_outcome", outcome),
+			attribute.Int64("fast_sandbox.action_preparation_ms", preparation.Milliseconds()),
+			attribute.Int64("fast_sandbox.action_exec_ms", spec.execution.Milliseconds()),
+			attribute.Int64("fast_sandbox.action_backoff_ms", retryWait.Milliseconds()),
+		)
 	}()
 
 	for attempt := 1; spec.maxAttempts == 0 || attempt <= spec.maxAttempts; attempt++ {
@@ -514,7 +549,7 @@ func (m *Manager) finalizeExecAction(
 	preparation, retryWait time.Duration,
 	attempts int,
 	lastErr, resultErr error,
-) error {
+) (error, string) {
 	cause := context.Cause(retryCtx)
 	if resultErr != nil && errors.Is(cause, errExecRevisionObsolete) {
 		resultErr = errExecRevisionObsolete
@@ -551,7 +586,7 @@ func (m *Manager) finalizeExecAction(
 		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempts", attempts,
 		"totalDurationMs", time.Since(started).Milliseconds(), "preparationDurationMs", preparation.Milliseconds(),
 		"execDurationMs", spec.execution.Milliseconds(), "backoffDurationMs", retryWait.Milliseconds(), "outcome", outcome)
-	return resultErr
+	return resultErr, outcome
 }
 
 func (m *Manager) execBackoffBounds() (time.Duration, time.Duration) {

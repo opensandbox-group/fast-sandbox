@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
@@ -881,4 +883,90 @@ func TestServerClearsDrainMarkerOnStartAndDrainsInFlightOnShutdown(t *testing.T)
 	require.Equal(t, http.StatusOK, <-reqDone, "in-flight request must finish during graceful shutdown")
 	require.ErrorIs(t, <-serveDone, context.Canceled)
 	require.Equal(t, 45*time.Second, DefaultShutdownTimeout)
+}
+
+func TestServerMutatingRequestPropagatesTraceAndContextIdentity(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture := newServerFixture(t)
+
+	var seenIdentity observability.Identity
+	innerBackend := fixture.server.Backend
+	fixture.server.Backend = &identityRecordingBackend{
+		Backend: innerBackend,
+		onPin: func(ctx context.Context) {
+			seenIdentity = observability.IdentityFromContext(ctx)
+		},
+	}
+
+	status, wireErr, _ := fixture.do(t, agentprotocol.RoutePinImage, agentprotocol.PinImageRequest{
+		Identity: agentprotocol.Identity{RequestID: "req-trace-42", Namespace: "tenant-trace", PodUID: "pod-trace-9"},
+		Image:    testImage,
+	})
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, wireErr.Code)
+	require.Equal(t, "req-trace-42", seenIdentity.RequestID)
+	require.Equal(t, "tenant-trace", seenIdentity.Namespace)
+	require.Equal(t, "pod-trace-9", seenIdentity.FastletPodUID)
+
+	ended := spans.Ended()
+	require.NotEmpty(t, ended)
+	attrs := make(map[attribute.Key]string)
+	for _, kv := range ended[len(ended)-1].Attributes() {
+		attrs[kv.Key] = kv.Value.AsString()
+	}
+	require.Equal(t, "req-trace-42", attrs["fast_sandbox.request_id"])
+	require.Equal(t, "tenant-trace", attrs["fast_sandbox.namespace"])
+	require.Equal(t, "pod-trace-9", attrs["fast_sandbox.fastlet_pod_uid"])
+}
+
+type identityRecordingBackend struct {
+	Backend
+	onPin func(context.Context)
+}
+
+func (b *identityRecordingBackend) PinImage(ctx context.Context, req agentprotocol.PinImageRequest) (agentprotocol.PinImageResponse, error) {
+	if b.onPin != nil {
+		b.onPin(ctx)
+	}
+	return b.Backend.PinImage(ctx, req)
+}
+
+func TestServiceHealthCountsAllocatedCacheBytesAndCachesWithTTL(t *testing.T) {
+	stateRoot := t.TempDir()
+	st, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Unix(1720000000, 0)
+	svc := NewService(newFakePuller(), st, stateRoot, WithServiceClock(func() time.Time { return now }))
+
+	dir := filepath.Join(stateRoot, "images", imageKeyHex("sparse-img"))
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	sparsePath := filepath.Join(dir, "rootfs.img")
+	f, err := os.Create(sparsePath)
+	require.NoError(t, err)
+	const logicalBytes = int64(64 << 20)
+	_, err = f.WriteAt([]byte("allocated"), 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(logicalBytes))
+	require.NoError(t, f.Close())
+
+	first, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, first.CacheBytes, int64(0))
+	require.Less(t, first.CacheBytes, int64(4<<20), "CacheBytes must report allocated bytes rather than 64MiB logical sparse size")
+
+	// Write an additional file within the 5s TTL: cached value is served without re-walking.
+	extraPath := filepath.Join(dir, "extra.bin")
+	require.NoError(t, os.WriteFile(extraPath, bytes.Repeat([]byte("x"), 64<<10), 0o640))
+	now = now.Add(2 * time.Second)
+	withinTTL, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, first.CacheBytes, withinTTL.CacheBytes)
+
+	// After the 5s TTL expires, Health refreshes cacheBytes.
+	now = now.Add(4 * time.Second)
+	refreshed, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, refreshed.CacheBytes, first.CacheBytes)
 }

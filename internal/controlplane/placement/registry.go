@@ -104,6 +104,25 @@ type FastletInfo struct {
 	RejectedUntil     time.Time
 }
 
+// HeartbeatTarget identifies a Fastlet Pod and its last accepted cache cursor.
+type HeartbeatTarget struct {
+	ID      FastletID
+	PodUID  string
+	PodName string
+	PodIP   string
+	Cache   fastletapi.CacheCursor
+}
+
+func (i *FastletInfo) HeartbeatTarget() HeartbeatTarget {
+	return HeartbeatTarget{
+		ID:      i.ID,
+		PodUID:  i.PodUID,
+		PodName: i.PodName,
+		PodIP:   i.PodIP,
+		Cache:   fastletapi.CacheCursor{Epoch: i.CacheEpoch, Revision: i.CacheRevision},
+	}
+}
+
 func (i FastletInfo) Used() int {
 	return i.Admission.Used
 }
@@ -249,6 +268,7 @@ type nodeRuntimeFence struct {
 type InMemoryRegistry struct {
 	mu                 sync.RWMutex
 	fastlets           map[FastletID]*fastletSlot
+	fastletsByNode     map[string]map[*fastletSlot]struct{}
 	nodeRuntimeBlocked map[nodeRuntimeKey]nodeRuntimeFence
 	nodeRuntimeFenceCh chan struct{}
 	staleAfter         atomic.Int64
@@ -259,6 +279,7 @@ type InMemoryRegistry struct {
 func NewInMemoryRegistry() *InMemoryRegistry {
 	registry := &InMemoryRegistry{
 		fastlets:           make(map[FastletID]*fastletSlot),
+		fastletsByNode:     make(map[string]map[*fastletSlot]struct{}),
 		nodeRuntimeBlocked: make(map[nodeRuntimeKey]nodeRuntimeFence),
 		nodeRuntimeFenceCh: make(chan struct{}, 1),
 		clock:              time.Now,
@@ -292,7 +313,10 @@ func (r *InMemoryRegistry) SetServerSeed(seed string) { r.serverSeed = seed }
 // ReserveLocal records one request that this FastPath has selected but whose
 // Fastlet response has not arrived yet. It prevents concurrent local creates
 // from all consuming the same eventually-consistent free capacity.
-func (r *InMemoryRegistry) ReserveLocal(id FastletID, demand ResourceDemand) bool {
+func (r *InMemoryRegistry) ReserveLocal(id FastletID, podUID string, demand ResourceDemand) bool {
+	if podUID == "" {
+		return false
+	}
 	r.mu.RLock()
 	slot := r.fastlets[id]
 	r.mu.RUnlock()
@@ -301,7 +325,7 @@ func (r *InMemoryRegistry) ReserveLocal(id FastletID, demand ResourceDemand) boo
 	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if slot.info.SchedulingUsed() >= slot.info.Capacity() {
+	if slot.info.PodUID != podUID || slot.info.SchedulingUsed() >= slot.info.Capacity() {
 		return false
 	}
 	if demand.CPU.Sign() > 0 && demand.Memory.Sign() > 0 {
@@ -317,7 +341,10 @@ func (r *InMemoryRegistry) ReserveLocal(id FastletID, demand ResourceDemand) boo
 	return true
 }
 
-func (r *InMemoryRegistry) ReleaseLocal(id FastletID, demand ResourceDemand) {
+func (r *InMemoryRegistry) ReleaseLocal(id FastletID, podUID string, demand ResourceDemand) {
+	if podUID == "" {
+		return
+	}
 	r.mu.RLock()
 	slot := r.fastlets[id]
 	r.mu.RUnlock()
@@ -326,12 +353,23 @@ func (r *InMemoryRegistry) ReleaseLocal(id FastletID, demand ResourceDemand) {
 	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if slot.info.InFlightSlots > 0 {
-		slot.info.InFlightSlots--
+	if slot.info.PodUID != podUID || slot.info.InFlightSlots <= 0 {
+		return
+	}
+	slot.info.InFlightSlots--
+	if slot.info.InFlightSlots == 0 {
+		slot.info.InFlightResources = ResourceDemand{}
+		return
 	}
 	if demand.CPU.Sign() > 0 && demand.Memory.Sign() > 0 {
 		slot.info.InFlightResources.CPU.Sub(demand.CPU)
 		slot.info.InFlightResources.Memory.Sub(demand.Memory)
+		if slot.info.InFlightResources.CPU.Sign() < 0 {
+			slot.info.InFlightResources.CPU = resource.Quantity{}
+		}
+		if slot.info.InFlightResources.Memory.Sign() < 0 {
+			slot.info.InFlightResources.Memory = resource.Quantity{}
+		}
 	}
 }
 
@@ -348,10 +386,22 @@ func (r *InMemoryRegistry) UpsertPod(info FastletInfo) {
 		slot = &fastletSlot{}
 		r.fastlets[info.ID] = slot
 	}
-	r.mu.Unlock()
-
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
+	if oldNode := slot.info.NodeName; oldNode != info.NodeName {
+		r.removeNodeSlotLocked(oldNode, slot)
+		if info.NodeName != "" {
+			nodeSlots := r.fastletsByNode[info.NodeName]
+			if nodeSlots == nil {
+				nodeSlots = make(map[*fastletSlot]struct{})
+				r.fastletsByNode[info.NodeName] = nodeSlots
+			}
+			nodeSlots[slot] = struct{}{}
+		}
+	}
+	// Keep the slot locked until its Pod state matches the published node membership.
+	r.mu.Unlock()
+
 	if slot.info.PodUID != "" && slot.info.PodUID == info.PodUID {
 		preserveHeartbeat(&info, slot.info)
 	}
@@ -575,9 +625,28 @@ func (r *InMemoryRegistry) recordNodeRuntimeFence(key nodeRuntimeKey, observedAt
 }
 
 func (r *InMemoryRegistry) maybeClearNodeRuntimeFence(key nodeRuntimeKey, observedAt time.Time) {
+	r.mu.RLock()
+	fence, exists := r.nodeRuntimeBlocked[key]
+	hasExpired := false
+	for _, candidateFence := range r.nodeRuntimeBlocked {
+		if !observedAt.Before(candidateFence.blockedUntil) {
+			hasExpired = true
+			break
+		}
+	}
+	r.mu.RUnlock()
+	if (!exists || observedAt.Before(fence.blockedAt.Add(nodeRuntimeClearGrace))) && !hasExpired {
+		return
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	fence, exists := r.nodeRuntimeBlocked[key]
+	for candidateKey, candidateFence := range r.nodeRuntimeBlocked {
+		if !observedAt.Before(candidateFence.blockedUntil) {
+			delete(r.nodeRuntimeBlocked, candidateKey)
+		}
+	}
+	fence, exists = r.nodeRuntimeBlocked[key]
 	if !exists {
 		return
 	}
@@ -587,7 +656,7 @@ func (r *InMemoryRegistry) maybeClearNodeRuntimeFence(key nodeRuntimeKey, observ
 		return
 	}
 	staleAfter := time.Duration(r.staleAfter.Load())
-	for _, slot := range r.fastlets {
+	for slot := range r.fastletsByNode[key.nodeName] {
 		slot.mu.RLock()
 		stillUnavailable := slot.info.NodeName == key.nodeName &&
 			slot.info.RuntimeName == key.runtimeName &&
@@ -788,8 +857,9 @@ func requiredAffinityCapacityRejection(info FastletInfo, request CandidateReques
 
 func (r *InMemoryRegistry) hasFreshHostMemoryPressureOnNode(nodeName string, now time.Time, staleAfter time.Duration) bool {
 	r.mu.RLock()
-	slots := make([]*fastletSlot, 0, len(r.fastlets))
-	for _, slot := range r.fastlets {
+	nodeSlots := r.fastletsByNode[nodeName]
+	slots := make([]*fastletSlot, 0, len(nodeSlots))
+	for slot := range nodeSlots {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
@@ -819,6 +889,7 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	}
 	runtimeBlocked := r.runtimeBlockedNodes(slots, request.Now, staleAfter)
 	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
+	imageKeys := prepareImageLookupKeys(request.Image, request.RuntimeName)
 	ranked := make([]rankedFastlet, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
@@ -840,7 +911,7 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 			slot:        slot,
 			id:          info.ID,
 			affinityHit: affinityHit,
-			imageHit:    imageHit(info, request.Image),
+			imageHit:    imageHitPrepared(info, imageKeys),
 			loadBucket:  int(load * 10),
 			serverOrder: serverOrder,
 			stableOrder: stableOrder(request.StableKey, info.ID),
@@ -1117,18 +1188,42 @@ func dominantResourceLoad(info FastletInfo, request CandidateRequest) float64 {
 	return max(slotLoad, cpuLoad, memoryLoad)
 }
 
-func imageHit(info FastletInfo, image string) bool {
-	if image == "" || !info.CacheComplete {
+type normalizedImageKeys struct {
+	firecracker string
+	container   string
+}
+
+func prepareImageLookupKeys(image string, runtimeName apiv1alpha2.RuntimeName) normalizedImageKeys {
+	if image == "" {
+		return normalizedImageKeys{}
+	}
+	switch runtimeName {
+	case apiv1alpha2.RuntimeFirecracker:
+		return normalizedImageKeys{firecracker: artifacts.ImageIndexKey(image)}
+	case "":
+		return normalizedImageKeys{
+			firecracker: artifacts.ImageIndexKey(image),
+			container:   fastletcache.NormalizeReference(image),
+		}
+	default:
+		return normalizedImageKeys{container: fastletcache.NormalizeReference(image)}
+	}
+}
+
+func imageHitPrepared(info FastletInfo, keys normalizedImageKeys) bool {
+	if !info.CacheComplete {
 		return false
 	}
+	key := keys.container
 	if info.RuntimeName == apiv1alpha2.RuntimeFirecracker {
 		// Firecracker reports cache directory keys derived from the exact reference.
-		image = artifacts.ImageIndexKey(image)
-	} else {
-		image = fastletcache.NormalizeReference(image)
+		key = keys.firecracker
 	}
-	index := sort.SearchStrings(info.Images, image)
-	return index < len(info.Images) && info.Images[index] == image
+	if key == "" {
+		return false
+	}
+	index := sort.SearchStrings(info.Images, key)
+	return index < len(info.Images) && info.Images[index] == key
 }
 
 func stableOrder(key string, id FastletID) uint64 {
@@ -1139,13 +1234,30 @@ func stableOrder(key string, id FastletID) uint64 {
 	return hash.Sum64()
 }
 
-func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+func (r *InMemoryRegistry) fastletSlots() []*fastletSlot {
 	r.mu.RLock()
 	slots := make([]*fastletSlot, 0, len(r.fastlets))
 	for _, slot := range r.fastlets {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
+	return slots
+}
+
+// HeartbeatTargets snapshots the probe fields together under each slot's read lock.
+func (r *InMemoryRegistry) HeartbeatTargets() []HeartbeatTarget {
+	slots := r.fastletSlots()
+	result := make([]HeartbeatTarget, 0, len(slots))
+	for _, slot := range slots {
+		slot.mu.RLock()
+		result = append(result, slot.info.HeartbeatTarget())
+		slot.mu.RUnlock()
+	}
+	return result
+}
+
+func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+	slots := r.fastletSlots()
 	result := make([]FastletInfo, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
@@ -1176,10 +1288,18 @@ func (r *InMemoryRegistry) RemoveIfPodUID(id FastletID, podUID string) {
 		return
 	}
 	slot.mu.RLock()
-	matches := slot.info.PodUID == podUID
-	slot.mu.RUnlock()
-	if matches {
+	defer slot.mu.RUnlock()
+	if slot.info.PodUID == podUID {
 		delete(r.fastlets, id)
+		r.removeNodeSlotLocked(slot.info.NodeName, slot)
+	}
+}
+
+func (r *InMemoryRegistry) removeNodeSlotLocked(nodeName string, slot *fastletSlot) {
+	nodeSlots := r.fastletsByNode[nodeName]
+	delete(nodeSlots, slot)
+	if len(nodeSlots) == 0 {
+		delete(r.fastletsByNode, nodeName)
 	}
 }
 

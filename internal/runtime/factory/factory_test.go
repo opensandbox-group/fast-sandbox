@@ -27,7 +27,7 @@ func (stubRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdentity) er
 func (stubRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }
-func (stubRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (stubRuntime) Recover(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }
 

@@ -112,7 +112,7 @@ func TestPIDLessOverrideLauncherCrash(t *testing.T) {
 			} else {
 				require.Empty(t, pids)
 			}
-			_, err = assembled.Backend.Runtime.Recover(t.Context(), nil)
+			_, err = assembled.Backend.Runtime.Recover(t.Context())
 			require.NoError(t, err)
 			require.NoDirExists(t, leaf)
 			require.NoDirExists(t, dir)

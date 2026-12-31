@@ -16,7 +16,10 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 
@@ -56,6 +59,14 @@ type agentConfig struct {
 	Dart *agentDartConfig `yaml:"dart,omitempty"`
 	// NodeReadiness configures the host-check/asset-install/label loop.
 	NodeReadiness agentNodeReadinessConfig `yaml:"nodeReadiness"`
+	// VolumeStore configures optional shared-filesystem volumeStore admission.
+	VolumeStore agentVolumeStoreConfig `yaml:"volumeStore"`
+}
+
+type agentVolumeStoreConfig struct {
+	MountPath string   `yaml:"mountPath"`
+	Driver    string   `yaml:"driver"`
+	SeedSizes []string `yaml:"seedSizes"`
 }
 
 // agentP2PConfig selects the peer-distribution provider; dart and gateway
@@ -116,8 +127,20 @@ func loadAgentConfig(path string) (agentConfig, error) {
 		}
 		return config, fmt.Errorf("read agent config %s: %w", path, err)
 	}
-	if err := yaml.Unmarshal(payload, &config); err != nil {
-		return config, fmt.Errorf("parse agent config %s: %w", path, err)
+	decoder := yaml.NewDecoder(bytes.NewReader(payload))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&config); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return config, fmt.Errorf("parse agent config %s: %w", path, err)
+		}
+	} else {
+		var extra any
+		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+			if err == nil {
+				return config, fmt.Errorf("parse agent config %s: multiple YAML documents are not allowed", path)
+			}
+			return config, fmt.Errorf("parse agent config %s: %w", path, err)
+		}
 	}
 	if err := config.normalize(); err != nil {
 		return config, err

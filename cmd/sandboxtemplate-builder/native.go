@@ -51,7 +51,7 @@ func buildNativeTemplate(ctx context.Context, spec apiv1alpha2.SandboxTemplateSp
 	}
 
 	stageStarted = time.Now()
-	rootfs, rootfsGiB, mitmCA, e2fsckRepaired, err := stageConvert(spec, workdir)
+	rootfs, rootfsGiB, mitmCA, e2fsckRepaired, err := stageConvert(ctx, spec, workdir)
 	convertMs := logNativeStage("convert", started, stageStarted, err,
 		"rootfsGiB", rootfsGiB, "e2fsckRepaired", e2fsckRepaired)
 	if err != nil {
@@ -59,7 +59,7 @@ func buildNativeTemplate(ctx context.Context, spec apiv1alpha2.SandboxTemplateSp
 	}
 
 	stageStarted = time.Now()
-	vmstate, memory, phases, err := stageBootAndSnapshot(spec, workdir, kernel, rootfs)
+	vmstate, memory, phases, err := stageBootAndSnapshot(ctx, spec, workdir, kernel, rootfs)
 	bootMs := logNativeStage("snapshot", started, stageStarted, err,
 		"mode", mode, "cpuTemplate", phases.CPUTemplate, "freePageReporting", phases.FreePageReporting)
 	if err != nil {
@@ -120,33 +120,33 @@ func buildNativeTemplate(ctx context.Context, spec apiv1alpha2.SandboxTemplateSp
 	return patchPodAnnotations(ctx, manifestRef, artifactDigest, mode)
 }
 
-func stageConvert(spec apiv1alpha2.SandboxTemplateSpec, workdir string) (string, int, []mitmCALineage, bool, error) {
+func stageConvert(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, workdir string) (string, int, []mitmCALineage, bool, error) {
 	rootfs := filepath.Join(workdir, rootfsImageName)
 	layoutDir := filepath.Join(workdir, "oci-layout")
 	rootfsGiB, err := sizeGiB(spec.Output.RootfsSize)
 	if err != nil {
 		return "", 0, nil, false, err
 	}
-	if err := runCmd(oci2rootfsBin, layoutDir, "--output", rootfs,
+	if err := runCmdContext(ctx, oci2rootfsBin, layoutDir, "--output", rootfs,
 		"--size", fmt.Sprintf("%dG", rootfsGiB), "--platform", "linux/amd64"); err != nil {
 		return "", 0, nil, false, fmt.Errorf("oci2rootfs: %w", err)
 	}
 	// e2fsck exit code 1 means inconsistencies were repaired (common with oci2rootfs hardlinks).
 	e2fsckRepaired := false
-	if output, err := exec.Command("e2fsck", "-fy", rootfs).CombinedOutput(); err != nil {
+	if output, err := exec.CommandContext(ctx, "e2fsck", "-fy", rootfs).CombinedOutput(); err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 			return "", 0, nil, false, fmt.Errorf("e2fsck: %w: %s", err, output)
 		}
 		e2fsckRepaired = true
 	}
-	ensureLoopDevices()
+	ensureLoopDevices(ctx)
 
 	mountPoint := filepath.Join(workdir, ".rootfs-mount")
 	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
 		return "", 0, nil, false, err
 	}
-	if err := runCmd("mount", "-o", "loop", rootfs, mountPoint); err != nil {
+	if err := runCmdContext(ctx, "mount", "-o", "loop", rootfs, mountPoint); err != nil {
 		return "", 0, nil, false, fmt.Errorf("loop mount rootfs: %w", err)
 	}
 	mitmCA, err := injectRuntime(spec, workdir, mountPoint)
@@ -159,19 +159,19 @@ func stageConvert(spec apiv1alpha2.SandboxTemplateSpec, workdir string) (string,
 		return "", 0, nil, false, fmt.Errorf("umount rootfs: %w", err)
 	}
 	_ = os.RemoveAll(mountPoint)
-	if err := runCmd("e2fsck", "-fn", rootfs); err != nil {
+	if err := runCmdContext(ctx, "e2fsck", "-fn", rootfs); err != nil {
 		return "", 0, nil, false, fmt.Errorf("e2fsck verify: %w", err)
 	}
 	return rootfs, rootfsGiB, mitmCA, e2fsckRepaired, nil
 }
 
 // CRI privileged Pods do not populate host /dev loop nodes; create them best-effort.
-func ensureLoopDevices() {
+func ensureLoopDevices(ctx context.Context) {
 	createNode := func(path, kind string, major, minor int) {
 		if _, err := os.Stat(path); err == nil {
 			return
 		}
-		_ = exec.Command("mknod", path, kind, strconv.Itoa(major), strconv.Itoa(minor)).Run()
+		_ = exec.CommandContext(ctx, "mknod", path, kind, strconv.Itoa(major), strconv.Itoa(minor)).Run()
 	}
 	createNode("/dev/loop-control", "c", 10, 237)
 	for i := range 8 {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/sys/unix"
 )
 
 // This file owns the local artifact layout produced by `fsb-vm build`:
@@ -109,8 +109,8 @@ func createStagedArtifactLayout(outputDir, name string) (artifactLayout, artifac
 }
 
 func publishArtifactLayout(staging, final artifactLayout) error {
-	if err := unix.Renameat2(unix.AT_FDCWD, staging.root, unix.AT_FDCWD, final.root, unix.RENAME_NOREPLACE); err != nil {
-		if errors.Is(err, unix.EEXIST) {
+	if err := renameNoReplace(staging.root, final.root); err != nil {
+		if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
 			return fmt.Errorf("artifact output %s already exists", final.root)
 		}
 		return fmt.Errorf("publish artifact %s: %w", final.root, err)
@@ -326,6 +326,32 @@ func writeFileAtomicWithSync(path string, payload []byte, mode os.FileMode, sync
 	return os.Rename(tempName, path)
 }
 
+func nextImportTempPath(dir string) (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("generate import temp name: %w", err)
+	}
+	return filepath.Join(dir, ".import-"+hex.EncodeToString(suffix[:])+".tmp"), nil
+}
+
+func verifyOpenFileDescriptor(file *os.File, info os.FileInfo, desc ocispec.Descriptor) error {
+	if info.Size() != desc.Size {
+		return fmt.Errorf("size %d, manifest records %d", info.Size(), desc.Size)
+	}
+	verifier := desc.Digest.Verifier()
+	copied, err := io.Copy(verifier, file)
+	if err != nil {
+		return err
+	}
+	if copied != desc.Size {
+		return fmt.Errorf("size %d, manifest records %d", copied, desc.Size)
+	}
+	if !verifier.Verified() {
+		return fmt.Errorf("content digest does not match %s", desc.Digest)
+	}
+	return nil
+}
+
 func checkFileDescriptor(path string, desc ocispec.Descriptor) error {
 	if err := validateSHA256Descriptor(desc, "blob descriptor"); err != nil {
 		return err
@@ -339,70 +365,114 @@ func checkFileDescriptor(path string, desc ocispec.Descriptor) error {
 	if err != nil {
 		return err
 	}
-	if info.Size() != desc.Size {
-		return fmt.Errorf("size %d, manifest records %d", info.Size(), desc.Size)
-	}
-	verifier := desc.Digest.Verifier()
-	if _, err := io.Copy(verifier, file); err != nil {
-		return err
-	}
-	if !verifier.Verified() {
-		return fmt.Errorf("content digest does not match %s", desc.Digest)
-	}
-	return nil
+	return verifyOpenFileDescriptor(file, info, desc)
 }
 
 func (l artifactLayout) importVerifiedFile(srcPath string, desc ocispec.Descriptor) error {
-	if err := checkFileDescriptor(srcPath, desc); err != nil {
+	return l.importVerifiedFileWithLink(srcPath, desc, os.Link)
+}
+
+func (l artifactLayout) importVerifiedFileWithLink(srcPath string, desc ocispec.Descriptor, linkFn func(string, string) error) error {
+	if err := validateSHA256Descriptor(desc, "blob descriptor"); err != nil {
 		return fmt.Errorf("verify %s: %w", srcPath, err)
+	}
+	source, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("verify %s: %w", srcPath, err)
+	}
+	defer source.Close()
+	srcInfo, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("verify %s: %w", srcPath, err)
+	}
+	if srcInfo.Size() != desc.Size {
+		return fmt.Errorf("verify %s: size %d, manifest records %d", srcPath, srcInfo.Size(), desc.Size)
 	}
 	if err := l.ensure(); err != nil {
 		return err
 	}
 	final := l.blobPath(desc.Digest)
 	if _, err := os.Stat(final); err == nil {
+		if err := verifyOpenFileDescriptor(source, srcInfo, desc); err != nil {
+			return fmt.Errorf("verify %s: %w", srcPath, err)
+		}
 		return l.checkBlob(desc)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 
-	placeholder, err := os.CreateTemp(l.blobDir(), ".import-*.tmp")
+	var tempName string
+	var linkErr error
+	for range 8 {
+		tempName, err = nextImportTempPath(l.blobDir())
+		if err != nil {
+			return err
+		}
+		linkErr = linkFn(srcPath, tempName)
+		if !errors.Is(linkErr, os.ErrExist) {
+			break
+		}
+	}
+	if linkErr == nil {
+		return l.commitLinkedVerifiedFile(srcPath, tempName, final, source, srcInfo, desc)
+	}
+	return l.copyAndCommitVerifiedFile(srcPath, final, source, desc)
+}
+
+func (l artifactLayout) commitLinkedVerifiedFile(srcPath, tempName, final string, source *os.File, srcInfo os.FileInfo, desc ocispec.Descriptor) error {
+	defer os.Remove(tempName)
+	if err := verifyOpenFileDescriptor(source, srcInfo, desc); err != nil {
+		return fmt.Errorf("verify %s: %w", srcPath, err)
+	}
+	dstInfo, err := os.Lstat(tempName)
 	if err != nil {
 		return err
 	}
-	tempName := placeholder.Name()
-	if err := placeholder.Close(); err != nil {
-		return err
+	// Skip a second full-file hash when the hardlink still pins the verified inode.
+	if !os.SameFile(srcInfo, dstInfo) {
+		if err := checkFileDescriptor(tempName, desc); err != nil {
+			return fmt.Errorf("verify imported blob: %w", err)
+		}
+	} else if dstInfo.Size() != desc.Size {
+		return fmt.Errorf("verify imported blob: size %d, manifest records %d", dstInfo.Size(), desc.Size)
 	}
-	if err := os.Remove(tempName); err != nil {
-		return err
+	if err := os.Rename(tempName, final); err != nil {
+		return fmt.Errorf("commit blob %s: %w", final, err)
 	}
-	defer os.Remove(tempName)
+	return nil
+}
 
-	if err := os.Link(srcPath, tempName); err != nil {
-		source, openErr := os.Open(srcPath)
-		if openErr != nil {
-			return openErr
-		}
-		defer source.Close()
-		temp, createErr := os.OpenFile(tempName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-		if createErr != nil {
-			return createErr
-		}
-		if _, copyErr := io.Copy(temp, source); copyErr != nil {
-			_ = temp.Close()
-			return copyErr
-		}
-		if syncErr := temp.Sync(); syncErr != nil {
-			_ = temp.Close()
-			return syncErr
-		}
-		if closeErr := temp.Close(); closeErr != nil {
-			return closeErr
-		}
+func (l artifactLayout) copyAndCommitVerifiedFile(srcPath, final string, source *os.File, desc ocispec.Descriptor) error {
+	temp, err := os.CreateTemp(l.blobDir(), ".import-*.tmp")
+	if err != nil {
+		return err
 	}
-	if err := checkFileDescriptor(tempName, desc); err != nil {
-		return fmt.Errorf("verify imported blob: %w", err)
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(0o640); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	verifier := desc.Digest.Verifier()
+	copied, err := io.CopyBuffer(temp, io.TeeReader(source, verifier), make([]byte, 1<<20))
+	if err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if copied != desc.Size {
+		_ = temp.Close()
+		return fmt.Errorf("verify %s: size %d, manifest records %d", srcPath, copied, desc.Size)
+	}
+	if !verifier.Verified() {
+		_ = temp.Close()
+		return fmt.Errorf("verify %s: content digest does not match %s", srcPath, desc.Digest)
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
 	}
 	if err := os.Rename(tempName, final); err != nil {
 		return fmt.Errorf("commit blob %s: %w", final, err)

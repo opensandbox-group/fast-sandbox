@@ -150,18 +150,155 @@ func TestHeartbeatLoopUsesCacheCursorAndAppliesDelta(t *testing.T) {
 		if request.Cache.Epoch == "" {
 			return heartbeatFor("pod-uid-a", "boot-a", 1, 1, true)
 		}
-		return heartbeatFor("pod-uid-a", "boot-a", 2, 1, false)
+		delta := heartbeatFor("pod-uid-a", "boot-a", 2, 1, false)
+		delta.Cache.Images = nil
+		return delta
 	}}
 	loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: time.Second, MaxConcurrent: 1}
 	loop.syncOnce(context.Background())
 	loop.syncOnce(context.Background())
-	client.mu.Lock()
 	require.Len(t, client.requests, 2)
+	require.Equal(t, fastletapi.CacheCursor{}, client.requests[0].Cache)
 	require.Equal(t, fastletapi.CacheCursor{Epoch: "boot-a", Revision: 1}, client.requests[1].Cache)
-	client.mu.Unlock()
-	stored, _ := registry.GetFastletByID("fastlet-a")
+	stored, exists := registry.GetFastletByID("fastlet-a")
+	require.True(t, exists)
 	require.Equal(t, []string{"alpine:latest"}, stored.Images)
+	require.True(t, stored.CacheComplete)
 	require.Equal(t, uint64(2), stored.HeartbeatSequence)
+}
+
+func TestHeartbeatLoopRejectsResponseFromReplacedPod(t *testing.T) {
+	registry := placement.NewInMemoryRegistry()
+	oldPod := fastletInfoFromPod(readyFastletPod("fastlet-a", "old-uid", "10.0.0.1", true))
+	newPod := fastletInfoFromPod(readyFastletPod("fastlet-a", "new-uid", "10.0.0.2", true))
+	registry.UpsertPod(oldPod)
+	require.NoError(t, registry.ApplyHeartbeat(oldPod.ID, oldPod.PodUID,
+		heartbeatFor(oldPod.PodUID, "old-epoch", 1, 3, true), time.Now()))
+
+	oldRequestStarted := make(chan struct{})
+	releaseOldResponse := make(chan struct{})
+	var addresses []string
+	var cursors []fastletapi.CacheCursor
+	client := funcHeartbeatClient{fn: func(ctx context.Context, ip string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		addresses = append(addresses, ip)
+		cursors = append(cursors, req.Cache)
+		if ip == oldPod.PodIP {
+			close(oldRequestStarted)
+			select {
+			case <-releaseOldResponse:
+				return heartbeatFor(oldPod.PodUID, "old-epoch", 2, 4, true), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return heartbeatFor(newPod.PodUID, "new-epoch", 1, 1, true), nil
+	}}
+	loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: 5 * time.Second, MaxConcurrent: 1}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	oldRoundDone := make(chan struct{})
+	go func() {
+		defer close(oldRoundDone)
+		loop.syncOnce(ctx)
+	}()
+	select {
+	case <-oldRequestStarted:
+	case <-ctx.Done():
+		t.Fatal("old Pod probe did not reach the client")
+	}
+
+	registry.UpsertPod(newPod)
+	before, exists := registry.GetFastletByID(newPod.ID)
+	require.True(t, exists)
+	close(releaseOldResponse)
+	select {
+	case <-oldRoundDone:
+	case <-ctx.Done():
+		t.Fatal("old Pod probe did not finish")
+	}
+	require.NoError(t, ctx.Err())
+	after, exists := registry.GetFastletByID(newPod.ID)
+	require.True(t, exists)
+	require.Equal(t, before, after)
+
+	loop.syncOnce(t.Context())
+	require.Equal(t, []string{oldPod.PodIP, newPod.PodIP}, addresses)
+	require.Equal(t, []fastletapi.CacheCursor{{Epoch: "old-epoch", Revision: 3}, {}}, cursors)
+	stored, exists := registry.GetFastletByID(newPod.ID)
+	require.True(t, exists)
+	require.Equal(t, newPod.PodUID, stored.PodUID)
+	require.Equal(t, "new-epoch", stored.CacheEpoch)
+	require.Equal(t, uint64(1), stored.CacheRevision)
+	require.Equal(t, uint64(1), stored.HeartbeatSequence)
+	require.Equal(t, []string{"alpine:latest"}, stored.Images)
+}
+
+func TestHeartbeatLoopRetriesAfterRequestTimeout(t *testing.T) {
+	registry := placement.NewInMemoryRegistry()
+	pod := fastletInfoFromPod(readyFastletPod("fastlet-a", "pod-uid-a", "10.0.0.1", true))
+	registry.UpsertPod(pod)
+	var cursors []fastletapi.CacheCursor
+	var timeoutErr error
+	client := funcHeartbeatClient{fn: func(ctx context.Context, _ string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		cursors = append(cursors, req.Cache)
+		switch len(cursors) {
+		case 1:
+			return heartbeatFor(pod.PodUID, "boot-a", 1, 3, true), nil
+		case 2:
+			<-ctx.Done()
+			timeoutErr = ctx.Err()
+			return nil, timeoutErr
+		default:
+			return heartbeatFor(pod.PodUID, "boot-a", 2, 4, true), nil
+		}
+	}}
+	loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: 20 * time.Millisecond, MaxConcurrent: 1}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	loop.syncOnce(ctx)
+	before, exists := registry.GetFastletByID(pod.ID)
+	require.True(t, exists)
+	require.Equal(t, uint64(1), before.HeartbeatSequence)
+
+	loop.syncOnce(ctx)
+	require.ErrorIs(t, timeoutErr, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+	after, exists := registry.GetFastletByID(pod.ID)
+	require.True(t, exists)
+	require.Equal(t, before, after)
+
+	loop.syncOnce(ctx)
+	saved := fastletapi.CacheCursor{Epoch: "boot-a", Revision: 3}
+	require.Equal(t, []fastletapi.CacheCursor{{}, saved, saved}, cursors)
+	stored, exists := registry.GetFastletByID(pod.ID)
+	require.True(t, exists)
+	require.Equal(t, uint64(2), stored.HeartbeatSequence)
+	require.Equal(t, uint64(4), stored.CacheRevision)
+	require.True(t, stored.LastHeartbeat.After(before.LastHeartbeat))
+}
+
+func TestHeartbeatLoopProbesPodsWithAddresses(t *testing.T) {
+	registry := placement.NewInMemoryRegistry()
+	var mu sync.Mutex
+	var addresses []string
+	client := funcHeartbeatClient{fn: func(_ context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		mu.Lock()
+		addresses = append(addresses, ip)
+		mu.Unlock()
+		return heartbeatFor(ip, "boot-a", 1, 1, true), nil
+	}}
+	loop := &Loop{Registry: registry, FastletClient: client, RequestTimeout: time.Second, MaxConcurrent: 2}
+	loop.syncOnce(t.Context())
+	require.Empty(t, addresses)
+
+	registry.UpsertPod(fastletInfoFromPod(readyFastletPod("no-address", "no-address-uid", "", true)))
+	registry.UpsertPod(fastletInfoFromPod(readyFastletPod("unready", "10.0.0.1", "10.0.0.1", false)))
+	draining := readyFastletPod("draining", "10.0.0.2", "10.0.0.2", true)
+	draining.Annotations = map[string]string{placement.AnnotationDraining: "true"}
+	registry.UpsertPod(fastletInfoFromPod(draining))
+
+	loop.syncOnce(t.Context())
+	require.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.2"}, addresses)
 }
 
 func TestReadyProbeRetriesUntilHeartbeatIsSchedulable(t *testing.T) {
@@ -445,6 +582,7 @@ type fakePodInformer struct {
 	mu       sync.Mutex
 	handlers []clientgocache.ResourceEventHandler
 	reg      *fakeHandlerReg
+	removed  int
 }
 
 func (f *fakePodInformer) AddEventHandler(handler clientgocache.ResourceEventHandler) (clientgocache.ResourceEventHandlerRegistration, error) {
@@ -455,6 +593,14 @@ func (f *fakePodInformer) AddEventHandler(handler clientgocache.ResourceEventHan
 		f.reg = &fakeHandlerReg{}
 	}
 	return f.reg, nil
+}
+
+func (f *fakePodInformer) RemoveEventHandler(_ clientgocache.ResourceEventHandlerRegistration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed++
+	f.handlers = nil
+	return nil
 }
 
 func (f *fakePodInformer) deliverInitialPods(pods ...*corev1.Pod) {
@@ -887,4 +1033,52 @@ func TestLoopDynamicWatchEventsProbeAfterInitialSync(t *testing.T) {
 
 	cancel()
 	require.NoError(t, <-done)
+	podCache.informer.mu.Lock()
+	removed := podCache.informer.removed
+	podCache.informer.mu.Unlock()
+	require.Equal(t, 1, removed)
+}
+
+func TestLoopStartWaitsForInFlightProbeAsyncAndRemovesHandlerOnExit(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	var probeExited atomic.Bool
+
+	client := funcHeartbeatClient{fn: func(ctx context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		if ip == "10.0.0.50" {
+			close(probeEntered)
+			<-probeRelease
+			probeExited.Store(true)
+			return nil, ctx.Err()
+		}
+		return heartbeatFor("uid-init", "boot", 1, 1, true), nil
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods()
+	close(podCache.synced)
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+
+	podCache.informer.deliverAdd(readyFastletPod("fastlet-async", "uid-async", "10.0.0.50", true))
+	<-probeEntered
+
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("Start returned before probeAsync exited: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(probeRelease)
+	require.NoError(t, <-done)
+	require.True(t, probeExited.Load())
 }

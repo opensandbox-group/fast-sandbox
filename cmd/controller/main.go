@@ -14,13 +14,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -80,6 +79,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	var fastletProxyLimitMemory string
 	var sandboxTemplateBuilderImage string
 	var sandboxReconcileWorkers int
+	var snapshotReconcileWorkers int
 	var routeVerifyPublicKey string
 	var routeSigningPrivateKey string
 	var routeCredentialTTL time.Duration
@@ -127,7 +127,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.StringVar(&routeSigningPrivateKey, "route-signing-private-key", os.Getenv("FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY"), "Base64 Ed25519 seed/private key used only by FastPath.")
 	flag.DurationVar(&routeCredentialTTL, "route-credential-ttl", 5*time.Minute, "Lifetime of a Sandbox route credential.")
 	flag.StringVar(&sandboxProxyBaseURL, "sandbox-proxy-base-url", envOrDefault("FAST_SANDBOX_PROXY_BASE_URL", "http://fast-sandbox-proxy.fast-sandbox-system.svc:8080"), "Client-visible Sandbox Proxy base URL.")
-	flag.IntVar(&sandboxReconcileWorkers, "sandbox-reconcile-workers", 4, "Concurrent Sandbox reconcilers (per-key serialization is guaranteed by the workqueue).")
+	flag.IntVar(&sandboxReconcileWorkers, "sandbox-reconcile-workers", defaultSandboxReconcileWorkers, "Concurrent Sandbox reconcilers (per-key serialization is guaranteed by the workqueue).")
+	flag.IntVar(&snapshotReconcileWorkers, "snapshot-reconcile-workers", defaultSnapshotReconcileWorkers, "Concurrent SandboxSnapshot reconcilers (per-key serialization is guaranteed by the workqueue).")
 	flag.StringVar(&runtimeEnvironmentNamespace, "runtime-environment-namespace", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_NAMESPACE", runtimeenv.SystemNamespace), "Namespace containing the platform runtime environment ConfigMap.")
 	flag.StringVar(&runtimeEnvironmentConfigMap, "runtime-environment-configmap", envOrDefault("FAST_SANDBOX_RUNTIME_ENVIRONMENT_CONFIGMAP", runtimeenv.ConfigMapName), "Platform runtime environment ConfigMap name.")
 	flag.BoolVar(&resourceAwareStaticAdmission, "resource-aware-static-admission", true, "Enable Fastlet CPU and memory commitment admission for ResourceAware Pools.")
@@ -138,8 +139,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.DurationVar(&resourceAwareScaleDownStabilization, "resource-aware-scale-down-stabilization", time.Minute, "Continuous excess-capacity window required before ResourceAware scale-down.")
 	flag.StringVar(&cacheNamespaces, "namespaces", "", "Comma-separated namespaces the informer cache watches; empty watches the whole cluster. Must cover every namespace holding SandboxPool/Sandbox objects and the runtime environment ConfigMap.")
 	flag.StringVar(&fastletAuthSubjects, fastletauth.SubjectsFlag, envOrDefault(fastletauth.SubjectsEnv, ""), "Comma-separated ServiceAccount subjects allowed to call the Fastlet control API; empty allows the platform ServiceAccounts (fast-sandbox-fastpath, fast-sandbox-controller) in this control plane's own namespace. Set it when the deployment uses other identities. Custom namespaces must also replicate the namespaced Role/RoleBinding (serviceaccounts/token create, resourceNames-fenced) that config/rbac/base.yaml ships in fast-sandbox-system, or every Fastlet call fails closed with Forbidden.")
-	flag.Float64Var(&kubeClientQPS, "kube-client-qps", 0, "API-server client rate limit in queries per second; 0 keeps the client-go default.")
-	flag.IntVar(&kubeClientBurst, "kube-client-burst", 0, "API-server client burst budget for the rate limiter; 0 keeps the client-go default.")
+	flag.Float64Var(&kubeClientQPS, "kube-client-qps", defaultKubeClientQPS, "API-server client rate limit in queries per second; 0 keeps the controller-runtime default.")
+	flag.IntVar(&kubeClientBurst, "kube-client-burst", defaultKubeClientBurst, "API-server client burst budget for the rate limiter; 0 keeps the controller-runtime default.")
 	flag.DurationVar(&defaultPausedRetention, "default-paused-retention", lifecycle.DefaultPausedRetention, "Default paused checkpoint retention duration materialized on CreateSandbox when paused_retention is omitted (0 selects Unlimited).")
 	flag.DurationVar(&maxPausedRetention, "max-paused-retention", lifecycle.DefaultMaxPausedRetention, "Cluster maximum paused checkpoint retention duration (0 disables the cap; >0 caps Duration requests and rejects Unlimited; keep strictly below artifact-store GC TTL).")
 	flag.DurationVar(&defaultResumeTimeout, "default-resume-timeout", lifecycle.DefaultResumeTimeout, "Default fresh runtime window granted when ResumeSandbox omits expires_at_unix_seconds for a Sandbox with a prior runtime deadline.")
@@ -181,6 +182,14 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 	if resourceAwarePoolScaling && !resourceAwarePlacement {
 		klog.ErrorS(nil, "resource-aware-pool-scaling requires resource-aware-placement")
+		os.Exit(1)
+	}
+	if err := validateSandboxReconcileWorkers(sandboxReconcileWorkers); err != nil {
+		klog.ErrorS(err, "Invalid sandbox reconciler concurrency")
+		os.Exit(1)
+	}
+	if err := validateSnapshotReconcileWorkers(snapshotReconcileWorkers); err != nil {
+		klog.ErrorS(err, "Invalid snapshot reconciler concurrency")
 		os.Exit(1)
 	}
 	if err := validateKubeClientTuning(kubeClientQPS, kubeClientBurst); err != nil {
@@ -235,10 +244,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	ctrl.SetLogger(klog.NewKlogr())
 
 	restConfig := ctrl.GetConfigOrDie()
-	if kubeClientQPS > 0 {
-		restConfig.QPS = float32(kubeClientQPS)
-		restConfig.Burst = kubeClientBurst
-	}
+	applyKubeClientTuning(restConfig, kubeClientQPS, kubeClientBurst)
 	managerOptions := ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
@@ -304,11 +310,20 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		Client:        manager.GetClient(),
 		DurableReader: durableClient,
 	}
+	var volumeClaimTracker *fastpath.VolumeClaimTracker
+	if role.RunsFastPath() {
+		volumeClaimTracker = fastpath.NewVolumeClaimTracker()
+	}
 	if role.RunsControllers() {
+		var onSandboxFinalizerRemoved func(namespace, name string, uid types.UID)
+		if volumeClaimTracker != nil {
+			onSandboxFinalizerRemoved = volumeClaimTracker.Release
+		}
 		if err := (&reconciler.SandboxReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
-			MaxConcurrentReconciles: sandboxReconcileWorkers,
-			Retention:               retentionConfig,
+			MaxConcurrentReconciles:   sandboxReconcileWorkers,
+			Retention:                 retentionConfig,
+			OnSandboxFinalizerRemoved: onSandboxFinalizerRemoved,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register Sandbox controller")
 			os.Exit(1)
@@ -342,6 +357,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxSnapshotReconciler{
 			Client: manager.GetClient(), DurableReader: durableClient, ManifestDeleter: snapshotManifestDeleter,
 			Scheme: manager.GetScheme(), Orchestrator: orchestrator,
+			MaxConcurrentReconciles: snapshotReconcileWorkers,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)
@@ -374,6 +390,12 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		klog.ErrorS(err, "Register Fastlet heartbeat Pod informer")
 		os.Exit(1)
 	}
+	if volumeClaimTracker != nil {
+		if err := volumeClaimTracker.RegisterInformer(runContext, manager.GetCache()); err != nil {
+			klog.ErrorS(err, "Register Sandbox informer for VolumeClaimTracker")
+			os.Exit(1)
+		}
+	}
 	if err := manager.Add(heartbeatLoop); err != nil {
 		klog.ErrorS(err, "Register Fastlet heartbeat loop")
 		os.Exit(1)
@@ -397,8 +419,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			os.Exit(1)
 		}
 		defer listener.Close()
-		var grpcServer *grpc.Server
 		var tlsConfig *tls.Config
+		var callerAuth *fastpath.CallerAuthenticator
 		if fastPathAuthEnabled {
 			tlsConfig, err = fastPathTLS(fastPathCert, fastPathKey)
 			if err != nil {
@@ -410,28 +432,22 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 				klog.ErrorS(err, "Load FastPath caller policy")
 				os.Exit(1)
 			}
-			callerAuth, err := fastpath.NewCallerAuthenticator(fastletAuthIssuer, grants, nil)
+			callerAuth, err = fastpath.NewCallerAuthenticator(fastletAuthIssuer, grants, nil)
 			if err != nil {
 				klog.ErrorS(err, "Initialize FastPath caller authentication")
 				os.Exit(1)
 			}
-			grpcServer = grpc.NewServer(
-				grpc.Creds(credentials.NewTLS(tlsConfig)),
-				grpc.ChainUnaryInterceptor(callerAuth.UnaryInterceptor, observability.UnaryServerInterceptor("fastpath")),
-				grpc.ChainStreamInterceptor(callerAuth.StreamInterceptor),
-			)
 		} else {
 			klog.InfoS("FastPath caller authentication disabled; serving legacy plaintext gRPC")
-			grpcServer = grpc.NewServer(
-				grpc.ChainUnaryInterceptor(observability.UnaryServerInterceptor("fastpath")),
-			)
 		}
+		grpcServer := newFastPathGRPCServer(tlsConfig, callerAuth)
 		fastpathv2.RegisterFastPathServiceServer(grpcServer, &fastpath.Server{
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
-			Retention:       retentionConfig,
-			ManifestDeleter: snapshotManifestDeleter,
+			Retention:          retentionConfig,
+			ManifestDeleter:    snapshotManifestDeleter,
+			VolumeClaimTracker: volumeClaimTracker,
 		})
 		httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer)
 		if httpServer != nil {
@@ -455,10 +471,19 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			httpServer.Listener = httpListener
 		}
 		if err := manager.Add(&fastPathServer{
-			address:             fastPathAddress,
-			grpcServer:          grpcServer,
-			grpcListener:        listener,
-			httpServer:          httpServer,
+			address:      fastPathAddress,
+			grpcServer:   grpcServer,
+			grpcListener: listener,
+			httpServer:   httpServer,
+			beforeServe: func(ctx context.Context) error {
+				if !manager.GetCache().WaitForCacheSync(ctx) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("informer cache stopped before synchronization completed")
+				}
+				return volumeClaimTracker.Hydrate(ctx, manager.GetCache())
+			},
 			gracefulStopTimeout: defaultFastPathGracefulStopTimeout,
 		}); err != nil {
 			klog.ErrorS(err, "Register FastPath server")
@@ -609,8 +634,29 @@ func parseCacheNamespaces(value string) map[string]struct{} {
 	return namespaces
 }
 
+const (
+	defaultSandboxReconcileWorkers  = 32
+	defaultSnapshotReconcileWorkers = 8
+	defaultKubeClientQPS            = 100.0
+	defaultKubeClientBurst          = 200
+)
+
+func validateSandboxReconcileWorkers(workers int) error {
+	if workers <= 0 {
+		return errors.New("sandbox-reconcile-workers must be greater than zero")
+	}
+	return nil
+}
+
+func validateSnapshotReconcileWorkers(workers int) error {
+	if workers <= 0 {
+		return errors.New("snapshot-reconcile-workers must be greater than zero")
+	}
+	return nil
+}
+
 // validateKubeClientTuning requires qps and burst to be set as a pair and to
-// stay non-negative; zero keeps the client-go defaults.
+// stay non-negative; zero keeps the controller-runtime defaults.
 func validateKubeClientTuning(qps float64, burst int) error {
 	if (qps == 0) != (burst == 0) {
 		return errors.New("kube-client-qps and kube-client-burst must be set together")
@@ -619,6 +665,14 @@ func validateKubeClientTuning(qps float64, burst int) error {
 		return errors.New("kube-client-qps and kube-client-burst must not be negative")
 	}
 	return nil
+}
+
+func applyKubeClientTuning(cfg *rest.Config, qps float64, burst int) {
+	if cfg == nil || qps <= 0 {
+		return
+	}
+	cfg.QPS = float32(qps)
+	cfg.Burst = burst
 }
 
 // validateControllerCacheScoping rejects a scoped controller-role cache that

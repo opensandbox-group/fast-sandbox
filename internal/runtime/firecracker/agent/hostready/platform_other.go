@@ -30,7 +30,7 @@ func statFS(string) (FsStat, error) {
 	return FsStat{}, errors.New("statfs probes require linux")
 }
 
-// kernelRelease returns uname -r via the host command (best effort).
+// kernelRelease is unsupported off linux.
 func kernelRelease() (string, error) {
 	return "", errors.New("uname probes require linux")
 }
@@ -43,6 +43,10 @@ func cpuFlags() ([]string, error) {
 // memAvailable is unsupported off linux.
 func memAvailable() (int64, error) {
 	return 0, errors.New("meminfo probes require linux")
+}
+
+func maxMapCount() (int64, error) {
+	return 0, errors.New("vm.max_map_count probes require linux")
 }
 
 // reflinkProbe is unsupported off linux (FICLONE is a linux ioctl).

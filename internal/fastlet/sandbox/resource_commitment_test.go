@@ -14,7 +14,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletaction "fast-sandbox/internal/fastlet/action"
-	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -293,15 +292,100 @@ func TestResourceCommitmentCreateFailedThenDelete(t *testing.T) {
 	checkResourceCommitments(t, m, "0", "0", true)
 }
 
+func TestResourceCommitmentAsyncBootFailureCleanup(t *testing.T) {
+	newFailingBoot := func(t *testing.T) (*SandboxManager, *admissionRuntime, *fastletapi.CreateSandboxRequest, func()) {
+		t.Helper()
+		runtime := newAdmissionRuntime()
+		runtime.ensureError = errors.New("injected async boot failure")
+		deliveryRelease, releaseDelivery := commitmentBarrier(t)
+		driver := &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease}
+		m, profile := newResourceAwareAdmissionManager(t, driver, 5, "4", "12Gi")
+		return m, runtime, resourceAwareRequest("cold-failure", profile), releaseDelivery
+	}
+
+	t.Run("capacity is held until cleanup succeeds", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		deleteBlock, finishDelete := commitmentBarrier(t)
+		runtime.deleteEntered, runtime.deleteBlock = make(chan struct{}, 1), deleteBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.deleteEntered)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		finishDelete()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateFailed)
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("failed cleanup holds capacity until Delete", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		runtime.deleteError = errors.New("injected cleanup failure")
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateCleanupFailed)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		statuses := m.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		require.Equal(t, fastletapi.RuntimeStateFailed, statuses[0].Runtime.State)
+		require.Contains(t, statuses[0].Runtime.Message, "injected async boot failure")
+		require.Contains(t, statuses[0].Runtime.Message, "injected cleanup failure")
+
+		runtime.mu.Lock()
+		runtime.deleteError = nil
+		runtime.mu.Unlock()
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("Delete during cleanup removes the Sandbox", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		deleteBlock, finishDelete := commitmentBarrier(t)
+		runtime.deleteEntered, runtime.deleteBlock = make(chan struct{}, 1), deleteBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.deleteEntered)
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		checkResourceCommitments(t, m, "1", "5Gi", true)
+		finishDelete()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		checkResourceCommitments(t, m, "0", "0", true)
+	})
+
+	t.Run("Delete during boot owns the cleanup", func(t *testing.T) {
+		m, runtime, req, releaseDelivery := newFailingBoot(t)
+		ensureBlock, finishEnsure := commitmentBarrier(t)
+		runtime.ensureEntered, runtime.ensureBlock = make(chan struct{}, 1), ensureBlock
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+
+		waitForCommitmentBarrier(t, runtime.ensureEntered)
+		_, err = m.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		finishEnsure()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, "")
+		_, deletes := runtime.counts()
+		require.Equal(t, 1, deletes)
+	})
+}
+
 func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.allocation = fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{
-		IP: "172.30.0.2", Gateway: "172.30.0.1", PrivateCIDR: "172.30.0.0/24", HostVeth: "host-v2",
+		IP: "172.30.0.2", Gateway: "172.30.0.1", PrivateCIDR: "172.30.0.0/24", HostVeth: "host-a",
 	}}
-	caller := &strictDeleteActionCaller{failRead: true, failRemove: true}
-	actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+	caller := &restartAwareActionCaller{instance: "handler-1"}
+	actions, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
 		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
+	}}, caller)
 	require.NoError(t, err)
 	actions.Start(t.Context())
 	require.Eventually(t, actions.Ready, 3*time.Second, time.Millisecond)
@@ -311,8 +395,8 @@ func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	config.ActionManager, config.RoutePublisher = actions, publisher
 	m, err := newTestSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
-	req := resourceAwareRequest("strict-owner", profile)
-	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
+	req := resourceAwareRequest("binding-rollback", profile)
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "undeclared", Input: "{}"}}
 	req.Completion = fastletapi.CreateCompletionReady
 	response, err := m.CreateSandbox(t.Context(), req)
 	requireFastletCode(t, err, fastletapi.ErrorActionUnavailable)
@@ -322,22 +406,12 @@ func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	ensures, _ := runtime.counts()
 	require.Zero(t, ensures)
 
-	caller.mu.Lock()
-	caller.failRead = false
-	caller.mu.Unlock()
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
 	createCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	_, err = m.CreateSandbox(createCtx, req)
 	require.NoError(t, err)
 	deleteReq := &fastletapi.DeleteSandboxRequest{Identity: req.Identity}
-	_, err = m.DeleteSandbox(deleteReq)
-	requireFastletCode(t, err, fastletapi.ErrorActionUnavailable)
-	waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateTerminating)
-	checkResourceCommitments(t, m, "1", "5Gi", true)
-
-	caller.mu.Lock()
-	caller.failRemove = false
-	caller.mu.Unlock()
 	_, err = m.DeleteSandbox(deleteReq)
 	require.NoError(t, err)
 	waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateDeleteFailed)
@@ -518,7 +592,7 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 		base.sandboxes[record.Config.Identity.SandboxUID] = record
 	}
 	base.mu.Unlock()
-	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.Sandbox, _ runtimecontract.RetireOwner) error {
+	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.Sandbox) error {
 		return base.DeleteSandbox(ctx, cleaned.Config.Identity)
 	}
 	// Only the final inventory contributes new commitments.
@@ -593,4 +667,87 @@ func BenchmarkResourceCommitmentRead(b *testing.B) {
 			}
 		})
 	}
+}
+
+type coldResumeBootRuntime struct {
+	*commitmentImageRuntime
+	deliverErr error
+}
+
+func (r *coldResumeBootRuntime) DeliverCheckpoint(ctx context.Context, _ *fastletapi.RestoreSpec) (ImageDeliveryStatus, error) {
+	if !r.deliveryStarted.Swap(true) {
+		return ImageDelivering, nil
+	}
+	select {
+	case <-r.deliveryRelease:
+		if r.deliverErr != nil {
+			return ImageDelivering, r.deliverErr
+		}
+		return ImageDelivered, nil
+	case <-ctx.Done():
+		return ImageDelivering, ctx.Err()
+	}
+}
+
+func TestColdResumePreLaunchFailureSetsCheckpointPreserved(t *testing.T) {
+	runCase := func(t *testing.T, ensureErr error, deleteErr error, wantPhase string, wantPreserved bool) {
+		t.Helper()
+		runtime := newAdmissionRuntime()
+		runtime.ensureError = ensureErr
+		runtime.deleteError = deleteErr
+		deliveryRelease, releaseDelivery := commitmentBarrier(t)
+		driver := &coldResumeBootRuntime{
+			commitmentImageRuntime: &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease},
+		}
+		m, profile := newResourceAwareAdmissionManager(t, driver, 5, "4", "12Gi")
+		req := resourceAwareRequest("cold-resume-vault", profile)
+		req.Sandbox.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/default/cold-resume-vault/manifest.json",
+			ArtifactDigest: "sha256:cold1",
+		}
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, wantPhase)
+
+		resp, err := m.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		require.NotNil(t, resp.Sandbox)
+		require.Equal(t, fastletapi.RuntimeStateFailed, resp.Sandbox.Runtime.State)
+		require.Equal(t, wantPreserved, resp.Sandbox.Runtime.CheckpointPreserved)
+	}
+
+	t.Run("pre-launch ErrCheckpointPreserved with clean cleanup sets CheckpointPreserved=true", func(t *testing.T) {
+		runCase(t, fmt.Errorf("%w: import vault state: unknown kid", runtimecontract.ErrCheckpointPreserved), nil, sandboxStateCreateFailed, true)
+	})
+	t.Run("post-launch or generic error keeps CheckpointPreserved=false", func(t *testing.T) {
+		runCase(t, errors.New("guest crashed after thaw"), nil, sandboxStateCreateFailed, false)
+	})
+	t.Run("failed cleanup clears CheckpointPreserved=false", func(t *testing.T) {
+		runCase(t, fmt.Errorf("%w: import vault state: unknown kid", runtimecontract.ErrCheckpointPreserved), errors.New("cleanup error"), sandboxStateCreateCleanupFailed, false)
+	})
+	t.Run("DeliverCheckpoint failure before EnsureSandbox sets CheckpointPreserved=true", func(t *testing.T) {
+		runtime := newAdmissionRuntime()
+		deliveryRelease, releaseDelivery := commitmentBarrier(t)
+		driver := &coldResumeBootRuntime{
+			commitmentImageRuntime: &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease},
+			deliverErr:             errors.New("transient S3 artifact download error"),
+		}
+		m, profile := newResourceAwareAdmissionManager(t, driver, 5, "4", "12Gi")
+		req := resourceAwareRequest("cold-resume-deliver-fail", profile)
+		req.Sandbox.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/default/cold-resume-deliver-fail/manifest.json",
+			ArtifactDigest: "sha256:colddel1",
+		}
+		_, err := m.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		releaseDelivery()
+		waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateCreateFailed)
+
+		resp, err := m.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		require.NotNil(t, resp.Sandbox)
+		require.Equal(t, fastletapi.RuntimeStateFailed, resp.Sandbox.Runtime.State)
+		require.True(t, resp.Sandbox.Runtime.CheckpointPreserved, "artifact delivery failure before EnsureSandbox must preserve checkpoint")
+	})
 }

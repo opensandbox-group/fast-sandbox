@@ -272,7 +272,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	if _, err := linkRootfsDrive(layout.runtime, rootfsDevPath); err != nil {
 		return err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog, metadata.Machine.PCIEnabled)
 	if err != nil {
 		return err
 	}
@@ -402,12 +402,14 @@ func attachSandboxDevice(ctx context.Context, attach func(context.Context, strin
 	if err := persistBefore(); err != nil {
 		return "", err
 	}
-	devID, devPath, err := attach(ctx, (*record).Config)
+	var stamp ublkdSocketStamp
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &stamp)
+	devID, devPath, err := attach(captureCtx, (*record).Config)
 	if err != nil {
 		(*record).addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return "", err
 	}
-	(*record).DevID, (*record).DevPath = devID, devPath
+	(*record).DevID, (*record).DevPath, (*record).Socket = devID, devPath, stamp.toRecord()
 	return devPath, persistAfter()
 }
 

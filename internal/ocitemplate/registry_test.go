@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1103,4 +1104,100 @@ func (m missingTagMetadataRepo) Resolve(ctx context.Context, reference string) (
 		return oci.Descriptor{}, errdef.ErrNotFound
 	}
 	return m.MetadataRepository.Resolve(ctx, reference)
+}
+
+func TestPushPreparedUploadsAllBlobsBeforeAnyManifest(t *testing.T) {
+	t.Run("cancel-during-snapfiles-blob-leaves-no-orphan-rootfs-tag", func(t *testing.T) {
+		baseCtx := t.Context()
+		handler := registrytest.New()
+		dir := localPairFixture(t)
+
+		var manifestPutCount atomic.Int32
+		var cancelUpload context.CancelFunc
+		var snapLayerDigest string
+
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+				manifestPutCount.Add(1)
+			}
+			if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/blobs/uploads/") &&
+				snapLayerDigest != "" && r.URL.Query().Get("digest") == snapLayerDigest {
+				if cancelUpload != nil {
+					cancelUpload()
+				}
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		dest := strings.TrimPrefix(server.URL, "https://") + "/ns/cancel:cp-cancel"
+		prepared, err := PreparePublish(baseCtx, dir, dest, []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.Len(t, prepared.images, 2)
+		require.NotEmpty(t, prepared.images[1].manifest.Layers)
+		snapLayerDigest = prepared.images[1].manifest.Layers[0].Digest.String()
+
+		pushCtx, cancel := context.WithCancel(baseCtx)
+		cancelUpload = cancel
+		defer cancel()
+
+		err = PushPrepared(pushCtx, prepared, dir, nil)
+		require.Error(t, err)
+		require.Zero(t, manifestPutCount.Load(), "no manifest tag may be pushed before all blobs across both images complete")
+
+		repo, _, err := Repository(dest, nil)
+		require.NoError(t, err)
+		_, err = repo.Resolve(baseCtx, "cp-cancel_rootfs")
+		require.ErrorIs(t, err, errdef.ErrNotFound, "canceled Full upload must not leave an orphan _rootfs tag")
+		_, err = repo.Resolve(baseCtx, "cp-cancel_snapfiles")
+		require.ErrorIs(t, err, errdef.ErrNotFound)
+	})
+
+	t.Run("manifest-order-remains-rootfs-then-snapfiles-after-all-blobs", func(t *testing.T) {
+		ctx := t.Context()
+		handler := registrytest.New()
+		var (
+			mu         sync.Mutex
+			seenEvents []string
+		)
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				mu.Lock()
+				switch {
+				case strings.Contains(r.URL.Path, "/blobs/uploads/"):
+					seenEvents = append(seenEvents, "blob")
+				case strings.HasSuffix(r.URL.Path, "/manifests/cp-order_rootfs"):
+					seenEvents = append(seenEvents, "manifest:rootfs")
+				case strings.HasSuffix(r.URL.Path, "/manifests/cp-order_snapfiles"):
+					seenEvents = append(seenEvents, "manifest:snapfiles")
+				}
+				mu.Unlock()
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		dir := localPairFixture(t)
+		dest := strings.TrimPrefix(server.URL, "https://") + "/ns/order:cp-order"
+		prepared, err := PreparePublish(ctx, dir, dest, []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+
+		mu.Lock()
+		events := append([]string(nil), seenEvents...)
+		mu.Unlock()
+		require.GreaterOrEqual(t, len(events), 3)
+		require.Equal(t, "manifest:rootfs", events[len(events)-2])
+		require.Equal(t, "manifest:snapfiles", events[len(events)-1])
+		for _, ev := range events[:len(events)-2] {
+			require.Equal(t, "blob", ev, "all blob PUTs must precede all manifest PUTs")
+		}
+	})
 }

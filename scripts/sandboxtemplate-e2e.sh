@@ -176,6 +176,7 @@ else
             -e SANDBOX_TEMPLATE_WORKDIR=/build \
             -e SANDBOX_TEMPLATE_IMAGE_TAR=/input/image.tar \
             -e SANDBOX_TEMPLATE_ALLOW_NO_PUBLISH=1 \
+            -e FSB_NATIVE_PCI_ENABLED="${FSB_NATIVE_PCI_ENABLED:-0}" \
             -e POD_NAME=e2e-pod -e POD_NAMESPACE=default \
             "$BUILDER_IMAGE"
     }
@@ -227,12 +228,17 @@ for fmt in "${FORMATS[@]}"; do
     assert "vmstate.snap exists" test -s "$BUILD/vmstate.snap"
     assert "memory.snap exists" test -s "$BUILD/memory.snap"
     assert "manifest.json exists" test -s "$BUILD/manifest.json"
+    if [[ "$fmt" == native && "${FSB_NATIVE_PCI_ENABLED:-0}" == 1 ]]; then
+        assert "manifest records opted-in native PCI" jq -e '.machine.pciEnabled == true' "$BUILD/manifest.json"
+    else
+        assert "manifest leaves PCI disabled" jq -e '.machine.pciEnabled != true' "$BUILD/manifest.json"
+    fi
     assert "SHA256SUMS exists" test -s "$BUILD/SHA256SUMS"
     assert "guest reached readiness" grep -q "SANDBOX_READY" "$BUILD/boot.console.log"
     assert "snapshot restore produced a guest heartbeat" grep -q "SANDBOX_HEARTBEAT" "$BUILD/restore.console.log"
     assert "manifest records the baked guest network" jq -e '.guestNetwork.iface == "eth0" and .guestNetwork.ip == "172.30.0.3" and .guestNetwork.mac == "02:00:00:00:00:01" and .guestNetwork.gateway == "172.30.0.1"' "$BUILD/manifest.json"
     assert "boot args bake the static guest IP" grep -q "ip=172.30.0.3::172.30.0.1:255.255.255.0::eth0:off" "$BUILD/boot.console.log"
-    assert "manifest marks the template booted and restore-validated" jq -e '.validation.booted == true and .validation.restored == true' "$BUILD/manifest.json"
+    assert "manifest lists the full native snapshot" jq -e '.files | has("rootfs.ext4") and has("vmstate.snap") and has("memory.snap")' "$BUILD/manifest.json"
 
     # --- env contract --------------------------------------------------------
     # Assert the exact merge semantics from both sides: the baked

@@ -9,9 +9,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	fastletaction "fast-sandbox/internal/fastlet/action"
-	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -135,60 +132,43 @@ func TestTerminalFailureWriteFencesDeleteAndReplacement(t *testing.T) {
 }
 
 func TestTerminalFailureCleanupHandsOffConcurrentDelete(t *testing.T) {
-	for _, strict := range []bool{false, true} {
-		name := "legacy-actions"
-		if strict {
-			name = "strict-actions"
-		}
-		t.Run(name, func(t *testing.T) {
-			runtime := &terminalFailureBarrierRuntime{
-				terminalFailureMockRuntime: &terminalFailureMockRuntime{MockRuntime: NewMockRuntime()},
-				cleanupEntered:             make(chan struct{}), cleanupRelease: make(chan struct{}),
-			}
-			var release sync.Once
-			releaseCleanup := func() { release.Do(func() { close(runtime.cleanupRelease) }) }
-			t.Cleanup(releaseCleanup)
-			config := SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"}
-			version := actionapi.APIVersion
-			if strict {
-				version = actionapi.APIVersionV2
-				actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-					Name: "egress", TargetHTTPPort: 18080,
-				}}, version, &strictDeleteActionCaller{})
-				require.NoError(t, err)
-				config.ActionManager = actions
-			}
-			manager, err := newTestSandboxManagerWithConfig(runtime, config)
-			require.NoError(t, err)
-			request := ensureRequest("terminal-cleanup", 7, 1)
-			metadata := &SandboxMetadata{
-				Config: fastletapi.RuntimeSandboxConfig{Identity: request.Identity, ActionsAPIVersion: version, Desired: request.Sandbox},
-				Phase:  sandboxStateRunning, AppliedGeneration: 7,
-			}
-			manager.sandboxes[request.Identity.SandboxUID] = metadata
-			exited := *metadata
-			exited.Phase = "Stopped"
-			runtime.sandboxes[request.Identity.SandboxUID] = &exited
-			manager.GetSandboxStatuses(t.Context())
-			select {
-			case <-runtime.cleanupEntered:
-			case <-time.After(time.Second):
-				t.Fatal("terminal worker did not reach physical cleanup")
-			}
-
-			_, err = manager.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
-			require.NoError(t, err)
-			require.False(t, runtime.GetDeleteCalled(), "ordinary Delete must not overlap terminal cleanup")
-			releaseCleanup()
-			require.Eventually(t, func() bool {
-				manager.mu.RLock()
-				defer manager.mu.RUnlock()
-				return manager.sandboxes[request.Identity.SandboxUID] == nil
-			}, time.Second, time.Millisecond, "the terminal worker must hand off both Terminating and Deleting")
-			require.True(t, runtime.GetDeleteCalled())
-			require.False(t, runtime.HasSandbox(request.Identity.SandboxUID))
-		})
+	runtime := &terminalFailureBarrierRuntime{
+		terminalFailureMockRuntime: &terminalFailureMockRuntime{MockRuntime: NewMockRuntime()},
+		cleanupEntered:             make(chan struct{}), cleanupRelease: make(chan struct{}),
 	}
+	var release sync.Once
+	releaseCleanup := func() { release.Do(func() { close(runtime.cleanupRelease) }) }
+	t.Cleanup(releaseCleanup)
+	config := SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"}
+	manager, err := newTestSandboxManagerWithConfig(runtime, config)
+	require.NoError(t, err)
+	request := ensureRequest("terminal-cleanup", 7, 1)
+	metadata := &SandboxMetadata{
+		Config: fastletapi.RuntimeSandboxConfig{Identity: request.Identity, Desired: request.Sandbox},
+		Phase:  sandboxStateRunning, AppliedGeneration: 7,
+	}
+	manager.sandboxes[request.Identity.SandboxUID] = metadata
+	exited := *metadata
+	exited.Phase = "Stopped"
+	runtime.sandboxes[request.Identity.SandboxUID] = &exited
+	manager.GetSandboxStatuses(t.Context())
+	select {
+	case <-runtime.cleanupEntered:
+	case <-time.After(time.Second):
+		t.Fatal("terminal worker did not reach physical cleanup")
+	}
+
+	_, err = manager.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: request.Identity})
+	require.NoError(t, err)
+	require.False(t, runtime.GetDeleteCalled(), "ordinary Delete must not overlap terminal cleanup")
+	releaseCleanup()
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes[request.Identity.SandboxUID] == nil
+	}, time.Second, time.Millisecond, "the terminal worker must hand off both Terminating and Deleting")
+	require.True(t, runtime.GetDeleteCalled())
+	require.False(t, runtime.HasSandbox(request.Identity.SandboxUID))
 }
 
 type exitedCaptureRuntime struct{ *terminalFailureMockRuntime }

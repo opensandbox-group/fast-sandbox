@@ -288,3 +288,155 @@ func TestNativeRootfsRequiresDistinctCapability(t *testing.T) {
 		require.Equal(t, native, called)
 	}
 }
+
+func TestCreateSnapshotHandlesNilResponseOnError(t *testing.T) {
+	tests := []struct {
+		name            string
+		response        *fastletapi.CreateSnapshotResponse
+		callErr         error
+		wantSnapshotID  string
+		wantUnknownErr  bool
+		wantWrappedErr  error
+		wantFastletCode fastletapi.FastletErrorCode
+	}{
+		{
+			name:           "transport timeout returns nil response",
+			response:       nil,
+			callErr:        context.DeadlineExceeded,
+			wantUnknownErr: true,
+			wantWrappedErr: context.DeadlineExceeded,
+		},
+		{
+			name:            "fastlet error with nil response",
+			response:        nil,
+			callErr:         &fastletapi.FastletError{Code: fastletapi.ErrorAuthUnavailable, Message: "token mint failed", Retryable: true},
+			wantFastletCode: fastletapi.ErrorAuthUnavailable,
+		},
+		{
+			name:           "nil response with nil error",
+			response:       nil,
+			callErr:        nil,
+			wantUnknownErr: true,
+		},
+		{
+			name: "fastlet error with partial snapshot preserves observation",
+			response: &fastletapi.CreateSnapshotResponse{
+				Snapshot: &fastletapi.SnapshotStatus{SnapshotID: "snap-existing", Phase: fastletapi.SnapshotPhasePending},
+			},
+			callErr:         &fastletapi.FastletError{Code: fastletapi.ErrorSnapshotInProgress, Message: "snapshot in progress"},
+			wantSnapshotID:  "snap-existing",
+			wantFastletCode: fastletapi.ErrorSnapshotInProgress,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o, fastletClient, sandbox, snapshot := newSnapshotDispatchHarness(t, nil)
+			fastletClient.createSnapshot = func(_ string, _ *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+				return tc.response, tc.callErr
+			}
+
+			var (
+				observed *fastletapi.SnapshotStatus
+				err      error
+			)
+			require.NotPanics(t, func() {
+				observed, err = o.CreateSnapshot(t.Context(), snapshot, sandbox)
+			})
+			require.Error(t, err)
+			if tc.wantUnknownErr {
+				require.ErrorIs(t, err, ErrUnknownFastletOutcome)
+			}
+			if tc.wantWrappedErr != nil {
+				require.ErrorIs(t, err, tc.wantWrappedErr)
+			}
+			if tc.wantFastletCode != "" {
+				var failure *fastletapi.FastletError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, tc.wantFastletCode, failure.Code)
+			}
+			if tc.wantSnapshotID == "" {
+				require.Nil(t, observed)
+			} else {
+				require.NotNil(t, observed)
+				require.Equal(t, tc.wantSnapshotID, observed.SnapshotID)
+			}
+		})
+	}
+}
+
+func TestCreateCheckpointHandlesNilResponseOnError(t *testing.T) {
+	tests := []struct {
+		name            string
+		response        *fastletapi.CreateSnapshotResponse
+		callErr         error
+		wantSnapshotID  string
+		wantUnknownErr  bool
+		wantWrappedErr  error
+		wantFastletCode fastletapi.FastletErrorCode
+	}{
+		{
+			name:           "transport timeout returns nil response",
+			response:       nil,
+			callErr:        context.DeadlineExceeded,
+			wantUnknownErr: true,
+			wantWrappedErr: context.DeadlineExceeded,
+		},
+		{
+			name:            "fastlet error with nil response",
+			response:        nil,
+			callErr:         &fastletapi.FastletError{Code: fastletapi.ErrorAuthUnavailable, Message: "token mint failed", Retryable: true},
+			wantFastletCode: fastletapi.ErrorAuthUnavailable,
+		},
+		{
+			name:           "nil response with nil error",
+			response:       nil,
+			callErr:        nil,
+			wantUnknownErr: true,
+		},
+		{
+			name: "fastlet error with partial checkpoint preserves observation",
+			response: &fastletapi.CreateSnapshotResponse{
+				Snapshot: &fastletapi.SnapshotStatus{SnapshotID: "ckpt-existing", Phase: fastletapi.SnapshotPhasePending},
+			},
+			callErr:         &fastletapi.FastletError{Code: fastletapi.ErrorSnapshotInProgress, Message: "checkpoint in progress"},
+			wantSnapshotID:  "ckpt-existing",
+			wantFastletCode: fastletapi.ErrorSnapshotInProgress,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o, fastletClient, sandbox, _ := newSnapshotDispatchHarness(t, nil)
+			fastletClient.createSnapshot = func(_ string, _ *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+				return tc.response, tc.callErr
+			}
+
+			var (
+				observed *fastletapi.SnapshotStatus
+				err      error
+			)
+			require.NotPanics(t, func() {
+				observed, err = o.CreateCheckpoint(t.Context(), sandbox, "ckpt-uid-a")
+			})
+			require.Error(t, err)
+			if tc.wantUnknownErr {
+				require.ErrorIs(t, err, ErrUnknownFastletOutcome)
+			}
+			if tc.wantWrappedErr != nil {
+				require.ErrorIs(t, err, tc.wantWrappedErr)
+			}
+			if tc.wantFastletCode != "" {
+				var failure *fastletapi.FastletError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, tc.wantFastletCode, failure.Code)
+			}
+			if tc.wantSnapshotID == "" {
+				require.Nil(t, observed)
+			} else {
+				require.NotNil(t, observed)
+				require.Equal(t, tc.wantSnapshotID, observed.SnapshotID)
+			}
+		})
+	}
+}

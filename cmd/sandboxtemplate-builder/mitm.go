@@ -34,17 +34,30 @@ func renderMITMCAReadinessGate(spec apiv1alpha2.SandboxTemplateSpec) string {
 	// Penultimate base64 line sits inside the signature, avoiding ASN.1 header collisions.
 	return `mitm_ca_line="$(grep -v '^-----' ` + guestMITMCertPath + ` 2>/dev/null | tail -n 2 | head -n 1 || true)"
 if [ -z "$mitm_ca_line" ]; then
+  echo "mitm_ca_gate: missing or empty baked CA at ` + guestMITMCertPath + ` (exists=$([ -f ` + guestMITMCertPath + ` ] && echo yes || echo no), non_empty=$([ -s ` + guestMITMCertPath + ` ] && echo yes || echo no))"
   echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
   exit 1
 fi
 if command -v update-ca-certificates >/dev/null 2>&1; then
-  if [ ! -s /usr/local/share/ca-certificates/opensandbox-mitmproxy-ca.crt ] || ! grep -Fq "$mitm_ca_line" /etc/ssl/certs/ca-certificates.crt 2>/dev/null; then
+  if [ ! -s /usr/local/share/ca-certificates/opensandbox-mitmproxy-ca.crt ]; then
+    echo "mitm_ca_gate: debian anchor missing or empty at /usr/local/share/ca-certificates/opensandbox-mitmproxy-ca.crt (exists=$([ -f /usr/local/share/ca-certificates/opensandbox-mitmproxy-ca.crt ] && echo yes || echo no))"
+    echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
+    exit 1
+  fi
+  if ! grep -Fq "$mitm_ca_line" /etc/ssl/certs/ca-certificates.crt 2>/dev/null; then
+    echo "mitm_ca_gate: baked CA line absent from /etc/ssl/certs/ca-certificates.crt (exists=$([ -f /etc/ssl/certs/ca-certificates.crt ] && echo yes || echo no), non_empty=$([ -s /etc/ssl/certs/ca-certificates.crt ] && echo yes || echo no))"
     echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
     exit 1
   fi
   echo "mitm CA verified in system trust store (update-ca-certificates)"
 elif command -v update-ca-trust >/dev/null 2>&1; then
-  if [ ! -s /etc/pki/ca-trust/source/anchors/opensandbox-mitmproxy-ca.pem ] || ! grep -Fq "$mitm_ca_line" /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem 2>/dev/null; then
+  if [ ! -s /etc/pki/ca-trust/source/anchors/opensandbox-mitmproxy-ca.pem ]; then
+    echo "mitm_ca_gate: rhel anchor missing or empty at /etc/pki/ca-trust/source/anchors/opensandbox-mitmproxy-ca.pem (exists=$([ -f /etc/pki/ca-trust/source/anchors/opensandbox-mitmproxy-ca.pem ] && echo yes || echo no))"
+    echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
+    exit 1
+  fi
+  if ! grep -Fq "$mitm_ca_line" /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem 2>/dev/null; then
+    echo "mitm_ca_gate: baked CA line absent from /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (exists=$([ -f /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ] && echo yes || echo no), non_empty=$([ -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ] && echo yes || echo no))"
     echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
     exit 1
   fi

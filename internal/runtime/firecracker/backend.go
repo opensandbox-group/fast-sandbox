@@ -18,6 +18,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/guestcontrol"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -25,6 +26,7 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	"fast-sandbox/internal/ublkd"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 // BackendConfig carries every dependency of the Firecracker DirectVM backend at
@@ -42,6 +44,7 @@ type BackendConfig struct {
 	StateMover        runtimecontract.StateMover
 	AgentSocket       string
 	BoundedRootfsBoot bool
+	VolumeDriver      volumecontract.VolumeDriver
 
 	// Optional overrides for in-process testing and custom wiring.
 	Runner                      fastletnetwork.CommandRunner
@@ -63,6 +66,9 @@ type BackendConfig struct {
 	ResolveRootfsKernel         func(manifest artifacts.VMManifest) (string, error)
 	CutOCIUpper                 func(ctx context.Context, ociRoot, sandboxID, stagingDir string, policy upperCopyPolicy) error
 	SyncGuestClock              func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
+	StageJailVolume             func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
+	MountGuestVolumes           func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
+	QuiesceGuestVolumes         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error)
 	ImageGCInterval             time.Duration
 	ImageCacheLimitBytes        int64
 	ImageDeliveryAttemptTimeout time.Duration
@@ -177,6 +183,9 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		TriggerImageGC:         services.TriggerImageGC,
 		ReclaimCheckpointBlobs: services.reclaimCheckpointBlobs,
 		SyncGuestClock:         cfg.SyncGuestClock,
+		StageJailVolume:        cfg.StageJailVolume,
+		MountGuestVolumes:      cfg.MountGuestVolumes,
+		QuiesceGuestVolumes:    cfg.QuiesceGuestVolumes,
 		RunFSBVM:               cfg.RunFSBVM,
 		RootfsCaptureHooks:     cfg.RootfsCaptureHooks,
 	})
@@ -216,43 +225,10 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		PublishingLocalConsume: ociEnabledNow || cfg.AgentSocket != "" || cfg.AgentClient != nil,
 	}
 
-	dvmCfg := directvm.Config{
-		PodUID:                  cfg.FastletPodUID,
-		Namespace:               cfg.FastletNamespace,
-		ResidualProcess:         cfg.Profile.ResidualProcess,
-		StateRoot:               fcCfg.StateRoot,
-		StagingRoot:             stagingRoot,
-		Artifacts:               artifactStore,
-		Storage:                 storageAdapter,
-		RootfsCutter:            storageAdapter,
-		Store:                   instanceStore,
-		VMM:                     vmmEngine,
-		VMMState:                vmmEngine,
-		GuestInfra:              infraAdapter,
-		RestoreInfra:            infraAdapter,
-		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),
-		SnapshotChecker:         artifactStore,
-		SnapshotCleaner:         artifactStore,
-		PublishingRecorder:      artifactStore,
-		NodeCapabilities:        nodeCaps,
-		Cache:                   services,
-		ImageDelivery:           services,
-		CheckpointDelivery:      services,
-		ResourceAdmission:       services,
-		SnapshotPublishRecovery: artifactStore,
-		SnapshotPins:            artifactStore,
-	}
-	// Guard concrete pointers before interface assignment so nil managers stay
-	// untyped nil in Coordinator instead of becoming typed-nil interfaces.
-	if cfg.NetworkManager != nil {
-		dvmCfg.Network = cfg.NetworkManager
-	}
-	if cfg.RuntimeCgroups != nil {
-		dvmCfg.Cgroups = cfg.RuntimeCgroups
-	}
-	if cfg.InfraManager != nil {
-		dvmCfg.Infra = cfg.InfraManager
-	}
+	dvmCfg := buildFirecrackerDirectVMConfig(
+		cfg, fcCfg, stagingRoot, ociRoot, nodeCaps,
+		artifactStore, storageAdapter, instanceStore, vmmEngine, infraAdapter, services,
+	)
 
 	if err := probeAtomicCgroupLaunch(ctx, cfg.RuntimeCgroups, cfg.ProcessRunner); err != nil {
 		return AssembledBackend{}, err
@@ -297,6 +273,61 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 	}, nil
 }
 
+func buildFirecrackerDirectVMConfig(
+	cfg BackendConfig,
+	fcCfg runtimecatalog.FirecrackerConfig,
+	stagingRoot, ociRoot string,
+	nodeCaps runtimecontract.NodeCapabilities,
+	artifactStore *ArtifactStore,
+	storageAdapter *localStorageAdapter,
+	instanceStore *FileInstanceStore,
+	vmmEngine *VMMEngine,
+	infraAdapter *guestInfraAdapter,
+	services *firecrackerBackendServices,
+) directvm.Config {
+	dvmCfg := directvm.Config{
+		PodUID:                  cfg.FastletPodUID,
+		Namespace:               cfg.FastletNamespace,
+		ResidualProcess:         cfg.Profile.ResidualProcess,
+		StateRoot:               fcCfg.StateRoot,
+		StagingRoot:             stagingRoot,
+		Artifacts:               artifactStore,
+		Storage:                 storageAdapter,
+		RootfsCutter:            storageAdapter,
+		Store:                   instanceStore,
+		VMM:                     vmmEngine,
+		VMMState:                vmmEngine,
+		GuestInfra:              infraAdapter,
+		RestoreInfra:            infraAdapter,
+		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),
+		SnapshotChecker:         artifactStore,
+		SnapshotCleaner:         artifactStore,
+		PublishingRecorder:      artifactStore,
+		NodeCapabilities:        nodeCaps,
+		Cache:                   services,
+		ImageDelivery:           services,
+		CheckpointDelivery:      services,
+		ResourceAdmission:       services,
+		SnapshotPublishRecovery: artifactStore,
+		SnapshotPins:            artifactStore,
+	}
+	// Guard concrete pointers before interface assignment so nil managers stay
+	// untyped nil in Coordinator instead of becoming typed-nil interfaces.
+	if cfg.NetworkManager != nil {
+		dvmCfg.Network = cfg.NetworkManager
+	}
+	if cfg.RuntimeCgroups != nil {
+		dvmCfg.Cgroups = cfg.RuntimeCgroups
+	}
+	if cfg.InfraManager != nil {
+		dvmCfg.Infra = cfg.InfraManager
+	}
+	if cfg.VolumeDriver != nil {
+		dvmCfg.VolumeDriver = cfg.VolumeDriver
+	}
+	return dvmCfg
+}
+
 // probeAtomicCgroupLaunch verifies CLONE_INTO_CGROUP placement against the
 // container's active seccomp and cgroup v2 delegation before OpenBackend
 // starts background workers or allows Fastlet to advertise capacity.
@@ -314,7 +345,14 @@ func probeAtomicCgroupLaunch(ctx context.Context, manager *podcgroup.RuntimeMana
 			return fmt.Errorf("atomic runtime placement probe: process runner %T does not support cgroup placement", runner)
 		}
 	}
-	path, err := os.MkdirTemp(manager.AggregateFilesystemPath(), ".launch-probe-")
+	probeParent := manager.PodFilesystemPath()
+	if probeParent == "" {
+		return errors.New("atomic runtime placement probe: Pod cgroup path is empty")
+	}
+	// Place the probe leaf directly under the Pod cgroup (sibling of
+	// fast-sandbox) so a saturated fast-sandbox/pids.max on same-Pod restart
+	// never deadlocks OpenBackend before recovery and deletes can run.
+	path, err := os.MkdirTemp(probeParent, ".launch-probe-")
 	if err != nil {
 		return fmt.Errorf("atomic runtime placement probe: %w", err)
 	}
@@ -793,6 +831,7 @@ func (s *firecrackerBackendServices) touchImage(image string) {
 
 func (s *firecrackerBackendServices) gcImageCache() {
 	reapStaleRemovingSandboxDirs(s.config.StateRoot, staleRemovingSandboxDirGrace)
+	s.pruneExpiredImageDeliveries()
 	s.mu.RLock()
 	useCount := make(map[string]int64, len(s.imageUseCount))
 	for digest, uses := range s.imageUseCount {
@@ -994,6 +1033,7 @@ func (s *firecrackerBackendServices) deliverReference(reference string, pin func
 	requireCommit := s.agentSocket != "" || s.hasAgentClient()
 	if err := verifyDeliveredImage(s.config.StateRoot, reference, requireCommit); err == nil {
 		s.touchImage(reference)
+		s.evictIdleCheckpointDelivery(reference)
 		return runtimecontract.ImageDelivered, nil
 	}
 	client, err := s.agentClientOrNil()
@@ -1064,8 +1104,50 @@ func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requir
 		entry.failedAt = time.Now()
 	}
 	entry.mu.Unlock()
-	if err != nil {
+	if err == nil {
+		s.evictIdleCheckpointDelivery(reference)
+	} else {
 		klog.ErrorS(err, "firecracker artifact delivery attempt failed", "reference", reference)
+	}
+}
+
+func (s *firecrackerBackendServices) evictIdleCheckpointDelivery(reference string) {
+	if !strings.HasPrefix(reference, "checkpoint:") {
+		return
+	}
+	key := imageKey(reference)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.imageDeliveries[key]
+	if entry == nil {
+		return
+	}
+	entry.mu.Lock()
+	idle := !entry.inFlight && entry.failedErr == nil
+	entry.mu.Unlock()
+	if idle {
+		delete(s.imageDeliveries, key)
+	}
+}
+
+func (s *firecrackerBackendServices) pruneExpiredImageDeliveries() {
+	failureWindow := s.imageDeliveryFailureWindow
+	if failureWindow <= 0 {
+		failureWindow = defaultImageDeliveryFailureWindow
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, entry := range s.imageDeliveries {
+		if entry == nil {
+			delete(s.imageDeliveries, key)
+			continue
+		}
+		entry.mu.Lock()
+		expiredFailed := !entry.inFlight && entry.failedErr != nil && time.Since(entry.failedAt) >= failureWindow
+		entry.mu.Unlock()
+		if expiredFailed {
+			delete(s.imageDeliveries, key)
+		}
 	}
 }
 

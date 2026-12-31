@@ -110,11 +110,6 @@ type Sandbox struct {
 	InfraDiagnostics []infracontract.ComponentDiagnostic
 }
 
-// RetireOwner is Fastlet's callback for completing required Action retirement
-// after a confirmed exit and before the runtime releases any resource. A
-// failure must leave those resources intact so recovery can be retried.
-type RetireOwner func(ctx context.Context, sandbox *Sandbox) error
-
 // CreateHooks carries optional lifecycle callbacks attached to EnsureSandbox's
 // context. Drivers must tolerate nil callbacks and fall back cleanly when no
 // hooks are attached.
@@ -155,16 +150,15 @@ func CreateHooksFromContext(ctx context.Context) CreateHooks {
 // backend. Single-instance operations address the full SandboxIdentity so
 // retries and stale calls stay fenced; ListSandboxes is a scoped, read-only
 // inventory whose completeness gates destructive reconciliation. Recover
-// reconciles that inventory, preserves recovery fences, and hands Fastlet
-// RetireOwner so Action retirement completes before resource release. Delete
-// must verify the exact identity inside the backend's deletion boundary
-// before any side effect.
+// reconciles that inventory and preserves recovery fences. Delete must verify
+// the exact identity inside the backend's deletion boundary before any side
+// effect.
 type SandboxRuntime interface {
 	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Sandbox, error)
 	InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*Sandbox, error)
 	DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
 	ListSandboxes(ctx context.Context) ([]*Sandbox, error)
-	Recover(ctx context.Context, retireOwner RetireOwner) ([]*Sandbox, error)
+	Recover(ctx context.Context) ([]*Sandbox, error)
 }
 
 // AccessProvider is the runtime-bound route eligibility check. It verifies
@@ -206,6 +200,9 @@ type NodeCapabilities struct {
 	// before remote upload completes, enabling Publishing local consumption
 	// (FSEP-0007).
 	PublishingLocalConsume bool
+	// Volumes reports that a VolumeDriver is wired into the runtime backend
+	// for persistent virtio-blk volume attachments (OSEP-0037).
+	Volumes bool
 }
 
 // HeartbeatTokens maps the node-scoped capability view onto the
@@ -225,6 +222,9 @@ func (n NodeCapabilities) HeartbeatTokens() []string {
 	}
 	if n.RootfsBootCreate {
 		tokens = append(tokens, fastletapi.CapabilityRootfsBootCreate)
+	}
+	if n.Volumes {
+		tokens = append(tokens, fastletapi.CapabilityVolumes)
 	}
 	return tokens
 }

@@ -72,9 +72,22 @@ func main() {
 	fmt.Printf("compiled registry credentials written to %s\n", compiledOut)
 }
 
+const dockerHubDomain = "docker.io"
+
+func isDockerHubHost(host string) bool {
+	return host == dockerHubDomain || host == "index.docker.io" || host == "registry.hub.docker.com"
+}
+
+func registryAPIHost(host string) string {
+	if isDockerHubHost(host) {
+		return "registry-1.docker.io"
+	}
+	return host
+}
+
 func newRepository(reference string, plainHTTP bool) (*remote.Repository, error) {
 	ref := parseOrFatal(reference)
-	repo, err := remote.NewRepository(ref.Registry + "/" + ref.Repository)
+	repo, err := remote.NewRepository(registryAPIHost(ref.Registry) + "/" + ref.Repository)
 	if err != nil {
 		return nil, err
 	}
@@ -89,9 +102,13 @@ func newRepository(reference string, plainHTTP bool) (*remote.Repository, error)
 // docker.io domain, and a bare single-component name implies the library
 // namespace.
 func normalizeSourceImage(reference string) string {
-	domain, remainder := "docker.io", reference
+	domain, remainder := dockerHubDomain, reference
 	if index := strings.Index(reference, "/"); index >= 0 {
 		if first := reference[:index]; first == "localhost" || strings.ContainsAny(first, ".:") {
+			rest := reference[index+1:]
+			if isDockerHubHost(first) && !strings.Contains(rest, "/") {
+				return first + "/library/" + rest
+			}
 			return reference
 		}
 	} else {
