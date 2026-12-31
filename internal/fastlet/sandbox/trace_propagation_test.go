@@ -68,6 +68,9 @@ func TestSnapshotWorkerJoinsAdmittingRequestTrace(t *testing.T) {
 		"fastlet.snapshot.worker must continue the admitting CreateSnapshot trace")
 	require.Equal(t, caller.SpanContext().SpanID(), worker[0].Parent().SpanID(),
 		"fastlet.snapshot.worker must nest directly under the admitting request span")
+	execMode, ok := observabilitytest.Attribute(worker[0], observability.ExecutionModeAttribute)
+	require.True(t, ok, "fastlet.snapshot.worker must carry fast_sandbox.execution_mode")
+	require.Equal(t, observability.ExecutionModeBackground, execMode)
 	dump := spans.Named("test.runtime.snapshot")
 	require.Len(t, dump, 1)
 	require.Equal(t, caller.SpanContext().TraceID(), dump[0].SpanContext().TraceID())
@@ -228,6 +231,9 @@ func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 	worker := spansForTrace(spans, "fastlet.delete.worker", traceID)
 	require.Len(t, worker, 1)
 	require.Equal(t, caller.SpanContext().SpanID(), worker[0].Parent().SpanID())
+	execMode, ok := observabilitytest.Attribute(worker[0], observability.ExecutionModeAttribute)
+	require.True(t, ok, "fastlet.delete.worker must carry fast_sandbox.execution_mode")
+	require.Equal(t, observability.ExecutionModeBackground, execMode)
 
 	for _, removed := range []string{"fastlet.delete.route_remove", "fastlet.delete.runtime_delete"} {
 		require.Empty(t, spansForTrace(spans, removed, traceID), "%s wrapper/micro-step should not emit a span", removed)
@@ -260,4 +266,49 @@ func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
 	} {
 		require.Empty(t, spansForTrace(spans, removed, traceID), "%s micro/wrapper stage should not emit a span", removed)
 	}
+}
+
+func TestDeleteReaperJoinsDeleteRequestTraceAndTagsBackgroundMode(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	rt := newReapingMockRuntime()
+	rt.reapFinished = make(chan fastletapi.SandboxIdentity, 1)
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity:       1,
+		FastletPodUID:  "pod-uid-a",
+		RoutePublisher: &admissionRoutePublisher{},
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-reap-trace", 1, 1)
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	ctx, caller := startCallerTrace(reqCtx)
+	resp, err := manager.DeleteSandboxContext(ctx, &fastletapi.DeleteSandboxRequest{
+		Identity:      req.Identity,
+		ReleasePaused: true,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.RuntimeReleased)
+	caller.End()
+	cancelReq()
+
+	select {
+	case <-rt.reapFinished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background reaper did not finish")
+	}
+
+	traceID := caller.SpanContext().TraceID()
+	require.Eventually(t, func() bool {
+		return len(spansForTrace(spans, "fastlet.delete.reaper", traceID)) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	reaper := spansForTrace(spans, "fastlet.delete.reaper", traceID)
+	require.Len(t, reaper, 1)
+	require.Equal(t, caller.SpanContext().SpanID(), reaper[0].Parent().SpanID())
+	execMode, ok := observabilitytest.Attribute(reaper[0], observability.ExecutionModeAttribute)
+	require.True(t, ok, "fastlet.delete.reaper must carry fast_sandbox.execution_mode")
+	require.Equal(t, observability.ExecutionModeBackground, execMode)
 }

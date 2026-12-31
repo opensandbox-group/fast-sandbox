@@ -582,7 +582,7 @@ func (m *SandboxManager) runAsyncDeleteWorker(ctx context.Context, sandboxID str
 	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), asyncDeleteAttemptTimeout)
 	defer cancel()
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(expected.Config.Identity))
-	ctx, span := observability.Start(ctx, "fastlet.delete.worker")
+	ctx, span := observability.Start(ctx, "fastlet.delete.worker", observability.BackgroundExecutionAttr())
 	var deleteErr error
 	defer func() {
 		observability.End(span, deleteErr)
