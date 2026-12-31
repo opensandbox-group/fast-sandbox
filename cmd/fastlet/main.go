@@ -843,7 +843,7 @@ func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastlet
 	for attempt := 1; ; attempt++ {
 		if err := manager.Recover(ctx); err == nil {
 			klog.InfoS("fastlet runtime recovery completed")
-			spawnTracked(wg, func() { warmCacheUntilReady(ctx, manager) })
+			spawnTracked(wg, func() { manager.RunWarmImageLoop(ctx) })
 			spawnTracked(wg, func() { prepareInfraUntilReady(ctx, manager) })
 			spawnTracked(wg, func() { watchProxyRoutes(ctx, manager, proxyClient) })
 			spawnTracked(wg, func() {
@@ -861,24 +861,6 @@ func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastlet
 		case <-ctx.Done():
 			return
 		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
-func warmCacheUntilReady(ctx context.Context, manager *fastletsandbox.SandboxManager) {
-	for attempt := 1; ctx.Err() == nil; attempt++ {
-		if err := manager.WarmCache(ctx); err == nil {
-			klog.InfoS("asynchronous warmImages preparation completed")
-			return
-		} else if attempt <= 1 {
-			klog.ErrorS(err, "Asynchronous warmImages preparation failed; retrying")
-		} else {
-			klog.V(2).InfoS("asynchronous warmImages preparation still failing", "consecutiveFailures", attempt, "err", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(10 * time.Second):
 		}
 	}
 }

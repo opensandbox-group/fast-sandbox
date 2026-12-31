@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	infracatalog "fast-sandbox/internal/catalog/infra"
@@ -86,6 +87,8 @@ type SandboxPoolReconciler struct {
 	// FastletAuthAudience is the token audience injected into Fastlet Pods,
 	// resolved from the control plane's own configuration.
 	FastletAuthAudience string
+	// WarmImageSyncer is the leader-only asynchronous dispatcher for push-v1 Pools.
+	WarmImageSyncer *WarmImageSyncer
 }
 
 type FastletDrainer interface {
@@ -194,7 +197,7 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if prerequisites.infraInvalid {
+	if prerequisites.blocked {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	settings, proxyResources, err := r.ensureFastletDependencies(ctx, &pool, prerequisites)
@@ -317,14 +320,13 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedPool(
 }
 
 type poolPrerequisites struct {
-	runtimePlan  runtimeenv.ResolvedRuntimePlan
-	infraPlan    infracatalog.Plan
-	resources    resolvedFastletResources
-	infraInvalid bool
+	runtimePlan runtimeenv.ResolvedRuntimePlan
+	infraPlan   infracatalog.Plan
+	resources   resolvedFastletResources
+	blocked     bool
 }
 
-// The boolean indicates whether to proceed to child Pod cleanup, which also
-// runs when Infra configuration is invalid.
+// Invalid Infra or warm-image mode still allows retired Pod cleanup.
 func (r *SandboxPoolReconciler) reconcilePoolPrerequisites(ctx context.Context, pool *apiv1alpha2.SandboxPool) (poolPrerequisites, bool, error) {
 	logger := klog.FromContext(ctx)
 	runtimePlan, err := r.resolveRuntimePlan(ctx, pool)
@@ -369,11 +371,15 @@ func (r *SandboxPoolReconciler) reconcilePoolPrerequisites(ctx context.Context, 
 		return poolPrerequisites{}, false, err
 	}
 	infraPlan, infraErr := r.resolveInfraPlan(pool, profile)
+	prereqs := poolPrerequisites{
+		runtimePlan: runtimePlan, infraPlan: infraPlan, resources: resolvedResources,
+		blocked: infraErr != nil,
+	}
 	infraCondition := metav1.Condition{
 		Type: apiv1alpha2.PoolConditionInfraReady, Status: metav1.ConditionTrue,
 		Reason: apiv1alpha2.ReasonInfraComponentsAvailable, Message: "Infra Components are valid for the selected runtime",
 	}
-	if infraErr != nil {
+	if prereqs.blocked {
 		logger.V(1).Info("pool Infra Components are invalid", "reason", infraErr.Error())
 		infraCondition.Status = metav1.ConditionFalse
 		infraCondition.Reason = apiv1alpha2.ReasonInfraComponentsInvalid
@@ -382,12 +388,30 @@ func (r *SandboxPoolReconciler) reconcilePoolPrerequisites(ctx context.Context, 
 	if err := r.updatePoolCondition(ctx, pool, infraCondition); err != nil {
 		return poolPrerequisites{}, false, err
 	}
-	return poolPrerequisites{
-		runtimePlan:  runtimePlan,
-		infraPlan:    infraPlan,
-		resources:    resolvedResources,
-		infraInvalid: infraErr != nil,
-	}, true, nil
+	mode := pool.Spec.FastletTemplate.Annotations[apiv1alpha2.WarmImagesModeAnnotation]
+	if mode != "" && mode != apiv1alpha2.WarmImagesModePushV1 {
+		prereqs.blocked = true
+		message := fmt.Sprintf("unsupported %s value %q: supported values are empty (static) or %q",
+			apiv1alpha2.WarmImagesModeAnnotation, mode, apiv1alpha2.WarmImagesModePushV1)
+		if err := r.updatePoolCondition(ctx, pool, metav1.Condition{
+			Type: apiv1alpha2.PoolConditionWarmImagesSynced, Status: metav1.ConditionFalse,
+			Reason: apiv1alpha2.ReasonInvalidWarmImagesMode, Message: boundedStatusMessage(message),
+		}); err != nil {
+			return poolPrerequisites{}, false, err
+		}
+	} else if prereqs.blocked {
+		if err := r.updatePoolStatus(ctx, pool, func(current *apiv1alpha2.SandboxPool) bool {
+			cond := apiMeta.FindStatusCondition(current.Status.Conditions, apiv1alpha2.PoolConditionWarmImagesSynced)
+			if cond == nil || cond.Reason != apiv1alpha2.ReasonInvalidWarmImagesMode {
+				return false
+			}
+			apiMeta.RemoveStatusCondition(&current.Status.Conditions, apiv1alpha2.PoolConditionWarmImagesSynced)
+			return true
+		}); err != nil {
+			return poolPrerequisites{}, false, err
+		}
+	}
+	return prereqs, true, nil
 }
 
 func (r *SandboxPoolReconciler) recordBlockedCondition(ctx context.Context, pool *apiv1alpha2.SandboxPool, conditionType, reason, message string) {
@@ -536,29 +560,20 @@ type poolObservationInputs struct {
 func (r *SandboxPoolReconciler) buildPoolObservation(
 	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, prerequisites poolPrerequisites, demand poolDemand, inputs poolObservationInputs,
 ) poolObservation {
-	preparedFastlets := r.preparedFastletCount(pool, prerequisites.infraPlan.Revision)
-	warmImageStatuses := r.aggregateWarmImageStatus(pool, pods)
-	idleFastlets, busyFastlets := r.fastletUtilizationCounts(pool, pods)
-	fastletSummary, resourceSummary := summarizePoolFastlets(
-		pool, pods, inputs.desiredPods, inputs.readyPods, idleFastlets, busyFastlets, demand.observedFastlets, demand.blockedNodes, demand.observedAt,
-	)
-	sandboxSummary := summarizePoolSandboxes(demand.sandboxes, pool.Name)
-	return poolObservation{
-		currentPods:        int32(len(pods)),
-		readyPods:          inputs.readyPods,
-		idleFastlets:       idleFastlets,
-		busyFastlets:       busyFastlets,
-		runtimeRevision:    prerequisites.runtimePlan.Revision,
-		infraRevision:      prerequisites.infraPlan.Revision,
-		fastletRevision:    inputs.fastletRevision,
-		preparedFastlets:   preparedFastlets,
-		scaleDownCandidate: inputs.scaleDownCandidate,
-		warmImages:         warmImageStatuses,
-		fastlets:           fastletSummary,
-		resources:          resourceSummary,
-		sandboxes:          sandboxSummary,
-		observedAt:         demand.observedAt,
+	obs := r.observePoolFastlets(pool, pods, prerequisites.infraPlan.Revision)
+	if obs.warmSyncPending && r.WarmImageSyncer != nil {
+		r.WarmImageSyncer.enqueue(client.ObjectKeyFromObject(pool), 0)
 	}
+	obs.readyPods = inputs.readyPods
+	obs.runtimeRevision = prerequisites.runtimePlan.Revision
+	obs.fastletRevision = inputs.fastletRevision
+	obs.scaleDownCandidate = inputs.scaleDownCandidate
+	obs.observedAt = demand.observedAt
+	obs.fastlets, obs.resources = summarizePoolFastlets(
+		pool, pods, inputs.desiredPods, inputs.readyPods, obs.idleFastlets, obs.busyFastlets, demand.observedFastlets, demand.blockedNodes, demand.observedAt,
+	)
+	obs.sandboxes = summarizePoolSandboxes(demand.sandboxes, pool.Name)
+	return obs
 }
 
 func (r *SandboxPoolReconciler) removeRetiredFastlets(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) ([]corev1.Pod, error) {
@@ -583,80 +598,152 @@ func (r *SandboxPoolReconciler) removeRetiredFastlets(ctx context.Context, pool 
 	return active, nil
 }
 
-func (r *SandboxPoolReconciler) aggregateWarmImageStatus(
-	pool *apiv1alpha2.SandboxPool,
-	pods []corev1.Pod,
-) []apiv1alpha2.WarmImageStatus {
-	children := childPodIdentities(pods)
-	totalFastlets := int32(len(children))
-	desired := uniqueWarmImages(pool.Spec.WarmImages)
-	result := make([]apiv1alpha2.WarmImageStatus, 0, len(desired))
-	byImage := make(map[string]*apiv1alpha2.WarmImageStatus, len(desired))
-	for _, image := range desired {
-		result = append(result, apiv1alpha2.WarmImageStatus{
-			Image: image, DesiredFastlets: totalFastlets, ObservedGeneration: pool.Generation,
-		})
-		byImage[image] = &result[len(result)-1]
-	}
-	if r.Registry == nil {
-		return result
-	}
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
-			continue
-		}
-		for _, observed := range info.WarmImages {
-			status := byImage[observed.Image]
-			if status == nil {
-				continue
-			}
-			switch observed.State {
-			case "Cached":
-				status.CachedFastlets++
-			case "Failed":
-				status.FailedFastlets++
-				// Registry iteration order is unspecified; select a stable error
-				// so unchanged reports cannot trigger another status write.
-				if msg := boundedStatusMessage(observed.Message); msg != "" &&
-					(status.LastError == "" || msg < status.LastError) {
-					status.LastError = msg
-				}
-			default:
-				status.PullingFastlets++
-			}
-		}
-	}
-	return result
+func activeWarmPod(pool *apiv1alpha2.SandboxPool, pod *corev1.Pod) bool {
+	return metav1.IsControlledBy(pod, pool) && pod.DeletionTimestamp == nil && !placement.PodDrainRequested(pod)
 }
 
-func (r *SandboxPoolReconciler) fastletUtilizationCounts(
-	pool *apiv1alpha2.SandboxPool,
-	pods []corev1.Pod,
-) (idle int32, busy int32) {
-	if r.Registry == nil {
-		return 0, 0
-	}
-	children := childPodIdentities(pods)
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
-			continue
-		}
-		if _, exists := children[info.PodName+"/"+info.PodUID]; !exists {
-			continue
-		}
-		if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested {
-			continue
-		}
-		if info.Used() == 0 {
-			idle++
-		} else {
-			busy++
+func (r *SandboxPoolReconciler) observePoolFastlets(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, infraRevision string) poolObservation {
+	obs := poolObservation{currentPods: int32(len(pods)), infraRevision: infraRevision}
+	// Heartbeats can advance after demand was sampled. Use one fresh snapshot
+	// for preparation, utilization and warm-image status.
+	byPod := make(map[string]*placement.FastletInfo, len(pods))
+	if r.Registry != nil {
+		fastlets := r.Registry.GetAllFastlets()
+		for i := range fastlets {
+			info := &fastlets[i]
+			if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
+				continue
+			}
+			if info.InfraReady && info.InfraRevision == infraRevision {
+				obs.preparedFastlets++
+			}
+			byPod[info.PodName+"/"+info.PodUID] = info
 		}
 	}
-	return idle, busy
+
+	images := fastletapi.CanonicalWarmImages(pool.Spec.WarmImages)
+	statuses := make([]apiv1alpha2.WarmImageStatus, len(images))
+	byImage := make(map[string]*apiv1alpha2.WarmImageStatus, len(images))
+	for i, image := range images {
+		statuses[i] = apiv1alpha2.WarmImageStatus{Image: image, ObservedGeneration: pool.Generation}
+		byImage[image] = &statuses[i]
+	}
+
+	dynamic := pool.Spec.FastletTemplate.Annotations[apiv1alpha2.WarmImagesModeAnnotation] == apiv1alpha2.WarmImagesModePushV1
+	var counts dynamicWarmSyncCounts
+	if dynamic {
+		counts.revision = fastletapi.WarmImagesRevision(images)
+	}
+	for i := range pods {
+		pod := &pods[i]
+		info := byPod[podIdentity(pod)]
+		if info != nil && info.PodReady && info.RuntimeReady && info.InfraReady && !info.Draining && !info.DrainRequested {
+			if info.Used() == 0 {
+				obs.idleFastlets++
+			} else {
+				obs.busyFastlets++
+			}
+		}
+		if dynamic && !activeWarmPod(pool, pod) {
+			continue
+		}
+		counts.total++
+		if info == nil || (dynamic && !counts.observe(pod, info, r.WarmImageSyncer)) {
+			continue
+		}
+		accumulateWarmImageReports(byImage, info.WarmImages)
+	}
+	for i := range statuses {
+		statuses[i].DesiredFastlets = counts.total
+	}
+	obs.warmImages = statuses
+	if dynamic {
+		obs.warmImagesSynced = counts.condition(pool.Generation)
+		obs.warmSyncPending = counts.syncPending
+	}
+	return obs
+}
+
+type dynamicWarmSyncCounts struct {
+	revision          string
+	total             int32
+	synced            int32
+	capabilityMissing int32
+	syncFailed        int32
+	firstSyncErr      string
+	syncPending       bool
+}
+
+// Only reports for the accepted target count toward per-image cache status.
+func (c *dynamicWarmSyncCounts) observe(pod *corev1.Pod, info *placement.FastletInfo, syncer *WarmImageSyncer) bool {
+	if pod.Annotations[apiv1alpha2.WarmImagesModeAnnotation] != apiv1alpha2.WarmImagesModePushV1 || info.LastHeartbeat.IsZero() {
+		return false
+	}
+	if !info.SupportsCapability(fastletapi.CapabilityInPlaceWarmImages) {
+		c.capabilityMissing++
+		return false
+	}
+	synced, lastError := syncer.syncStatus(info, c.revision)
+	if synced {
+		c.synced++
+	} else {
+		c.syncPending = true
+		if lastError != "" {
+			c.syncFailed++
+			if c.firstSyncErr == "" || lastError < c.firstSyncErr {
+				c.firstSyncErr = lastError
+			}
+		}
+	}
+	return synced
+}
+
+func (c dynamicWarmSyncCounts) condition(generation int64) *metav1.Condition {
+	cond := &metav1.Condition{
+		Type: apiv1alpha2.PoolConditionWarmImagesSynced, ObservedGeneration: generation, Status: metav1.ConditionFalse,
+	}
+	switch {
+	case c.total == 0:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = apiv1alpha2.ReasonWarmImagesNoActiveFastlets
+		cond.Message = "No active Fastlets require warm-image synchronization"
+	case c.capabilityMissing > 0:
+		cond.Reason = apiv1alpha2.ReasonWarmImagesCapabilityMissing
+		cond.Message = fmt.Sprintf("%d/%d active Fastlet(s) do not advertise capability %q", c.capabilityMissing, c.total, fastletapi.CapabilityInPlaceWarmImages)
+	case c.syncFailed > 0:
+		cond.Reason = apiv1alpha2.ReasonWarmImagesSyncFailed
+		cond.Message = boundedStatusMessage(fmt.Sprintf("%d/%d active Fastlet(s) failed warm-image sync: %s", c.syncFailed, c.total, c.firstSyncErr))
+	case c.synced < c.total:
+		cond.Reason = apiv1alpha2.ReasonWarmImagesPendingHeartbeat
+		cond.Message = fmt.Sprintf("Waiting for %d/%d active Fastlet(s) to confirm warmImages target %s", c.total-c.synced, c.total, shortRevision(c.revision))
+	default:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = apiv1alpha2.ReasonWarmImagesAllSynced
+		cond.Message = fmt.Sprintf("All %d active Fastlet(s) accepted warmImages target %s", c.total, shortRevision(c.revision))
+	}
+	return cond
+}
+
+func accumulateWarmImageReports(byImage map[string]*apiv1alpha2.WarmImageStatus, reports []fastletapi.WarmImageState) {
+	for _, report := range reports {
+		status := byImage[report.Image]
+		if status == nil {
+			continue
+		}
+		switch report.State {
+		case "Cached":
+			status.CachedFastlets++
+		case "Failed":
+			status.FailedFastlets++
+			// Keep LastError stable across Pod listing orders.
+			if msg := boundedStatusMessage(report.Message); msg != "" &&
+				(status.LastError == "" || msg < status.LastError) {
+				status.LastError = msg
+			}
+		default:
+			status.PullingFastlets++
+		}
+	}
 }
 
 type resourceAwareFreeBin struct {
@@ -1465,6 +1552,9 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 	for k, v := range pool.Spec.FastletTemplate.ObjectMeta.Annotations {
 		annotations[k] = v
 	}
+	if annotations[apiv1alpha2.WarmImagesModeAnnotation] != apiv1alpha2.WarmImagesModePushV1 {
+		delete(annotations, apiv1alpha2.WarmImagesModeAnnotation)
+	}
 	annotations["fast-sandbox.io/runtime-profile-hash"] = profile.ProfileHash
 	annotations["fast-sandbox.io/runtime-plan-revision"] = runtimePlan.Revision
 	annotations["fast-sandbox.io/resource-profile-hash"] = sandboxResources.Hash()
@@ -1988,22 +2078,6 @@ func shortProfileIdentity(profile runtimecatalog.RuntimeProfile) string {
 	return profile.Version + "-" + hash
 }
 
-func uniqueWarmImages(images []string) []string {
-	seen := make(map[string]struct{}, len(images))
-	result := make([]string, 0, len(images))
-	for _, image := range images {
-		if image == "" {
-			continue
-		}
-		if _, exists := seen[image]; exists {
-			continue
-		}
-		seen[image] = struct{}{}
-		result = append(result, image)
-	}
-	return result
-}
-
 func poolLabels(poolName string) map[string]string {
 	return map[string]string{
 		poolLabelKey: poolName,
@@ -2119,8 +2193,13 @@ func buildFastletSettingsFromResolved(
 	resolved resolvedFastletResources,
 	fastletProxyResources corev1.ResourceRequirements,
 ) (fastletsettings.Bundle, error) {
+	// An explicit [] blocks the env fallback without changing the Pod hash on each push.
+	warmImages := []string{}
+	if pool.Spec.FastletTemplate.Annotations[apiv1alpha2.WarmImagesModeAnnotation] != apiv1alpha2.WarmImagesModePushV1 {
+		warmImages = fastletapi.CanonicalWarmImages(pool.Spec.WarmImages)
+	}
 	bundle := fastletsettings.Bundle{
-		WarmImages:      uniqueWarmImages(pool.Spec.WarmImages),
+		WarmImages:      warmImages,
 		ActionHandlers:  pool.Spec.ActionHandlers,
 		ResourceProfile: pool.Spec.SandboxResources,
 	}
@@ -2513,20 +2592,6 @@ func (r *SandboxPoolReconciler) ensureFastletSettingsConfigMap(
 	return nil
 }
 
-func (r *SandboxPoolReconciler) preparedFastletCount(pool *apiv1alpha2.SandboxPool, revision string) int32 {
-	if r.Registry == nil {
-		return 0
-	}
-	var count int32
-	for _, info := range r.Registry.GetAllFastlets() {
-		if info.Namespace == pool.Namespace && info.PoolName == pool.Name &&
-			info.InfraRevision == revision && info.InfraReady {
-			count++
-		}
-	}
-	return count
-}
-
 var runtimeOwnedEnv = map[string]struct{}{
 	"FAST_SANDBOX_RUNTIME": {}, "FAST_SANDBOX_RUNTIME_PROFILE_HASH": {},
 	"FAST_SANDBOX_RUNTIME_PLAN_PATH": {}, "FAST_SANDBOX_SNAPSHOTTER": {}, "FAST_SANDBOX_KUBELET_ROOT": {},
@@ -2811,6 +2876,8 @@ type poolObservation struct {
 	fastletRevision    string
 	preparedFastlets   int32
 	scaleDownCandidate *metav1.Condition
+	warmImagesSynced   *metav1.Condition
+	warmSyncPending    bool
 	warmImages         []apiv1alpha2.WarmImageStatus
 	fastlets           *apiv1alpha2.SandboxPoolFastletSummary
 	resources          *apiv1alpha2.SandboxPoolResourceSummary
@@ -2824,12 +2891,15 @@ func (o poolObservation) apply(pool *apiv1alpha2.SandboxPool) bool {
 	summaryMatches := !summaryDue || reflect.DeepEqual(status.Fastlets, o.fastlets) && reflect.DeepEqual(status.Resources, o.resources) && reflect.DeepEqual(status.Sandboxes, o.sandboxes)
 	// omitempty turns empty WarmImages into nil on API reads; treat both as equal
 	// to avoid repeated status writes and watch-triggered reconciles.
+	warmSyncConditionMatches := conditionMatches(status.Conditions, o.warmImagesSynced) &&
+		(o.warmImagesSynced != nil || apiMeta.FindStatusCondition(status.Conditions, apiv1alpha2.PoolConditionWarmImagesSynced) == nil)
 	if status.CurrentPods == o.currentPods &&
 		status.ReadyPods == o.readyPods && status.IdleFastlets == o.idleFastlets &&
 		status.BusyFastlets == o.busyFastlets &&
 		status.RuntimeRevision == o.runtimeRevision && status.InfraRevision == o.infraRevision &&
 		status.FastletRevision == o.fastletRevision && status.PreparedFastlets == o.preparedFastlets &&
-		slices.Equal(status.WarmImages, o.warmImages) && conditionMatches(status.Conditions, o.scaleDownCandidate) && summaryMatches {
+		slices.Equal(status.WarmImages, o.warmImages) && conditionMatches(status.Conditions, o.scaleDownCandidate) &&
+		warmSyncConditionMatches && summaryMatches {
 		return false
 	}
 	status.CurrentPods = o.currentPods
@@ -2843,6 +2913,11 @@ func (o poolObservation) apply(pool *apiv1alpha2.SandboxPool) bool {
 	status.WarmImages = o.warmImages
 	if o.scaleDownCandidate != nil {
 		apiMeta.SetStatusCondition(&status.Conditions, *o.scaleDownCandidate)
+	}
+	if o.warmImagesSynced != nil {
+		apiMeta.SetStatusCondition(&status.Conditions, *o.warmImagesSynced)
+	} else {
+		apiMeta.RemoveStatusCondition(&status.Conditions, apiv1alpha2.PoolConditionWarmImagesSynced)
 	}
 	if summaryDue {
 		status.Fastlets, status.Resources, status.Sandboxes = o.fastlets, o.resources, o.sandboxes
@@ -3075,7 +3150,7 @@ func (r *SandboxPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &apiv1alpha2.Sandbox{}, sandboxPoolRefIndex, sandboxPoolRefIndexValues); err != nil {
 		return fmt.Errorf("index Sandboxes by Pool reference: %w", err)
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&apiv1alpha2.SandboxPool{}).
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.ConfigMap{}).
@@ -3110,8 +3185,11 @@ func (r *SandboxPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 			}
 			return nil
-		})).
-		Complete(r)
+		}))
+	if r.WarmImageSyncer != nil {
+		builder = builder.WatchesRawSource(source.Channel(r.WarmImageSyncer.events, &handler.EnqueueRequestForObject{}))
+	}
+	return builder.Complete(r)
 }
 
 func (r *SandboxPoolReconciler) mapAllPools(ctx context.Context) []ctrl.Request {

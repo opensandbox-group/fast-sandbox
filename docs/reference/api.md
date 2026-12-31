@@ -152,7 +152,7 @@ spec:
 | `maxSandboxesPerPod` | Yes | Fastlet-authoritative admission limit |
 | `runtime` | Yes | Immutable runtime name |
 | `sandboxResources` | Yes | Flat default CPU/memory limits and PID limit; `mode: ResourceAware` adds separate CPU/memory overcommit ratios |
-| `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
+| `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. Set `spec.fastletTemplate.metadata.annotations["fast-sandbox.io/warm-images-mode"]: "push-v1"` to update `warmImages` in place without rolling Fastlet Pods (tracked by the `WarmImagesSynced` Pool condition). |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
 
 | `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions |

@@ -157,7 +157,10 @@ Fastlet configuration is delivered by level:
   `action-handlers.json`, `resource-profile.json`, and, for ResourceAware
   Pools, `resource-admission.json`. The ConfigMap name is
   embedded in the Pod template hash, so any settings change rolls Fastlet
-  Pods. The `FAST_SANDBOX_SETTINGS_DIR` environment variable points the
+  Pods. Pools that opt into `fast-sandbox.io/warm-images-mode: push-v1` on
+  `spec.fastletTemplate.metadata.annotations` project an empty `warm-images.json`
+  (`[]`) into the immutable bundle and synchronize `spec.warmImages` in place
+  over `POST /api/v2/fastlet/warm-images` without rolling Pods. The `FAST_SANDBOX_SETTINGS_DIR` environment variable points the
   Fastlet at the mount; when the mount is absent (local runs without the
   control plane) the Fastlet falls back to the legacy
   `FAST_SANDBOX_WARM_IMAGES`, `FAST_SANDBOX_ACTION_HANDLERS`, and

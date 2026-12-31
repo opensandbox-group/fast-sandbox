@@ -56,6 +56,7 @@ type Loop struct {
 	InitialSyncTimeout     time.Duration
 	InitialProbeTimeout    time.Duration
 	MaxConcurrent          int
+	OnFastletObserved      func(placement.HeartbeatObservation)
 
 	probeSemaphore   chan struct{}
 	readinessProbeMu sync.Mutex
@@ -365,6 +366,7 @@ func fastletInfoFromPod(pod *corev1.Pod) placement.FastletInfo {
 		ResourceProfileHash:    pod.Annotations["fast-sandbox.io/resource-profile-hash"],
 		InfraRevision:          pod.Annotations["fast-sandbox.io/infra-revision"],
 		FastletRevision:        pod.Annotations[placement.AnnotationPodTemplateHash],
+		PushWarmImages:         pod.Annotations[apiv1alpha2.WarmImagesModeAnnotation] == apiv1alpha2.WarmImagesModePushV1,
 		ResourceCapacity:       resourceCapacity,
 		DrainRequested:         placement.PodDrainRequested(pod),
 		Draining:               placement.PodDrainRequested(pod),
@@ -790,13 +792,17 @@ func (l *Loop) probeOneResult(ctx context.Context, target placement.HeartbeatTar
 		}
 		return false, false
 	}
-	if err := l.Registry.ApplyHeartbeat(target.ID, target.PodUID, heartbeat, time.Now()); err != nil {
+	observed, err := l.Registry.ApplyHeartbeatWithObservation(target.ID, target.PodUID, heartbeat, time.Now())
+	if err != nil {
 		if errors.Is(err, placement.ErrStaleHeartbeat) {
 			logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", target.PodName, "podUID", target.PodUID)
 			return false, false
 		}
 		logger.Error(err, "Reject Fastlet Heartbeat", "pod", target.PodName, "podUID", target.PodUID)
 		return false, false
+	}
+	if l.OnFastletObserved != nil && observed.PoolName != "" && (observed.WarmSyncNeeded || observed.WarmStatusChanged) {
+		l.OnFastletObserved(observed)
 	}
 	return heartbeat.Draining || (heartbeat.RuntimeReady && heartbeat.InfraReady && heartbeat.Admission.Capacity > 0), true
 }

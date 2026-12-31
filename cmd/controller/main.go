@@ -308,10 +308,20 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	if role.RunsFastPath() {
 		volumeClaimTracker = fastpath.NewVolumeClaimTracker()
 	}
+	heartbeatLoop := fastletcontrol.NewLoop(manager.GetCache(), registry, fastletClient)
+	heartbeatLoop.Interval = heartbeatInterval
+	heartbeatLoop.RequestTimeout = heartbeatTimeout
+	heartbeatLoop.MaxConcurrent = heartbeatConcurrency
 	if role.RunsControllers() {
 		var onSandboxFinalizerRemoved func(namespace, name string, uid types.UID)
 		if volumeClaimTracker != nil {
 			onSandboxFinalizerRemoved = volumeClaimTracker.Release
+		}
+		warmImageSyncer := reconciler.NewWarmImageSyncer(manager.GetClient(), durableClient, registry, fastletClient)
+		heartbeatLoop.OnFastletObserved = warmImageSyncer.ObserveHeartbeat
+		if err := manager.Add(warmImageSyncer); err != nil {
+			klog.ErrorS(err, "Register WarmImageSyncer")
+			os.Exit(1)
 		}
 		if err := (&reconciler.SandboxReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
@@ -335,6 +345,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			FastletAuthIssuer:                   fastletAuthIssuer, FastletAuthCABundle: fastletAuthCABundle,
 			FastletAuthSubjects: fastletAuthSubjectList,
 			FastletAuthAudience: fastletAuthAudience,
+			WarmImageSyncer:     warmImageSyncer,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxPool controller")
 			os.Exit(1)
@@ -375,10 +386,6 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 
 	runContext := ctrl.SetupSignalHandler()
-	heartbeatLoop := fastletcontrol.NewLoop(manager.GetCache(), registry, fastletClient)
-	heartbeatLoop.Interval = heartbeatInterval
-	heartbeatLoop.RequestTimeout = heartbeatTimeout
-	heartbeatLoop.MaxConcurrent = heartbeatConcurrency
 	if err := heartbeatLoop.RegisterInformer(runContext); err != nil {
 		klog.ErrorS(err, "Register Fastlet heartbeat Pod informer")
 		os.Exit(1)
