@@ -1608,9 +1608,21 @@ func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxR
 	if request == nil || request.Sandbox == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
 	}
+	if name := request.Sandbox.NamespacedName; name != nil {
+		namespace := name.Namespace
+		if namespace == "" {
+			namespace = s.defaultNamespace()
+		}
+		ctx = observability.WithIdentity(ctx, observability.Identity{
+			Namespace: namespace, SandboxName: name.Name, SandboxUID: request.Sandbox.ExpectedUid,
+		})
+	}
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
+	}
+	if request.Sandbox.ExpectedUid == "" {
+		ctx = observability.WithIdentity(ctx, observability.Identity{SandboxUID: string(sandbox.UID)})
 	}
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err

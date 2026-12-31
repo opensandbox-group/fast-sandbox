@@ -1595,6 +1595,62 @@ func TestIdempotentCreateProtectsIntentWrittenByOlderServer(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestGetSandboxServerSpanIdentity(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	server.DefaultNamespace = "tenant"
+	paused := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "paused", UID: "paused-uid"}}
+	paused.Spec.State = apiv1alpha2.SandboxStatePaused
+	paused.Status.Runtime.State = apiv1alpha2.RuntimePaused
+	require.NoError(t, k8sClient.Create(t.Context(), paused))
+	pending := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "pending", UID: "pending-uid"}}
+	require.NoError(t, k8sClient.Create(t.Context(), pending))
+	created, err := server.CreateSandbox(t.Context(), createRequest("running"))
+	require.NoError(t, err)
+	missing := expectedReference("missing", "")
+	missing.ExpectedUid = "expected-uid"
+
+	for _, test := range []struct {
+		name       string
+		ref        *fastpathv2.SandboxReference
+		generation int64
+		code       codes.Code
+		namespace  string
+		uid        string
+		inspects   int
+	}{
+		{"paused", expectedReference("paused", "tenant"), 0, codes.OK, "tenant", "paused-uid", 0},
+		{"unassigned", expectedReference("pending", ""), 0, codes.OK, "tenant", "pending-uid", 0},
+		{"generation floor", expectedReference("paused", ""), paused.Generation + 1, codes.Aborted, "tenant", "paused-uid", 0},
+		{"not found", missing, 0, codes.NotFound, "tenant", missing.ExpectedUid, 0},
+		{"assigned", expectedReference("running", "default"), 0, codes.OK, "default", created.Sandbox.Identity.Uid, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spans := observabilitytest.Install(t)
+			const method = "grpc.server " + fastpathv2.FastPathService_GetSandbox_FullMethodName
+			ctx, span := observability.StartServer(t.Context(), method)
+			before := fastlet.inspectCalls
+			response, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: test.ref, ExpectedGeneration: test.generation})
+			span.End()
+			require.Equal(t, test.code, status.Code(err))
+			require.Equal(t, test.inspects, fastlet.inspectCalls-before)
+			if test.code == codes.OK {
+				require.Equal(t, test.uid, response.Sandbox.Identity.Uid)
+			}
+			recorded := spans.Named(method)
+			require.Len(t, recorded, 1)
+			for key, want := range map[string]string{
+				"fast_sandbox.namespace":    test.namespace,
+				"fast_sandbox.sandbox_name": test.ref.NamespacedName.Name,
+				"fast_sandbox.sandbox_uid":  test.uid,
+			} {
+				got, ok := observabilitytest.Attribute(recorded[0], key)
+				require.True(t, ok, "missing %s", key)
+				require.Equal(t, want, got, key)
+			}
+		})
+	}
+}
+
 func TestGetSandboxPauseStatesIgnoreReleasedAssignment(t *testing.T) {
 	for _, test := range []struct {
 		name       string
