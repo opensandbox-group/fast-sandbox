@@ -32,7 +32,21 @@ var (
 	ErrAssignedFastletUnavailable = errors.New("assigned Fastlet is unavailable or was replaced")
 	ErrUnknownFastletOutcome      = errors.New("Fastlet operation outcome is unknown")
 	ErrLocalReservationConflict   = errors.New("FastPath local in-flight reservation conflicts with the durable assignment")
+	ErrVolumesUnsupported         = errors.New("spec.volumes is not yet supported")
 )
+
+func validateSandboxVolumes(sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil {
+		return nil
+	}
+	if err := sandbox.Spec.ValidateVolumes(); err != nil {
+		return err
+	}
+	if len(sandbox.Spec.Volumes) > 0 {
+		return ErrVolumesUnsupported
+	}
+	return nil
+}
 
 const (
 	ConditionReady       = apiv1alpha2.SandboxConditionReady
@@ -149,6 +163,9 @@ func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 		return RuntimeParameters{}, fmt.Errorf("resolve Pool Action Handlers: %w", err)
 	}
 	if err := sandbox.Spec.ValidateActionBindings(pool.Spec.ActionHandlers); err != nil {
+		return RuntimeParameters{}, err
+	}
+	if err := validateSandboxVolumes(sandbox); err != nil {
 		return RuntimeParameters{}, err
 	}
 	catalog := o.Catalog
@@ -409,6 +426,12 @@ func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbo
 		return nil, false, assignment.ErrAssignmentAnnotationChanged
 	}
 	sandbox = &current
+	// Only validate the spec here: an existing assignment may be a volume
+	// Sandbox that FastPath admitted, and a new placement is still refused by
+	// ResolveRuntime during candidate selection.
+	if err := sandbox.Spec.ValidateVolumes(); err != nil {
+		return nil, false, err
+	}
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
 		return nil, false, err
@@ -582,6 +605,15 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 	if err := o.checkCreateCapability(sandbox, fastlet, envelope); err != nil {
 		return nil, err
 	}
+	if declarative {
+		if err := validateSandboxVolumes(sandbox); err != nil {
+			return nil, err
+		}
+	} else if sandbox != nil {
+		if err := sandbox.Spec.ValidateVolumes(); err != nil {
+			return nil, err
+		}
+	}
 	releaseLocal, err := o.reserveLocalForCreate(sandbox, fastlet, identity, parameters.ResourceDemand, declarative, requiredAffinity, hasRequiredAffinity)
 	if err != nil {
 		return nil, err
@@ -597,6 +629,7 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		RuntimeProfileHash: envelope.RuntimeProfileHash, ResourceProfileHash: envelope.ResourceProfileHash,
 		InfraRevision: envelope.InfraRevision,
 		Command:       sandbox.Spec.Command, Args: sandbox.Spec.Args, Env: envMap(sandbox.Spec.Envs), WorkingDir: sandbox.Spec.WorkingDir,
+		Volumes:   fastletSandboxVolumes(sandbox.Spec.Volumes),
 		LocalOnly: hasRequiredAffinity,
 	}
 	// A Sandbox resuming from a pause checkpoint restores its memory lineage
@@ -795,19 +828,32 @@ func (o *Orchestrator) ObserveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 	return response.Sandbox, nil
 }
 
+// DefaultDeleteWaitMillis bounds how long DeleteRuntimeAndWait asks Fastlet to
+// await synchronous teardown before returning so volume-bearing deletions can
+// release CleanupFinalizer and RWO volume claims in one reconcile pass instead
+// of falling back to a 1s DeletionPollInterval requeue.
+const DefaultDeleteWaitMillis int64 = 350
+
 func (o *Orchestrator) DeleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
-	_, err := o.deleteRuntime(ctx, sandbox, false)
+	_, err := o.deleteRuntime(ctx, sandbox, false, 0)
 	return err
+}
+
+// DeleteRuntimeAndWait initiates runtime deletion and asks Fastlet to await
+// synchronous teardown for up to DefaultDeleteWaitMillis. When released is
+// true, callers may skip RuntimeGone InspectSandbox polling.
+func (o *Orchestrator) DeleteRuntimeAndWait(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return o.deleteRuntime(ctx, sandbox, false, DefaultDeleteWaitMillis)
 }
 
 // DeletePausedRuntime asks Fastlet to synchronously fence routes/actions, stop
 // the checkpointed VMM, and release admission capacity while reaping resources
 // asynchronously. When released is true, callers do not need RuntimeGone polling.
 func (o *Orchestrator) DeletePausedRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
-	return o.deleteRuntime(ctx, sandbox, true)
+	return o.deleteRuntime(ctx, sandbox, true, 0)
 }
 
-func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
+func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox, releasePaused bool, waitMillis int64) (bool, error) {
 	fastlet, _, identity, err := o.assignedTarget(sandbox)
 	if err != nil {
 		return false, err
@@ -815,6 +861,7 @@ func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	response, err := o.FastletClient.DeleteSandbox(ctx, fastlet.PodIP, &fastletapi.DeleteSandboxRequest{
 		Identity:      identity,
 		ReleasePaused: releasePaused,
+		WaitMillis:    waitMillis,
 	})
 	if response != nil {
 		admission := response.Admission
@@ -829,10 +876,12 @@ func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 	if err != nil {
 		return false, err
 	}
-	if releasePaused && response != nil && response.RuntimeReleased {
+	if response != nil && response.RuntimeReleased {
 		// ResourceAware mode already applied the monotonic Admission update via
 		// RecordFeedback above. LegacySlot mode lacks a revision fence, so
-		// refresh via Heartbeat before ClearAssignment allows immediate resume.
+		// refresh via Heartbeat whenever synchronous deletion confirms release
+		// (normal teardown, reset, or paused runtime release) since callers skip
+		// RuntimeGone.
 		if response.Admission.Resources == nil {
 			o.refreshFastletCapacityAfterDelete(ctx, fastlet)
 		}
@@ -1105,6 +1154,39 @@ func envMap(values []corev1.EnvVar) map[string]string {
 	result := make(map[string]string, len(values))
 	for _, value := range values {
 		result[value.Name] = value.Value
+	}
+	return result
+}
+
+func fastletSandboxVolumes(volumes []apiv1alpha2.SandboxVolumeSpec) []fastletapi.SandboxVolumeSpec {
+	if len(volumes) == 0 {
+		return nil
+	}
+	result := make([]fastletapi.SandboxVolumeSpec, 0, len(volumes))
+	for _, volume := range volumes {
+		cacheMode := fastletapi.VolumeCacheModeUnsafe
+		if volume.CacheMode == apiv1alpha2.VolumeCacheModeWriteback {
+			cacheMode = fastletapi.VolumeCacheModeWriteback
+		}
+		mounts := make([]fastletapi.SandboxVolumeMountSpec, 0, len(volume.Mounts))
+		for _, mount := range volume.Mounts {
+			mounts = append(mounts, fastletapi.SandboxVolumeMountSpec{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, fastletapi.SandboxVolumeSpec{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FSUUID:              volume.FSUUID,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
 	}
 	return result
 }

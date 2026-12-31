@@ -5,7 +5,6 @@ package sandbox
 // states in api/v1alpha2.
 const (
 	sandboxStateCreating            = "creating"
-	sandboxStateDeleting            = "deleting"
 	sandboxStateActionPending       = "action-pending"
 	sandboxStateActionUnavailable   = "action-unavailable"
 	sandboxStateCreateFailed        = "create-failed"

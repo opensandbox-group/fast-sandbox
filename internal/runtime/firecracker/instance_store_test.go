@@ -59,8 +59,7 @@ func testFullRecord(stateRoot, uid string) directvm.InstanceRecord {
 			ControlEndpoint: filepath.Join(dir, "vmm.sock"),
 		},
 		Config: fastletapi.RuntimeSandboxConfig{
-			Identity:          id,
-			ActionsAPIVersion: "v2",
+			Identity: id,
 			Desired: fastletapi.SandboxDesiredSpec{
 				Image:               "registry.example.com/templates/app:v1",
 				RootfsBootDigest:    "sha256:abcdef0123456789",
@@ -140,6 +139,8 @@ func testFullRecord(stateRoot, uid string) directvm.InstanceRecord {
 		RecoveryRequired:           true,
 		BootRecoveryPending:        true,
 		CaptureFenced:              true,
+		RWORecoveryAll:             true,
+		RWORecoveryClaims:          []string{"ws-dirty"},
 		FailureMessage:             "transient fence",
 		ResourcesReleased:          false,
 	}
@@ -206,6 +207,8 @@ func TestFileInstanceStoreValidationAndSyncPolicy(t *testing.T) {
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseReaping}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseTerminalFailed}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, ResourcesReleased: true}))
+	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, RWORecoveryAll: true}))
+	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, RWORecoveryClaims: []string{"ws-dirty"}}))
 }
 
 func TestFileInstanceStoreCRUDAndLosslessRoundTrip(t *testing.T) {
@@ -1080,7 +1083,7 @@ func TestFileInstanceStoreWithDirectVMCoordinator(t *testing.T) {
 
 	// Simulate same-Pod Fastlet restart with a fresh FileInstanceStore + Coordinator.
 	coord2 := newCoordinator()
-	recovered, err := coord2.Recover(ctx, nil)
+	recovered, err := coord2.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.True(t, recovered[0].Recovered)
@@ -1166,7 +1169,7 @@ func TestFileInstanceStoreLegacyAdoptedNativeSupportsSnapshots(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	recovered, err := coord.Recover(ctx, nil)
+	recovered, err := coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.Equal(t, 1, storageFake.recoverCalls)
@@ -1390,7 +1393,7 @@ func TestFileInstanceStoreLegacyStartingCarriedState(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		recovered, err := coord.Recover(ctx, nil)
+		recovered, err := coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.Equal(t, runtimecontract.ObservationRunningVerified, recovered[0].Observation.State)
@@ -1497,7 +1500,7 @@ func TestFileInstanceStoreLegacyStartingCarriedState(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		recovered, err := coord.Recover(ctx, nil)
+		recovered, err := coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 3)
 		for _, sb := range recovered {

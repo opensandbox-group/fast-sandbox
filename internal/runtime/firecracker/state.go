@@ -19,6 +19,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/directvm"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 // sandboxStateDir holds one directory per managed Sandbox under the runtime
@@ -56,22 +57,24 @@ const (
 // directvm.InstanceRecord extension while top-level fields stay populated for
 // backward-compatible readers (such as image GC and in-place Pod upgrades).
 type SandboxState struct {
-	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
-	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
-	VMM               *firecrackervmm.Selection           `json:"vmm,omitempty"`
-	BootKernelSHA256  string                              `json:"bootKernelSHA256,omitempty"`
-	BootCompatibility *artifacts.SnapshotCompatibility    `json:"bootCompatibility,omitempty"`
-	Config            fastletapi.RuntimeSandboxConfig     `json:"config"`
-	Allocation        fastletapi.RuntimeAllocation        `json:"allocation"`
-	Phase             VMPhase                             `json:"phase"`
-	DirtyPagesTracked bool                                `json:"dirtyPagesTracked,omitempty"`
-	DirtyBaseline     *DirtySnapshotBaseline              `json:"dirtyBaseline,omitempty"`
-	PID               int                                 `json:"pid,omitempty"`
-	APIAddress        string                              `json:"apiAddress,omitempty"`
-	CreatedAt         int64                               `json:"createdAt"`
-	FailureMessage    string                              `json:"failureMessage,omitempty"`
-	InfraServices     []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
-	InfraDiagnostics  []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
+	BootPCIEnabled    bool                                       `json:"bootPCIEnabled,omitempty"`
+	BootRecoveryError string                                     `json:"bootRecoveryError,omitempty"`
+	BootMachine       *artifacts.VMMachine                       `json:"bootMachine,omitempty"`
+	VMM               *firecrackervmm.Selection                  `json:"vmm,omitempty"`
+	BootKernelSHA256  string                                     `json:"bootKernelSHA256,omitempty"`
+	BootCompatibility *artifacts.SnapshotCompatibility           `json:"bootCompatibility,omitempty"`
+	Config            fastletapi.RuntimeSandboxConfig            `json:"config"`
+	Allocation        fastletapi.RuntimeAllocation               `json:"allocation"`
+	Phase             VMPhase                                    `json:"phase"`
+	DirtyPagesTracked bool                                       `json:"dirtyPagesTracked,omitempty"`
+	DirtyBaseline     *DirtySnapshotBaseline                     `json:"dirtyBaseline,omitempty"`
+	PID               int                                        `json:"pid,omitempty"`
+	APIAddress        string                                     `json:"apiAddress,omitempty"`
+	CreatedAt         int64                                      `json:"createdAt"`
+	FailureMessage    string                                     `json:"failureMessage,omitempty"`
+	InfraServices     []infracontract.ServiceEndpoint            `json:"infraServices,omitempty"`
+	InfraDiagnostics  []infracontract.ComponentDiagnostic        `json:"infraDiagnostics,omitempty"`
+	Volumes           []volumecontract.PersistedVolumeAttachment `json:"volumes,omitempty"`
 	// StageDurations records per-stage create timing (acquire/rootfs/infra/
 	// launch/configure/boot) for load bottleneck analysis.
 	StageDurations map[string]time.Duration `json:"stageDurations,omitempty"`
@@ -80,24 +83,35 @@ type SandboxState struct {
 	Direct *directInstanceEnvelope `json:"direct,omitempty"`
 }
 
+func (state *SandboxState) bootKernelCmdline() string {
+	if state.Direct == nil || state.Direct.Prepared == nil {
+		return ""
+	}
+	return state.Direct.Prepared.Boot.KernelCmdline
+}
+
 // directInstanceEnvelope carries directvm-specific per-attempt state alongside
 // the legacy top-level SandboxState fields so Commit/Read round-trips remain
 // lossless without breaking older readers of meta.json.
 type directInstanceEnvelope struct {
-	Attempt                    directvm.VMRef                    `json:"attempt"`
-	Phase                      directvm.InstancePhase            `json:"phase"`
-	Source                     directvm.ArtifactRef              `json:"source"`
-	Prepared                   *directvm.PreparedBoot            `json:"prepared,omitempty"`
-	SeparateDisk               *directvm.DiskAttachment          `json:"separateDisk,omitempty"`
-	CgroupPath                 string                            `json:"cgroupPath,omitempty"`
-	UserProcessStartedAt       time.Time                         `json:"userProcessStartedAt,omitempty"`
-	UserProcessStartSource     fastletapi.UserProcessStartSource `json:"userProcessStartSource,omitempty"`
-	PendingPlatformStateImport bool                              `json:"pendingPlatformStateImport,omitempty"`
-	RecoveryRequired           bool                              `json:"recoveryRequired,omitempty"`
-	BootRecoveryPending        bool                              `json:"bootRecoveryPending,omitempty"`
-	CaptureFenced              bool                              `json:"captureFenced,omitempty"`
-	PausedForCheckpoint        string                            `json:"pausedForCheckpoint,omitempty"`
-	ResourcesReleased          bool                              `json:"resourcesReleased,omitempty"`
+	Attempt                    directvm.VMRef                      `json:"attempt"`
+	Phase                      directvm.InstancePhase              `json:"phase"`
+	Source                     directvm.ArtifactRef                `json:"source"`
+	Prepared                   *directvm.PreparedBoot              `json:"prepared,omitempty"`
+	SeparateDisk               *directvm.DiskAttachment            `json:"separateDisk,omitempty"`
+	CgroupPath                 string                              `json:"cgroupPath,omitempty"`
+	UserProcessStartedAt       time.Time                           `json:"userProcessStartedAt,omitempty"`
+	UserProcessStartSource     fastletapi.UserProcessStartSource   `json:"userProcessStartSource,omitempty"`
+	PendingPlatformStateImport bool                                `json:"pendingPlatformStateImport,omitempty"`
+	RecoveryRequired           bool                                `json:"recoveryRequired,omitempty"`
+	BootRecoveryPending        bool                                `json:"bootRecoveryPending,omitempty"`
+	CaptureFenced              bool                                `json:"captureFenced,omitempty"`
+	PausedForCheckpoint        string                              `json:"pausedForCheckpoint,omitempty"`
+	PausedVolumes              []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
+	RollbackCheckpointVolumes  bool                                `json:"rollbackCheckpointVolumes,omitempty"`
+	RWORecoveryAll             bool                                `json:"rwoRecoveryAll,omitempty"`
+	RWORecoveryClaims          []string                            `json:"rwoRecoveryClaims,omitempty"`
+	ResourcesReleased          bool                                `json:"resourcesReleased,omitempty"`
 }
 
 // DirtySnapshotBaseline tracks the live VM's KVM dirty-page epoch and the OCI

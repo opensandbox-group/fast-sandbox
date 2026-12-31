@@ -22,6 +22,13 @@ service FastPathService {
   rpc CreateSandboxSnapshot(CreateSandboxSnapshotRequest) returns (CreateSandboxSnapshotResponse);
   rpc GetSandboxSnapshot(GetSandboxSnapshotRequest) returns (GetSandboxSnapshotResponse);
   rpc DeleteSandboxSnapshot(DeleteSandboxSnapshotRequest) returns (DeleteSandboxSnapshotResponse);
+  // DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+  // manifest (or pair) directly without requiring a SandboxSnapshot CR in
+  // etcd. The call is idempotent (already-deleted remote manifests succeed),
+  // requires manifest_ref to match the Pool's compiled registry allowlist,
+  // and fails closed with FailedPrecondition while any active Sandbox or
+  // in-flight child SandboxSnapshot still depends on manifest_ref.
+  rpc DeleteSnapshotManifest(DeleteSnapshotManifestRequest) returns (DeleteSnapshotManifestResponse);
   // PauseSandbox checkpoints a Ready Sandbox to the artifact store and
   // releases its runtime. It returns after the desired state is persisted;
   // completion (runtime_state PAUSED with the checkpoint durable) is
@@ -158,6 +165,58 @@ message PausedRetentionPolicy {
   int64 duration_seconds = 2;
 }
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+enum VolumeCacheMode {
+  VOLUME_CACHE_UNSPECIFIED = 0;
+  // "fsb-blk" default: guest/host page-cache coalescing with boundary fdatasync.
+  VOLUME_CACHE_UNSAFE = 1;
+  // "fsb-blk-sync": per-flush durable writes to the backing store.
+  VOLUME_CACHE_WRITEBACK = 2;
+}
+
+// VolumeErrorReason enumerates structured error reason tokens returned on
+// volume-related FastPath RPC errors so callers (such as opensandbox-server)
+// can map them deterministically:
+//   REASON_VOLUME_IN_USE            -> 409 VOLUME::IN_USE
+//   REASON_VOLUME_CAPACITY_MISMATCH -> 400 VOLUME::CAPACITY_MISMATCH
+//   REASON_VOLUME_NOT_FOUND         -> 404 VOLUME::PVC_NOT_FOUND
+enum VolumeErrorReason {
+  VOLUME_ERROR_REASON_UNSPECIFIED = 0;
+  REASON_VOLUME_IN_USE = 1;
+  REASON_VOLUME_CAPACITY_MISMATCH = 2;
+  REASON_VOLUME_NOT_FOUND = 3;
+}
+
+// SandboxVolumeMount maps one directory inside a SandboxVolume onto a guest path.
+message SandboxVolumeMount {
+  // Normalized absolute guest path (e.g. "/mnt/workspace").
+  string mount_path = 1;
+  // Optional relative subdirectory inside the volume.
+  string sub_path = 2;
+  // Per-mount read-only flag.
+  bool read_only = 3;
+}
+
+// SandboxVolume describes one persistent virtio-blk volume attached to a Sandbox.
+message SandboxVolume {
+  // Unique DNS label per Sandbox.
+  string name = 1;
+  // DNS label scoped to Sandbox.namespace.
+  string claim_name = 2;
+  // Initial default UUIDv5 on creation; existing claims use meta.json.fsUuid.
+  string fs_uuid = 3;
+  // Requested capacity in bytes.
+  int64 size_bytes = 4;
+  // Drive-level read-only flag: true => ROX shared reader; false => RWO exclusive writer.
+  bool read_only = 5;
+  bool create_if_not_exists = 6;
+  bool delete_on_termination = 7;
+  VolumeCacheMode cache_mode = 8;
+  // 1..N guest mount targets backed by this drive.
+  repeated SandboxVolumeMount mounts = 9;
+}
+
 message SandboxInfo {
   SandboxIdentity identity = 1;
   int64 applied_generation = 2;
@@ -179,6 +238,12 @@ message SandboxInfo {
   int64 paused_expires_at_unix_seconds = 12;
   // Effective paused retention policy materialized on the Sandbox.
   PausedRetentionPolicy paused_retention = 13;
+  // Persistent virtio-blk volumes attached to the Sandbox.
+  repeated SandboxVolume volumes = 14;
+  // Caller-supplied annotations persisted on the Sandbox (system-owned
+  // domains such as sandbox.fast.io, fast-sandbox.io, kubernetes.io, and
+  // k8s.io, including subdomains, are omitted).
+  map<string, string> annotations = 15;
 }
 
 // CheckpointPublishState distinguishes a checkpoint still uploading locally on
@@ -238,14 +303,36 @@ message CreateSandboxRequest {
   // paused_retention configures how long a paused checkpoint stays resumable
   // after each Pause is accepted. Omission materializes the cluster default.
   PausedRetentionPolicy paused_retention = 16;
+  // volumes attaches up to 8 persistent virtio-blk volumes to the Sandbox.
+  // Immutable after creation.
+  repeated SandboxVolume volumes = 17;
+  // annotations persists caller-supplied Kubernetes annotations atomically on
+  // the Sandbox at creation time. Reserved system domains (sandbox.fast.io,
+  // fast-sandbox.io, kubernetes.io, k8s.io, and their subdomains) are rejected.
+  map<string, string> annotations = 18;
 }
 
-// Source names are namespaced CR names. The controller pins their published digest.
+// RootfsArtifactSource identifies an immutable RootfsOnly snapshot artifact
+// persisted by an authenticated control-plane catalog. Fastlet / fsb-vm still
+// verifies the manifest digest and AnnotationRootfsMetadata fail-closed on boot.
+message RootfsArtifactSource {
+  // Published artifact manifest reference: immutable oci://...@sha256:<hex>
+  // (must match create.image) or s3://... manifest.json (with create.image
+  // carrying the native template_name).
+  string manifest_ref = 1;
+  // 64-char lowercase hex sha256 digest of the manifest document.
+  string artifact_digest = 2;
+}
+
+// Source names are namespaced CR names, or artifact supplies the persisted
+// RootfsOnly manifest identity directly when the SandboxSnapshot CR may have
+// expired via post-terminal TTL.
 message CreateRootfsSandboxRequest {
   CreateSandboxRequest create = 1;
   oneof source {
     string snapshot_name = 2;
     string template_name = 3;
+    RootfsArtifactSource artifact = 5;
   }
   // Per-source defaults recorded by the authenticated gateway; resources on
   // create contain only the dimensions supplied by the caller.
@@ -372,6 +459,10 @@ message ResolveEndpointResponse {
   map<string, string> required_headers = 4;
   int64 route_generation = 5;
   int64 expires_at_unix_seconds = 6;
+  // Caller-supplied annotations persisted on the Sandbox (system-owned
+  // domains such as sandbox.fast.io, fast-sandbox.io, kubernetes.io, and
+  // k8s.io, including subdomains, are omitted).
+  map<string, string> annotations = 7;
 }
 
 message ComponentCapability {
@@ -499,6 +590,14 @@ message CreateSandboxSnapshotRequest {
   // the request fails deterministically with UNIMPLEMENTED.
   // Immutable per request_id.
   SnapshotMode mode = 5;
+  // Optional post-terminal TTL in seconds after which the SandboxSnapshot CR is
+  // automatically deleted from etcd. When omitted, automatic CR expiration is
+  // disabled; zero expires immediately after terminal acknowledgment.
+  optional int32 ttl_seconds_after_finished = 6;
+  // Controls whether automatic TTL CR deletion also deletes the remote OCI
+  // manifest. Defaults to false (retaining the remote manifest on TTL expiry)
+  // unless explicitly set to true.
+  optional bool delete_manifest_on_ttl = 7;
 }
 
 // SandboxSnapshotInfo is the observed state of one SandboxSnapshot.
@@ -552,14 +651,43 @@ message GetSandboxSnapshotResponse {
 
 message DeleteSandboxSnapshotRequest {
   // snapshot references the SandboxSnapshot to delete; expected_uid, when
-  // set, must match the SandboxSnapshot UID. OCI deletion removes the
-  // published rootfs and snapfiles manifests before the CR disappears.
+  // set, must match the SandboxSnapshot UID. By default (retain_artifact=false),
+  // OCI deletion removes the published rootfs and snapfiles manifests before
+  // the CR disappears (holding deletion while active consumers exist).
   // The call accepts asynchronous deletion; poll Get until NotFound.
   // Native artifact-store lifecycle remains managed out of band.
   SandboxReference snapshot = 1;
+  // When true, deletes only the SandboxSnapshot CR (plus best-effort
+  // node-local task cleanup) and retains the published remote OCI manifest
+  // so it can be managed out of band via DeleteSnapshotManifest.
+  bool retain_artifact = 2;
 }
 
 message DeleteSandboxSnapshotResponse {}
+
+// DeleteSnapshotManifestRequest deletes a published OCI snapshot manifest
+// directly from the registry.
+message DeleteSnapshotManifestRequest {
+  // Target namespace owning the SandboxPool credentials and active consumers.
+  // Callers must pass an explicit namespace when FastPath caller
+  // authentication is enabled (empty is denied with PermissionDenied); in
+  // unauthenticated legacy mode, empty defaults to the server default
+  // namespace.
+  string namespace = 1;
+  // Pool name whose compiled registry Secret provides write credentials and
+  // scopes allowed target repositories (multi-tenant registries should set
+  // per-namespace repositoryPrefix rules).
+  string pool_ref = 2;
+  // Immutable oci://<registry>/<repo>@sha256:<digest> manifest reference.
+  string manifest_ref = 3;
+  // Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
+  string snapshot_id = 4;
+  // Optional sha256 hex digest cross-checked against manifest_ref; when
+  // omitted it is derived from manifest_ref.
+  string artifact_digest = 5;
+}
+
+message DeleteSnapshotManifestResponse {}
 
 // PauseSandboxRequest checkpoints a Ready Sandbox. Rejected when the
 // Sandbox has no live runtime (e.g. already Paused, Pending, or Failed);
@@ -575,6 +703,11 @@ message PauseSandboxRequest {
   // expected_generation, when non-zero, must match the Sandbox
   // metadata.generation (CAS against concurrent spec updates).
   int64 expected_generation = 3;
+  // optimize requests best-effort pre-pause optimization (reclaiming clean
+  // guest page cache and reclaimable slabs via fsb-guest-control + FPR) for
+  // this single pause transition. Ignored by older Fastlets or unsupported
+  // templates.
+  bool optimize = 4;
 }
 
 message PauseSandboxResponse {

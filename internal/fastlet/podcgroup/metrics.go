@@ -24,6 +24,9 @@ var runtimeGauges = []struct {
 	{"memory_limit_bytes", "memory.max", "", 1, prometheus.GaugeValue},
 	{"oom_kills_total", "memory.events", "oom_kill", 1, prometheus.CounterValue},
 	{"memory_psi_some_avg10", "memory.pressure", "some avg10=", 1, prometheus.GaugeValue},
+	{"pids_current", "pids.current", "", 1, prometheus.GaugeValue},
+	{"pids_limit", "pids.max", "", 1, prometheus.GaugeValue},
+	{"pids_rejected_total", "pids.events", cgroupLimitMax, 1, prometheus.CounterValue},
 }
 
 type runtimeMetrics struct {
@@ -92,8 +95,8 @@ func (c *runtimeMetrics) Collect(out chan<- prometheus.Metric) { //nolint:gocogn
 					}
 				}
 			}
-			// cgroup v2 represents an unlimited memory ceiling as "max".
-			if g.file == "memory.max" && raw == "max" {
+			// cgroup v2 represents an unlimited memory or PID ceiling as "max".
+			if (g.file == "memory.max" || g.file == "pids.max") && raw == cgroupLimitMax {
 				raw = "+Inf"
 			}
 			if n, err := strconv.ParseFloat(raw, 64); err == nil {

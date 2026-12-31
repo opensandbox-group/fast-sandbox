@@ -69,6 +69,9 @@ func (m *MockClient) GetSandboxSnapshot(ctx context.Context, in *fastpathv2.GetS
 func (m *MockClient) DeleteSandboxSnapshot(ctx context.Context, in *fastpathv2.DeleteSandboxSnapshotRequest, opts ...grpc.CallOption) (*fastpathv2.DeleteSandboxSnapshotResponse, error) {
 	return &fastpathv2.DeleteSandboxSnapshotResponse{}, nil
 }
+func (m *MockClient) DeleteSnapshotManifest(ctx context.Context, in *fastpathv2.DeleteSnapshotManifestRequest, opts ...grpc.CallOption) (*fastpathv2.DeleteSnapshotManifestResponse, error) {
+	return &fastpathv2.DeleteSnapshotManifestResponse{}, nil
+}
 func (m *MockClient) PauseSandbox(ctx context.Context, in *fastpathv2.PauseSandboxRequest, opts ...grpc.CallOption) (*fastpathv2.PauseSandboxResponse, error) {
 	if m.PauseFunc != nil {
 		return m.PauseFunc(ctx, in)

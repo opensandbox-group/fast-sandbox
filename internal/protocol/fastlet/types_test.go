@@ -35,7 +35,6 @@ func TestCreateRequestSerializesIdentityDesiredSpecAndRequestMetadataOnce(t *tes
 
 	desired := object["sandbox"].(map[string]any)
 	require.Equal(t, "alpine:latest", desired["image"])
-	require.NotContains(t, desired, "actionsApiVersion", "caller-owned Create input cannot select the Actions protocol")
 	require.NotContains(t, desired, "cpu")
 	require.NotContains(t, desired, "memory")
 	require.NotContains(t, desired, "pids")
@@ -45,23 +44,6 @@ func TestCreateRequestSerializesIdentityDesiredSpecAndRequestMetadataOnce(t *tes
 
 	binding := object["actionBindings"].([]any)[0].(map[string]any)
 	require.Equal(t, map[string]any{"handler": "egress", "input": "allow: example.com"}, binding)
-}
-
-func TestRuntimeSandboxConfigPersistsActionsModeOutsideCallerDesiredSpec(t *testing.T) {
-	config := RuntimeSandboxConfig{
-		Identity: SandboxIdentity{SandboxUID: "uid-a"}, ActionsAPIVersion: "sandbox.fast.io/actions/v2",
-		Desired: SandboxDesiredSpec{Image: "alpine:latest"},
-	}
-	encoded, err := json.Marshal(config)
-	require.NoError(t, err)
-	var object map[string]any
-	require.NoError(t, json.Unmarshal(encoded, &object))
-	require.Equal(t, "sandbox.fast.io/actions/v2", object["actionsApiVersion"])
-	require.NotContains(t, object["desired"].(map[string]any), "actionsApiVersion")
-
-	var decoded RuntimeSandboxConfig
-	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.Equal(t, config, decoded)
 }
 
 func TestEnsureSandboxInputKeepsInvocationConfigAndAllocationSeparate(t *testing.T) {
@@ -184,4 +166,40 @@ func TestPublishingLocalConsumeProtocolFields(t *testing.T) {
 	var deleteDecoded DeleteSnapshotRequest
 	require.NoError(t, json.Unmarshal(deleteRaw, &deleteDecoded))
 	require.Equal(t, deleteReq, deleteDecoded)
+}
+
+func TestSandboxDesiredSpecVolumesProtocolFields(t *testing.T) {
+	require.Equal(t, FastletErrorCode("VolumeInUse"), ErrorVolumeInUse)
+	require.Equal(t, FastletErrorCode("VolumeCapacityMismatch"), ErrorVolumeCapacityMismatch)
+	require.Equal(t, FastletErrorCode("VolumeNotFound"), ErrorVolumeNotFound)
+
+	emptyRaw, err := json.Marshal(SandboxDesiredSpec{Image: "alpine:latest"})
+	require.NoError(t, err)
+	var emptyObj map[string]any
+	require.NoError(t, json.Unmarshal(emptyRaw, &emptyObj))
+	require.NotContains(t, emptyObj, "volumes")
+
+	desired := SandboxDesiredSpec{
+		Image: "alpine:latest",
+		Volumes: []SandboxVolumeSpec{{
+			Name:              "workspace",
+			ClaimName:         "ws-1",
+			FSUUID:            "6f70656e-7361-6e64-626f-782d66736231",
+			SizeBytes:         1 << 30,
+			CreateIfNotExists: true,
+			CacheMode:         VolumeCacheModeUnsafe,
+			Mounts: []SandboxVolumeMountSpec{
+				{MountPath: "/mnt/workspace", SubPath: "repo-a"},
+			},
+		}},
+	}
+	copied := desired.DeepCopy()
+	copied.Volumes[0].Mounts[0].MountPath = "/mnt/other"
+	require.Equal(t, "/mnt/workspace", desired.Volumes[0].Mounts[0].MountPath)
+
+	raw, err := json.Marshal(desired)
+	require.NoError(t, err)
+	var decoded SandboxDesiredSpec
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, desired, decoded)
 }

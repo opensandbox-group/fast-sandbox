@@ -59,9 +59,10 @@ func newSnapshotReconcilerHarnessWith(t *testing.T, snapshot *apiv1alpha2.Sandbo
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	sandbox := snapshotTargetSandbox(t)
+	pool := &apiv1alpha2.SandboxPool{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default"}}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
-		WithObjects(sandbox, snapshot).Build()
+		WithObjects(pool, sandbox, snapshot).Build()
 	candidate := placement.FastletInfo{
 		ID: "fastlet-a", PodName: "fastlet-a", PodUID: "pod-a", PodIP: "10.0.0.1", NodeName: "node-a",
 		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "runtime-hash",
@@ -608,8 +609,8 @@ func TestModeDriftedSnapshotDeletionCleansPublishedArtifacts(t *testing.T) {
 
 func TestDeletePublishedOCISnapshotUsesPlainHTTPFromRegistryConfig(t *testing.T) {
 	harness, _ := newSnapshotReconcilerHarness(t)
-	rootBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
-	snapBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
+	rootBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id","io.fast-sandbox.rootfs.base-layers":"0"}}`)
+	snapBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id","io.fast-sandbox.snapfiles.base-layers":"0"}}`)
 	rootSum := digest.FromBytes(rootBody).String()
 	snapSum := digest.FromBytes(snapBody).String()
 	var mu sync.Mutex
@@ -1080,4 +1081,261 @@ func TestSnapshotReconcileRetriesTransientTerminalAck(t *testing.T) {
 	harness.fastlet.mu.Lock()
 	require.Equal(t, 2, harness.fastlet.snapshotDeleteCall)
 	harness.fastlet.mu.Unlock()
+}
+
+func TestSandboxSnapshotDeletionCancelsPublishingWhenNoActiveConsumers(t *testing.T) {
+	const digestHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	manifestRef := "oci://r.example/snapshots/test@sha256:" + digestHex
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-cancel-pub",
+			Namespace:   "default",
+			UID:         types.UID("snapshot-uid-cancel-pub"),
+			Finalizers:  []string{SandboxSnapshotFinalizerName},
+			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	var deletePairCalls int
+	harness.reconciler.ManifestDeleter = &SnapshotManifestDeleter{
+		Client: harness.k8sClient,
+		DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+			deletePairCalls++
+			return nil
+		},
+	}
+	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{
+		Host: "r.example", RepositoryPrefix: "snapshots/test", Username: "u", Password: "p",
+	}})
+	require.NoError(t, err)
+	payload, err := json.Marshal(compiled)
+	require.NoError(t, err)
+	require.NoError(t, harness.k8sClient.Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: registrySecretName("pool-a")},
+		Data:       map[string][]byte{registryconfig.SecretKey: payload},
+	}))
+
+	snapshot = getSnapshot(t, harness, "snap-cancel-pub")
+	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{
+		Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+		SnapshotID:      "snap-id-cancel-pub",
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digestHex,
+		LocalConsumable: true,
+		Triggered: &apiv1alpha2.SnapshotTrigger{
+			FastletName: "fastlet-a", FastletPodUID: "pod-a",
+			RuntimeInstanceID: "inst-1", InstanceGeneration: 1, AssignmentAttempt: 1,
+		},
+	}
+	require.NoError(t, harness.k8sClient.Status().Update(t.Context(), snapshot))
+	require.NoError(t, harness.k8sClient.Delete(t.Context(), snapshot))
+
+	// First reconcile: Publishing -> sends CancelPublishing=true, waits while task is still Publishing.
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-id-cancel-pub", Phase: fastletapi.SnapshotPhasePublishing,
+		ManifestRef: manifestRef, ArtifactDigest: digestHex, LocalConsumable: true,
+	}
+	harness.fastlet.mu.Unlock()
+
+	res, err := harness.reconciler.Reconcile(t.Context(), snapshotRequestFor("snap-cancel-pub"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotObservationPollInterval, res.RequeueAfter)
+	harness.fastlet.mu.Lock()
+	require.Equal(t, 1, harness.fastlet.snapshotDeleteCall)
+	require.True(t, harness.fastlet.lastSnapshotDelete.CancelPublishing)
+	harness.fastlet.mu.Unlock()
+	require.Equal(t, 0, deletePairCalls, "must wait for terminal phase before deleting remote manifest")
+
+	// Second reconcile: Fastlet reports terminal Failed -> idempotent DeletePair runs and finalizer clears.
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-id-cancel-pub", Phase: fastletapi.SnapshotPhaseFailed,
+		ManifestRef: manifestRef, ArtifactDigest: digestHex, Message: "context canceled",
+	}
+	harness.fastlet.mu.Unlock()
+
+	_, err = harness.reconciler.Reconcile(t.Context(), snapshotRequestFor("snap-cancel-pub"))
+	require.NoError(t, err)
+	require.Equal(t, 1, deletePairCalls, "must execute idempotent remote DeletePair after cancellation terminates")
+	var gone apiv1alpha2.SandboxSnapshot
+	require.True(t, apierrors.IsNotFound(harness.k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-cancel-pub"}, &gone)))
+}
+
+func TestSandboxSnapshotDeletionDefersCancelPublishingWhileActiveConsumerExists(t *testing.T) {
+	const digestHex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	manifestRef := "oci://r.example/snapshots/test@sha256:" + digestHex
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-in-use",
+			Namespace:   "default",
+			UID:         types.UID("snapshot-uid-in-use"),
+			Finalizers:  []string{SandboxSnapshotFinalizerName},
+			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	// Seed an active child Sandbox already consuming this Publishing snapshot.
+	require.NoError(t, harness.k8sClient.Create(t.Context(), &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "child-sb", Namespace: "default", UID: types.UID("child-uid")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}))
+
+	snapshot = getSnapshot(t, harness, "snap-in-use")
+	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{
+		Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+		SnapshotID:      "snap-id-in-use",
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digestHex,
+		LocalConsumable: true,
+		Triggered: &apiv1alpha2.SnapshotTrigger{
+			FastletName: "fastlet-a", FastletPodUID: "pod-a",
+			RuntimeInstanceID: "inst-1", InstanceGeneration: 1, AssignmentAttempt: 1,
+		},
+	}
+	require.NoError(t, harness.k8sClient.Status().Update(t.Context(), snapshot))
+	require.NoError(t, harness.k8sClient.Delete(t.Context(), snapshot))
+
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-id-in-use", Phase: fastletapi.SnapshotPhasePublishing,
+		Mode: fastletapi.SnapshotModeRootfsOnly, ManifestRef: manifestRef, ArtifactDigest: digestHex, LocalConsumable: true,
+	}
+	harness.fastlet.mu.Unlock()
+
+	res, err := harness.reconciler.Reconcile(t.Context(), snapshotRequestFor("snap-in-use"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotObservationPollInterval, res.RequeueAfter)
+	harness.fastlet.mu.Lock()
+	require.Equal(t, 0, harness.fastlet.snapshotDeleteCall, "must not cancel Publishing upload while an active child Sandbox depends on it")
+	harness.fastlet.mu.Unlock()
+}
+
+func TestSandboxSnapshotDeletionSkipsCancelPublishingWhenRetainArtifact(t *testing.T) {
+	const digestHex = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	manifestRef := "oci://r.example/snapshots/test@sha256:" + digestHex
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "snap-retain-pub",
+			Namespace:  "default",
+			UID:        types.UID("snapshot-uid-retain-pub"),
+			Finalizers: []string{SandboxSnapshotFinalizerName},
+			Annotations: map[string]string{
+				assignment.AnnotationSnapshotPoolRef:        "pool-a",
+				assignment.AnnotationSnapshotRetainArtifact: assignment.SnapshotRetainArtifactTrue,
+			},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	snapshot = getSnapshot(t, harness, "snap-retain-pub")
+	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{
+		Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+		SnapshotID:      "snap-id-retain-pub",
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digestHex,
+		LocalConsumable: true,
+		Triggered: &apiv1alpha2.SnapshotTrigger{
+			FastletName: "fastlet-a", FastletPodUID: "pod-a",
+			RuntimeInstanceID: "inst-1", InstanceGeneration: 1, AssignmentAttempt: 1,
+		},
+	}
+	require.NoError(t, harness.k8sClient.Status().Update(t.Context(), snapshot))
+	require.NoError(t, harness.k8sClient.Delete(t.Context(), snapshot))
+
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-id-retain-pub", Phase: fastletapi.SnapshotPhasePublishing,
+		ManifestRef: manifestRef, ArtifactDigest: digestHex, LocalConsumable: true,
+	}
+	harness.fastlet.mu.Unlock()
+
+	res, err := harness.reconciler.Reconcile(t.Context(), snapshotRequestFor("snap-retain-pub"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotObservationPollInterval, res.RequeueAfter)
+	harness.fastlet.mu.Lock()
+	require.Equal(t, 0, harness.fastlet.snapshotDeleteCall, "RetainArtifact=true must let Publishing finish without cancellation")
+	harness.fastlet.mu.Unlock()
+}
+
+func TestSandboxSnapshotDeletionSkipsCancelPublishingForNonOCIAndDegradedManifestRef(t *testing.T) {
+	cases := []struct {
+		name        string
+		snapName    string
+		manifestRef string
+		digest      string
+	}{
+		{
+			name:        "native-s3-publishing",
+			snapName:    "snap-native-pub",
+			manifestRef: "s3://bucket/snapshots/snap-native-pub/manifest.json",
+			digest:      strings.Repeat("d", 64),
+		},
+		{
+			name:        "degraded-oci-empty-manifest-ref",
+			snapName:    "snap-degraded-pub",
+			manifestRef: "",
+			digest:      "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := &apiv1alpha2.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        tc.snapName,
+					Namespace:   "default",
+					UID:         types.UID("uid-" + tc.snapName),
+					Finalizers:  []string{SandboxSnapshotFinalizerName},
+					Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+				},
+				Spec: apiv1alpha2.SandboxSnapshotSpec{
+					SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+					Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+				},
+			}
+			harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+			snapshot = getSnapshot(t, harness, tc.snapName)
+			snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				SnapshotID:      "id-" + tc.snapName,
+				ManifestRef:     tc.manifestRef,
+				ArtifactDigest:  tc.digest,
+				LocalConsumable: tc.manifestRef != "",
+				Triggered: &apiv1alpha2.SnapshotTrigger{
+					FastletName: "fastlet-a", FastletPodUID: "pod-a",
+					RuntimeInstanceID: "inst-1", InstanceGeneration: 1, AssignmentAttempt: 1,
+				},
+			}
+			require.NoError(t, harness.k8sClient.Status().Update(t.Context(), snapshot))
+			require.NoError(t, harness.k8sClient.Delete(t.Context(), snapshot))
+
+			harness.fastlet.mu.Lock()
+			harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+				SnapshotID:      "id-" + tc.snapName,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				ManifestRef:     tc.manifestRef,
+				ArtifactDigest:  tc.digest,
+				LocalConsumable: tc.manifestRef != "",
+			}
+			harness.fastlet.mu.Unlock()
+
+			res, err := harness.reconciler.Reconcile(t.Context(), snapshotRequestFor(tc.snapName))
+			require.NoError(t, err)
+			require.Equal(t, SnapshotObservationPollInterval, res.RequeueAfter)
+			harness.fastlet.mu.Lock()
+			require.Equal(t, 0, harness.fastlet.snapshotDeleteCall, "must not cancel non-OCI or empty-manifestRef Publishing snapshot")
+			harness.fastlet.mu.Unlock()
+		})
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
@@ -955,10 +956,8 @@ func TestCopyFile(t *testing.T) {
 	}
 }
 
-func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
-	options := validBuildOptions(t)
-	options.kernelSHA256 = strings.Repeat("a", 64)
-	options.guestControlPort = 1234
+func buildManifestFixture(t *testing.T) artifacts.VMManifest {
+	t.Helper()
 	// This test checks metadata, not host CPU discovery. Use a complete Full
 	// compatibility fixture so both ARM64 and amd64 execute every assertion.
 	base := artifacts.VMManifest{
@@ -968,6 +967,60 @@ func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
 		Compatibility: artifacts.SnapshotCompatibility{CPUArch: "x86_64", FirecrackerVersion: "1.16.1", CPUTemplate: artifacts.CPUTemplateNone, Vendor: artifacts.VendorGenuineIntel, CPUFamily: 6, CPUModel: 85, CPUStepping: 7},
 	}
 	require.NoError(t, base.Validate())
+	return base
+}
+
+func TestBuildAndRestoreTransport(t *testing.T) {
+	const (
+		mmio     = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/fsb-vm-init"
+		pci      = "console=ttyS0 reboot=k panic=1 root=/dev/vda rw init=/custom-init"
+		override = "console=ttyS0 pci=off root=/dev/vda ro quiet"
+	)
+	for _, tc := range []struct {
+		name     string
+		flags    []string
+		wantPCI  bool
+		wantArgs string
+	}{
+		{name: "legacy MMIO", wantArgs: mmio},
+		{name: "explicit MMIO", flags: []string{"--enable-pci=false"}, wantArgs: mmio},
+		{name: "PCI", flags: []string{"--enable-pci", "--init-path", "/custom-init"}, wantPCI: true, wantArgs: pci},
+		{name: "explicit arguments are authoritative", flags: []string{"--enable-pci", "--boot-args", override}, wantPCI: true, wantArgs: override},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cmd cobra.Command
+			var options buildOptions
+			options.bindBuildFlags(&cmd)
+			require.NoError(t, cmd.ParseFlags(tc.flags))
+			require.Equal(t, tc.wantPCI, options.pciEnabled)
+			require.Equal(t, tc.wantArgs, options.kernelCmdline())
+			want := []string{"--id", buildVMID, "--api-sock", "api.sock"}
+			if tc.wantPCI {
+				want = append(want, "--enable-pci")
+			}
+			require.Equal(t, want, firecrackerArgs(buildVMID, "api.sock", options.pciEnabled))
+
+			options.kernelSHA256 = strings.Repeat("a", 64)
+			raw, err := completeBuildManifest(&options, time.Now(), buildManifestFixture(t))
+			require.NoError(t, err)
+			if !tc.wantPCI {
+				require.NotContains(t, string(raw), `"pciEnabled"`)
+			}
+			manifest, err := artifacts.DecodeVMManifest(raw)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPCI, manifest.Machine.PCIEnabled)
+			require.Equal(t, tc.wantArgs, manifest.Kernel.Cmdline)
+			want[1] = "restored"
+			require.Equal(t, want, firecrackerArgs("restored", "api.sock", manifest.Machine.PCIEnabled))
+		})
+	}
+}
+
+func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
+	options := validBuildOptions(t)
+	options.kernelSHA256 = strings.Repeat("a", 64)
+	options.guestControlPort = 1234
+	base := buildManifestFixture(t)
 	created := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 	_, err := completeBuildManifest(options, created, base)
 	require.ErrorContains(t, err, "freeze/thaw probe")
@@ -1030,7 +1083,7 @@ func TestConfigureBuildVMInstallsBalloonAndEntropyBeforeBoot(t *testing.T) {
 			options.guestMAC = "02:00:00:00:00:01"
 			options.guestControlPort = 1234
 
-			err := configureBuildVM(t.Context(), client, options, "/tmp/boot-kernel", defaultBootArgs)
+			err := configureBuildVM(t.Context(), client, options, "/tmp/boot-kernel")
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
@@ -1064,12 +1117,7 @@ func TestDefaultInitScriptChecksFreePageReporting(t *testing.T) {
 }
 
 func TestBuildManifestRecordsFreePageReporting(t *testing.T) {
-	base := artifacts.VMManifest{
-		SchemaVersion: artifacts.VMManifestVersion, Runtime: "firecracker",
-		Machine:       artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 1024, RootfsSizeMiB: 20480, RootfsDriveID: "rootfs", RootfsDrivePath: rootfsDriveLink},
-		Kernel:        artifacts.VMKernel{Version: "5.10.0"},
-		Compatibility: artifacts.SnapshotCompatibility{CPUArch: "x86_64", FirecrackerVersion: "1.16.1", CPUTemplate: artifacts.CPUTemplateNone, Vendor: artifacts.VendorGenuineIntel, CPUFamily: 6, CPUModel: 85, CPUStepping: 7},
-	}
+	base := buildManifestFixture(t)
 	created := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 	for _, want := range []bool{true, false} {
 		t.Run(strconv.FormatBool(want), func(t *testing.T) {

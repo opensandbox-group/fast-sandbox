@@ -37,6 +37,7 @@ type FastletAdmissionClient interface {
 	RuntimeDiagnostics(ctx context.Context, fastletIP string) (*RuntimeDiagnostics, error)
 	SandboxDiagnostics(ctx context.Context, fastletIP string, req *SandboxDiagnosticsRequest) (*SandboxDiagnosticsResponse, error)
 	SetDraining(ctx context.Context, fastletIP string, req *SetDrainingRequest) (*SetDrainingResponse, error)
+	ReconcileVolume(ctx context.Context, fastletIP string, req *ReconcileVolumeRequest) (*ReconcileVolumeResponse, error)
 }
 
 var _ FastletAdmissionClient = (*FastletClient)(nil)
@@ -48,6 +49,9 @@ const (
 	// Kata. Keep its transport deadline aligned with the runtime driver's
 	// operation window instead of cancelling it at the generic control timeout.
 	defaultFastletCreateTimeout = 2 * time.Minute
+	// Volume orphan reconciliation performs an uncached Kubernetes GET plus
+	// shared-filesystem locking and optional staged autoDelete cleanup.
+	defaultFastletVolumeReconcileTimeout = 20 * time.Second
 )
 
 // FastletClient handles HTTP communication with fastlets.
@@ -204,6 +208,17 @@ func (c *FastletClient) SandboxDiagnostics(ctx context.Context, fastletIP string
 
 func (c *FastletClient) SetDraining(ctx context.Context, fastletIP string, req *SetDrainingRequest) (*SetDrainingResponse, error) {
 	return postFastletJSON[SetDrainingRequest, SetDrainingResponse](c, ctx, fastletIP, "/api/v2/fastlet/draining", req)
+}
+
+func (c *FastletClient) ReconcileVolume(ctx context.Context, fastletIP string, req *ReconcileVolumeRequest) (*ReconcileVolumeResponse, error) {
+	if req != nil {
+		ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: req.Namespace, SandboxUID: req.ExpectedSandboxUID})
+	}
+	timeout := c.timeout
+	if timeout < defaultFastletVolumeReconcileTimeout {
+		timeout = defaultFastletVolumeReconcileTimeout
+	}
+	return postFastletJSONWithTimeout[ReconcileVolumeRequest, ReconcileVolumeResponse](c, ctx, fastletIP, ReconcileVolumePath, req, timeout)
 }
 
 func postFastletJSON[Request any, Response any](c *FastletClient, ctx context.Context, fastletIP, path string, request *Request) (_ *Response, resultErr error) {
@@ -388,6 +403,8 @@ func responseFastletError(response any) *FastletError {
 	case *DeleteSnapshotResponse:
 		return typed.Error
 	case *SetDrainingResponse:
+		return typed.Error
+	case *ReconcileVolumeResponse:
 		return typed.Error
 	default:
 		return nil

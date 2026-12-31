@@ -414,6 +414,47 @@ func (d *burstChaosDriver) Destroy(_ context.Context, slot *Slot) error {
 	return nil
 }
 
+type memoryStateStore struct {
+	mu    sync.Mutex
+	slots map[string]*Slot
+}
+
+func (s *memoryStateStore) LoadAll(ctx context.Context) ([]*Slot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]*Slot, 0, len(s.slots))
+	for _, slot := range s.slots {
+		result = append(result, cloneSlot(slot))
+	}
+	return result, nil
+}
+
+func (s *memoryStateStore) Save(ctx context.Context, slot *Slot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.slots == nil {
+		s.slots = make(map[string]*Slot)
+	}
+	s.slots[slot.ID] = cloneSlot(slot)
+	return nil
+}
+
+func (s *memoryStateStore) Delete(ctx context.Context, slotID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.slots, slotID)
+	return nil
+}
+
 func gatherGaugeValue(t *testing.T, name string, labels map[string]string) float64 {
 	t.Helper()
 	families, err := prometheus.DefaultGatherer.Gather()
@@ -466,7 +507,9 @@ func TestManagerBurstReleaseConvergesUnderSlowAndTransientFailingPrepare(t *test
 	config.IDGenerator = func() (string, error) {
 		return fmt.Sprintf("slot-%d", nextID.Add(1)), nil
 	}
-	manager, err := NewManager(config, driver, NewFileStateStore(filepath.Join(root, config.PodUID)))
+	// Use an in-memory store so ~200 disk fsyncs on shared CI runners cannot
+	// trip the 200ms ReplenishTimeout on healthy preparations and skew attempts.
+	manager, err := NewManager(config, driver, &memoryStateStore{})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, manager.Stop(context.Background()))

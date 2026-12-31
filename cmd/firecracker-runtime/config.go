@@ -56,6 +56,14 @@ type agentConfig struct {
 	Dart *agentDartConfig `yaml:"dart,omitempty"`
 	// NodeReadiness configures the host-check/asset-install/label loop.
 	NodeReadiness agentNodeReadinessConfig `yaml:"nodeReadiness"`
+	// VolumeStore configures optional shared-filesystem volumeStore admission.
+	VolumeStore agentVolumeStoreConfig `yaml:"volumeStore"`
+}
+
+type agentVolumeStoreConfig struct {
+	MountPath string   `yaml:"mountPath"`
+	Driver    string   `yaml:"driver"`
+	SeedSizes []string `yaml:"seedSizes"`
 }
 
 // agentP2PConfig selects the peer-distribution provider; dart and gateway

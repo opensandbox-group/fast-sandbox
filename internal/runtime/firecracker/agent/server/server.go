@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -40,13 +41,17 @@ const (
 	socketGroup = "fast-sandbox"
 	// maxRequestBytes bounds a decoded request body.
 	maxRequestBytes = 4 << 20
+	// DefaultShutdownTimeout drains in-flight artifact transfers on SIGTERM
+	// within terminationGracePeriodSeconds (60s) minus preStop (5s).
+	DefaultShutdownTimeout = 45 * time.Second
 )
 
 // Server is the UDS HTTP service. A nil Backend answers 500 ErrorInternal.
 type Server struct {
-	Backend    Backend
-	socketPath string
-	http       *http.Server
+	Backend         Backend
+	ShutdownTimeout time.Duration
+	socketPath      string
+	http            *http.Server
 }
 
 // New builds the UDS service. The socket is created on Serve.
@@ -95,13 +100,21 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.http = &http.Server{Handler: s}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.http.Serve(listener) }()
+	// Clear any preStop drain marker once the replacement socket is listening.
+	_ = os.Remove(filepath.Join(parentDir(s.socketPath), agentprotocol.DrainMarkerFileName))
 	select {
 	case err := <-serveErr:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		timeout := s.ShutdownTimeout
+		if timeout <= 0 {
+			timeout = DefaultShutdownTimeout
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		_ = s.http.Shutdown(shutdownCtx)
+		if err := s.http.Shutdown(shutdownCtx); err != nil {
+			_ = s.http.Close()
+		}
 		return ctx.Err()
 	}
 }

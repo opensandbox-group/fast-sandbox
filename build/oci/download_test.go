@@ -104,6 +104,8 @@ func TestNodeDaemonDownloadConfig(t *testing.T) {
 			require.NoError(t, os.WriteFile(record, []byte("existing"), 0600))
 			command := exec.Command("sh", launcher)
 			command.Env = append(os.Environ(), "FAST_SANDBOX_STATE_ROOT="+stateRoot, "TEST_STARTED="+filepath.Join(dir, "started"))
+			// Verify that download settings and custom log rotation survive the same config write.
+			command.Env = append(command.Env, "OVERLAYBD_LOG_PATH=/dev/stderr", "OVERLAYBD_LOG_LEVEL=2", "OVERLAYBD_LOG_SIZE_MB=48", "OVERLAYBD_LOG_ROTATE_NUM=6")
 			command.Env = append(command.Env, tc.env...)
 			out, err := command.CombinedOutput()
 			if tc.wantErr != "" {
@@ -124,6 +126,10 @@ func TestNodeDaemonDownloadConfig(t *testing.T) {
 					Delay   int
 					MaxMBps int
 				}
+				LogConfig struct {
+					LogPath                           string
+					LogLevel, LogSizeMB, LogRotateNum int
+				}
 				P2PConfig   struct{ Enable bool }
 				CacheConfig struct {
 					CacheDir    string
@@ -135,6 +141,10 @@ func TestNodeDaemonDownloadConfig(t *testing.T) {
 			require.Equal(t, tc.enabled, config.Download.Enable)
 			require.Equal(t, tc.delay, config.Download.Delay)
 			require.Equal(t, tc.maxMBps, config.Download.MaxMBps)
+			require.Equal(t, "/dev/stderr", config.LogConfig.LogPath)
+			require.Equal(t, 2, config.LogConfig.LogLevel)
+			require.Equal(t, 48, config.LogConfig.LogSizeMB)
+			require.Equal(t, 6, config.LogConfig.LogRotateNum)
 			require.False(t, config.P2PConfig.Enable)
 			require.Equal(t, 16, config.CacheConfig.CacheSizeGB)
 			require.Equal(t, filepath.Join(stateRoot, "overlaybd/cache"), config.CacheConfig.CacheDir)

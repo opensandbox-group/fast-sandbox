@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -14,7 +13,8 @@ import (
 )
 
 const (
-	reapAttemptTimeout         = 15 * time.Second
+	// 4 x 30s (120s) covers a 90s overlaybd-ublkd / janitor rolling restart window.
+	reapAttemptTimeout         = 30 * time.Second
 	reapMaxAttempts            = 4
 	reapingResourceWaitTimeout = 2 * time.Second
 	reapingResourcePollTick    = 10 * time.Millisecond
@@ -36,14 +36,14 @@ type reapingEntry struct {
 }
 
 // tryReleasePausedSync executes the fast synchronous release path for a
-// checkpointed Sandbox: confirm strict Action retirement, remove the proxy
-// route, stop the VMM and persist InstancePhaseReaping, release admission
-// capacity, and hand resource reclamation to a background reaper goroutine.
+// checkpointed Sandbox: remove the proxy route, stop the VMM and persist
+// InstancePhaseReaping, release admission capacity, and hand resource
+// reclamation to a background reaper goroutine.
 func (m *SandboxManager) tryReleasePausedSync(
 	ctx context.Context,
 	sandboxUID string,
 	metadata *SandboxMetadata,
-	strictActions, wasCreating bool,
+	wasCreating bool,
 ) (*fastletapi.DeleteSandboxResponse, bool, error) {
 	if metadata == nil {
 		admission, _, _ := m.State()
@@ -65,10 +65,6 @@ func (m *SandboxManager) tryReleasePausedSync(
 		return nil, false, nil
 	}
 	m.deleteWorkers[sandboxUID] = metadata
-	delete(m.createDeletePending, sandboxUID)
-	if strictActions {
-		metadata.Phase = sandboxStateDeleting
-	}
 	m.mu.Unlock()
 
 	detached := false
@@ -80,13 +76,16 @@ func (m *SandboxManager) tryReleasePausedSync(
 		if m.deleteWorkers[sandboxUID] == metadata {
 			delete(m.deleteWorkers, sandboxUID)
 		}
+		retry := m.deleteRetryRequested[sandboxUID] == metadata && m.sandboxes[sandboxUID] == metadata
+		if m.deleteRetryRequested[sandboxUID] == metadata {
+			delete(m.deleteRetryRequested, sandboxUID)
+		}
 		m.mu.Unlock()
+		if retry {
+			go m.asyncDelete(observability.DetachRequest(ctx), sandboxUID, metadata)
+		}
 	}()
 
-	if failure := m.confirmStrictActionRetiredForFastRelease(ctx, sandboxUID, metadata, strictActions); failure != nil {
-		admission, _, _ := m.State()
-		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, true, failure
-	}
 	if routeErr := m.removeRoute(ctx, metadata); routeErr != nil {
 		m.markFastReleaseFailed(sandboxUID, metadata, "route", routeErr)
 		failure := fastletErrorWithCause(fastletapi.ErrorRuntimeUnavailable, fmt.Sprintf("remove Fastlet Proxy route: %v", routeErr), true, routeErr)
@@ -118,7 +117,6 @@ func (m *SandboxManager) tryReleasePausedSync(
 		})
 		m.removeSandboxLocked(sandboxUID)
 		delete(m.runtimeMessages, sandboxUID)
-		delete(m.createDeletePending, sandboxUID)
 		m.reaping[sandboxUID] = reaper
 		m.cacheProtection.Unprotect(metadata.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(metadata.Config.Desired.Image, m.clock.Now().Add(time.Hour))
@@ -135,30 +133,6 @@ func (m *SandboxManager) tryReleasePausedSync(
 	return &fastletapi.DeleteSandboxResponse{Admission: admission, RuntimeReleased: true}, true, nil
 }
 
-func (m *SandboxManager) confirmStrictActionRetiredForFastRelease(
-	ctx context.Context,
-	sandboxUID string,
-	metadata *SandboxMetadata,
-	strictActions bool,
-) *fastletapi.FastletError {
-	if !strictActions {
-		return nil
-	}
-	var err error
-	if m.actionManager == nil {
-		err = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
-	} else {
-		confirmCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = m.actionManager.ConfirmOwnerRetired(confirmCtx, actionAttachment(metadata))
-		cancel()
-	}
-	if err != nil {
-		m.markFastReleaseFailed(sandboxUID, metadata, "action", err)
-		return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, fmt.Sprintf("strict Action owner retirement unconfirmed: %v", err), true, err)
-	}
-	return nil
-}
-
 func (m *SandboxManager) markFastReleaseFailed(sandboxUID string, metadata *SandboxMetadata, component string, err error) {
 	m.mu.Lock()
 	if m.sandboxes[sandboxUID] == metadata {
@@ -171,7 +145,7 @@ func (m *SandboxManager) markFastReleaseFailed(sandboxUID string, metadata *Sand
 
 func (m *SandboxManager) runBackgroundReaper(ctx context.Context, sandboxUID string, reaper *reapingEntry) {
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(reaper.identity))
-	ctx, span := observability.Start(ctx, "fastlet.delete.reaper")
+	ctx, span := observability.Start(ctx, "fastlet.delete.reaper", observability.BackgroundExecutionAttr())
 	var lastErr error
 	defer func() {
 		observability.End(span, lastErr)
@@ -267,10 +241,9 @@ func (m *SandboxManager) launchBackgroundReapers(launches []pendingReaperLaunch)
 	}
 }
 
-// waitActiveReapersForShutdown lets in-flight background reapers finish cleanly
-// during graceful shutdown without blocking indefinitely if a host cleanup step
-// is wedged.
-func (m *SandboxManager) waitActiveReapersForShutdown(timeout time.Duration) {
+// activeReaperDoneChannels snapshots completion channels of in-flight
+// background reapers so Close can await them during graceful shutdown.
+func (m *SandboxManager) activeReaperDoneChannels() []chan struct{} {
 	m.mu.RLock()
 	active := make([]chan struct{}, 0, len(m.reaping))
 	for _, entry := range m.reaping {
@@ -281,18 +254,26 @@ func (m *SandboxManager) waitActiveReapersForShutdown(timeout time.Duration) {
 		}
 	}
 	m.mu.RUnlock()
-	if len(active) == 0 {
-		return
+	return active
+}
+
+func waitDoneChannelsWithTimeout(channels []chan struct{}, timeout time.Duration) bool {
+	if len(channels) == 0 {
+		return true
+	}
+	if timeout <= 0 {
+		return false
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for _, done := range active {
+	for _, done := range channels {
 		select {
 		case <-done:
 		case <-timer.C:
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // awaitReapingForCreate serializes an immediate same-UID Create/Resume behind

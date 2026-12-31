@@ -15,16 +15,24 @@ import (
 
 type reapingMockRuntime struct {
 	*MockRuntime
-	reapMu       sync.Mutex
-	reapingUIDs  map[string]bool
-	stopErr      error
-	stopCalls    int
-	reapCalls    int
-	reapErrs     []error
-	reapEntered  chan fastletapi.SandboxIdentity
-	reapBlock    chan struct{}
-	ensureHook   func(fastletapi.SandboxIdentity)
-	reapFinished chan fastletapi.SandboxIdentity
+	reapMu            sync.Mutex
+	reapingUIDs       map[string]bool
+	stopErr           error
+	stopCalls         int
+	reapCalls         int
+	directDeleteCalls int
+	reapErrs          []error
+	reapEntered       chan fastletapi.SandboxIdentity
+	reapBlock         chan struct{}
+	ensureHook        func(fastletapi.SandboxIdentity)
+	reapFinished      chan fastletapi.SandboxIdentity
+}
+
+func (r *reapingMockRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	r.reapMu.Lock()
+	r.directDeleteCalls++
+	r.reapMu.Unlock()
+	return r.MockRuntime.DeleteSandbox(ctx, identity)
 }
 
 func newReapingMockRuntime() *reapingMockRuntime {
@@ -513,4 +521,168 @@ func TestSandboxManagerCloseWaitsForActiveReapers(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for Close after reaper completed")
 	}
+}
+
+func TestSandboxManagerCloseWaitsForPublishingWorkersAndReapersConcurrently(t *testing.T) {
+	rt := newReapingMockRuntime()
+	rt.reapEntered = make(chan fastletapi.SandboxIdentity, 2)
+	rt.reapBlock = make(chan struct{})
+
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity:      1,
+		FastletPodUID: "pod-uid-a",
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-close-both", 1, 1)
+	_, err = manager.CreateSandbox(context.Background(), req)
+	require.NoError(t, err)
+
+	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+		Identity:      req.Identity,
+		ReleasePaused: true,
+	})
+	require.NoError(t, err)
+	<-rt.reapEntered
+
+	uploadCtx, cancelUpload := context.WithCancelCause(context.Background())
+	workerDone := make(chan struct{})
+	publishBlock := make(chan struct{})
+	publishCanceled := make(chan error, 1)
+	go func() {
+		defer close(workerDone)
+		<-uploadCtx.Done()
+		publishCanceled <- context.Cause(uploadCtx)
+		<-publishBlock
+	}()
+
+	manager.mu.Lock()
+	manager.snapshots["snap-close-both"] = &snapshotTask{
+		snapshotID:   "snap-close-both",
+		phase:        fastletapi.SnapshotPhasePublishing,
+		cancelUpload: cancelUpload,
+		workerDone:   workerDone,
+	}
+	manager.mu.Unlock()
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- manager.Close()
+	}()
+
+	select {
+	case cause := <-publishCanceled:
+		require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for publishing worker shutdown cancellation")
+	}
+
+	close(rt.reapBlock)
+	select {
+	case closeErr := <-closeDone:
+		t.Fatalf("Close returned before publishing worker finished after reaper exited: %v", closeErr)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(publishBlock)
+	select {
+	case closeErr := <-closeDone:
+		require.NoError(t, closeErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after both reaper and publishing worker completed")
+	}
+}
+
+func TestReleasePausedFailureRetryUsesReaperNotDeleteSandbox(t *testing.T) {
+	t.Run("heartbeat_retry_after_route_failure_uses_reaper", func(t *testing.T) {
+		rt := newReapingMockRuntime()
+		rt.reapFinished = make(chan fastletapi.SandboxIdentity, 2)
+		publisher := &admissionRoutePublisher{removeError: errors.New("proxy transient error")}
+		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+			Capacity:       1,
+			FastletPodUID:  "pod-uid-a",
+			RoutePublisher: publisher,
+		})
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-rp-retry", 1, 1)
+		_, err = manager.CreateSandbox(context.Background(), req)
+		require.NoError(t, err)
+
+		// Initial ReleasePaused=true fails transiently during route removal.
+		resp, err := manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+			Identity:      req.Identity,
+			ReleasePaused: true,
+		})
+		requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+		require.False(t, resp.RuntimeReleased)
+
+		// Clear transient error and trigger heartbeat retryFailedDeletion.
+		publisher.mu.Lock()
+		publisher.removeError = nil
+		publisher.mu.Unlock()
+
+		manager.mu.RLock()
+		metaCopy := *manager.sandboxes[req.Identity.SandboxUID]
+		manager.mu.RUnlock()
+		require.Equal(t, sandboxStateDeleteFailed, metaCopy.Phase)
+
+		manager.retryFailedDeletion(metaCopy)
+
+		select {
+		case gotID := <-rt.reapFinished:
+			require.Equal(t, req.Identity, gotID)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for paused-release retry reaper to finish")
+		}
+
+		rt.reapMu.Lock()
+		require.Equal(t, 1, rt.stopCalls, "retry must call StopAndMarkReaping")
+		require.Equal(t, 1, rt.reapCalls, "retry must call ReapSandbox")
+		require.Equal(t, 0, rt.directDeleteCalls, "paused-release retry must never fall back to runtime.DeleteSandbox")
+		rt.reapMu.Unlock()
+	})
+
+	t.Run("real_delete_overrides_failed_release_paused", func(t *testing.T) {
+		rt := newReapingMockRuntime()
+		publisher := &admissionRoutePublisher{removeError: errors.New("proxy transient error")}
+		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+			Capacity:       1,
+			FastletPodUID:  "pod-uid-a",
+			RoutePublisher: publisher,
+		})
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-rp-override", 1, 1)
+		_, err = manager.CreateSandbox(context.Background(), req)
+		require.NoError(t, err)
+
+		_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+			Identity:      req.Identity,
+			ReleasePaused: true,
+		})
+		requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+
+		publisher.mu.Lock()
+		publisher.removeError = nil
+		publisher.mu.Unlock()
+
+		// A real deletion (ReleasePaused=false) must clear paused-release intent
+		// and execute full runtime.DeleteSandbox so volumes are released.
+		_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+			Identity:      req.Identity,
+			ReleasePaused: false,
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			rt.reapMu.Lock()
+			defer rt.reapMu.Unlock()
+			return rt.directDeleteCalls == 1
+		}, 2*time.Second, 10*time.Millisecond)
+		rt.reapMu.Lock()
+		require.Equal(t, 0, rt.stopCalls)
+		require.Equal(t, 0, rt.reapCalls)
+		rt.reapMu.Unlock()
+	})
 }

@@ -15,9 +15,7 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	"fast-sandbox/internal/dataplane/fastletproxy"
-	fastletaction "fast-sandbox/internal/fastlet/action"
 	infracontract "fast-sandbox/internal/infra/contract"
-	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -28,7 +26,7 @@ type fakeBackendRuntime struct {
 	inspectFn          func(context.Context, fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error)
 	deleteFn           func(context.Context, fastletapi.SandboxIdentity) error
 	listFn             func(context.Context) ([]*runtimecontract.Sandbox, error)
-	recoverFn          func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error)
+	recoverFn          func(context.Context) ([]*runtimecontract.Sandbox, error)
 	accessFn           func(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error)
 	checkSnapshotFn    func(context.Context, *runtimecontract.SnapshotInput) error
 	createSnapshotFn   func(context.Context, *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error)
@@ -91,9 +89,9 @@ func (f *fakeBackendRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontr
 	return nil, nil
 }
 
-func (f *fakeBackendRuntime) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (f *fakeBackendRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	if f.recoverFn != nil {
-		return f.recoverFn(ctx, retireOwner)
+		return f.recoverFn(ctx)
 	}
 	return nil, nil
 }
@@ -469,7 +467,7 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 				steps = append(steps, "publish")
 				return nil, nil
 			},
-			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 				steps = append(steps, "runtime")
 				return nil, nil
 			},
@@ -507,7 +505,7 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 				steps = append(steps, "publish")
 				return nil, errors.New("transient staging read error")
 			},
-			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 				steps = append(steps, "runtime")
 				return nil, nil
 			},
@@ -541,7 +539,7 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 				steps = append(steps, "publish")
 				return nil, nil
 			},
-			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 				steps = append(steps, "runtime")
 				return nil, errors.New("inventory incomplete")
 			},
@@ -568,26 +566,8 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 		assert.False(t, manager.Ready())
 	})
 
-	t.Run("strict order Probe -> RecoverPublishingTasks -> Runtime.Recover with RetireOwner", func(t *testing.T) {
+	t.Run("strict order Probe -> RecoverPublishingTasks -> Runtime.Recover", func(t *testing.T) {
 		var steps []string
-		caller := &strictDeleteActionCaller{}
-		actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-			Name:           "egress",
-			TargetHTTPPort: 18080,
-		}}, actionapi.APIVersionV2, caller)
-		require.NoError(t, err)
-
-		deadSandbox := &runtimecontract.Sandbox{
-			Config: fastletapi.RuntimeSandboxConfig{
-				Identity: fastletapi.SandboxIdentity{
-					Namespace: "default", Name: "dead-sb", SandboxUID: "uid-dead",
-					FastletPodUID: "pod-uid-a", InstanceGeneration: 1,
-					RuntimeInstanceID: "inst-dead", AssignmentAttempt: 1, RouteGeneration: 1,
-				},
-				ActionsAPIVersion: actionapi.APIVersionV2,
-			},
-			Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed},
-		}
 		liveSandbox := &runtimecontract.Sandbox{
 			Config: fastletapi.RuntimeSandboxConfig{
 				Identity: fastletapi.SandboxIdentity{
@@ -608,12 +588,8 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 				steps = append(steps, "publish")
 				return nil, nil
 			},
-			recoverFn: func(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			recoverFn: func(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 				steps = append(steps, "runtime")
-				if err := retireOwner(ctx, deadSandbox); err != nil {
-					return nil, err
-				}
-				steps = append(steps, "retired")
 				return []*runtimecontract.Sandbox{liveSandbox}, nil
 			},
 		}
@@ -632,13 +608,12 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 				Capacity:       2,
 				FastletPodUID:  "pod-uid-a",
 				RecoverOnStart: true,
-				ActionManager:  actions,
 			},
 		)
 		require.NoError(t, err)
 
 		require.NoError(t, manager.Recover(t.Context()))
-		assert.Equal(t, []string{"probe", "publish", "runtime", "retired"}, steps)
+		assert.Equal(t, []string{"probe", "publish", "runtime"}, steps)
 		assert.True(t, manager.RuntimeReady())
 
 		manager.mu.RLock()
@@ -726,7 +701,7 @@ func TestBackendRecoverHandlesNonRunningSandboxesWithoutDeadlock(t *testing.T) {
 	}
 
 	rt := &fakeBackendRuntime{
-		recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+		recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 			return []*runtimecontract.Sandbox{
 				newRecovered("sb-ok", observations["sb-ok"].State, observations["sb-ok"].Message),
 				newRecovered("sb-exited", observations["sb-exited"].State, observations["sb-exited"].Message),
@@ -957,7 +932,7 @@ func TestBackendRecoverUnavailableTransitionsToConfirmedExit(t *testing.T) {
 			}
 
 			rt := &fakeBackendRuntime{
-				recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+				recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 					return []*runtimecontract.Sandbox{{
 						Config: fastletapi.RuntimeSandboxConfig{
 							Identity: identity,
@@ -1071,55 +1046,6 @@ func TestBackendCreateReadyReturnsImmediatelyWhenSandboxExitsWithoutTerminalFail
 	assert.Contains(t, err.Error(), "container exited 137")
 }
 
-func TestBackendRecoverRetiresIdentityOnlyAnchorWithConfiguredActionsV2(t *testing.T) {
-	caller := &strictDeleteActionCaller{}
-	actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
-		Name:           "egress",
-		TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
-	require.NoError(t, err)
-
-	// Mirrors containerd.sandboxFromAnchor: carries Identity only, leaving
-	// ActionsAPIVersion empty and RouteGeneration zero.
-	anchorOnly := &runtimecontract.Sandbox{
-		Config: fastletapi.RuntimeSandboxConfig{
-			Identity: fastletapi.SandboxIdentity{
-				Namespace: "default", Name: "dead-ctr", SandboxUID: "uid-anchor-only",
-				FastletPodUID: "pod-uid-a", InstanceGeneration: 3,
-				RuntimeInstanceID: "inst-anchor", AssignmentAttempt: 2,
-			},
-		},
-		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed},
-		Recovered:   true,
-	}
-
-	retired := false
-	rt := &fakeBackendRuntime{
-		recoverFn: func(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
-			if err := retireOwner(ctx, anchorOnly); err != nil {
-				return nil, err
-			}
-			retired = true
-			return nil, nil
-		},
-	}
-	manager, err := NewSandboxManagerWithBackend(
-		runtimecontract.Backend{Runtime: rt},
-		readyProbe,
-		SandboxManagerConfig{
-			Capacity:       1,
-			FastletPodUID:  "pod-uid-a",
-			RecoverOnStart: true,
-			ActionManager:  actions,
-		},
-	)
-	require.NoError(t, err)
-
-	require.NoError(t, manager.Recover(t.Context()))
-	assert.True(t, retired, "identity-only containerd anchor must retire cleanly under Actions v2")
-	assert.True(t, manager.RuntimeReady())
-}
-
 func TestBackendRecoverUnavailablePromotesToRunningAndPublishesRoute(t *testing.T) {
 	identity := ensureRequest("sb-unavail-promote", 1, 1).Identity
 	var mu sync.Mutex
@@ -1129,7 +1055,7 @@ func TestBackendRecoverUnavailablePromotesToRunningAndPublishesRoute(t *testing.
 	}
 
 	rt := &fakeBackendRuntime{
-		recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+		recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 			return []*runtimecontract.Sandbox{{
 				Config: fastletapi.RuntimeSandboxConfig{
 					Identity: identity,
@@ -1419,7 +1345,7 @@ func TestBackendLiveRecoveryWithUnknownObservationConvergesToReady(t *testing.T)
 		reconcileCalls := 0
 
 		rt := &fakeBackendRuntime{
-			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			recoverFn: func(context.Context) ([]*runtimecontract.Sandbox, error) {
 				return []*runtimecontract.Sandbox{{
 					Config: fastletapi.RuntimeSandboxConfig{
 						Identity: identity,

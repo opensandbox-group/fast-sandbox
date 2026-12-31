@@ -18,6 +18,7 @@ import (
 
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -90,7 +91,6 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed before image delivery parked", true), admission)
 	}
 	if placeholder.Phase == sandboxStateTerminating {
-		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
 		go m.asyncDelete(ctx, sandboxUID, placeholder)
 		m.mu.Unlock()
@@ -146,7 +146,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 	uid := metadata.Config.Identity.SandboxUID
 	deliver, ok := m.deliveryForCreate(input)
 	if !ok {
-		m.markCreateFailed(metadata, ErrUnsupportedRuntime)
+		m.markCreateFailed(metadata, sandboxStateCreateFailed, ErrUnsupportedRuntime, metadata.Config.Desired.Restore != nil)
 		return
 	}
 	defer func() {
@@ -155,9 +155,6 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 			delete(m.imageBootWorkers, uid)
 		}
 		terminating := m.sandboxes[uid] == metadata && metadata.Phase == sandboxStateTerminating
-		if terminating {
-			delete(m.createDeletePending, uid)
-		}
 		m.mu.Unlock()
 		if terminating {
 			go m.asyncDelete(ctx, uid, metadata)
@@ -182,7 +179,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		if err != nil {
 			failures++
 			if failures >= imageDeliveryFailLimit {
-				m.markCreateFailed(metadata, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err))
+				m.markCreateFailed(metadata, sandboxStateCreateFailed, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err), metadata.Config.Desired.Restore != nil)
 				return
 			}
 			if !sleepImageBootPoll(ctx, pollDelay) {
@@ -215,12 +212,12 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 				pollDelay = initialImageBootPoll
 				continue
 			}
-			m.markCreateFailed(metadata, ensureErr)
+			m.failImageBoot(ctx, metadata, ensureErr)
 			return
 		}
 		result := recordFromRuntimeSandbox(sandbox)
 		if result == nil {
-			m.markCreateFailed(metadata, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized))
+			m.failImageBoot(ctx, metadata, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized))
 			return
 		}
 		m.mu.Lock()
@@ -244,24 +241,46 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 	}
 }
 
-// markCreateFailed projects the terminal create-failed observation of a cold
-// Sandbox whose background boot cannot converge. The Sandbox stays managed so
-// the Controller observes the failure; it does not occupy admission capacity
-// and is removed by the regular delete path.
-func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, cause error) {
+// failImageBoot cleans up a failed boot attempt before reporting it. The
+// Sandbox stays image-pending during cleanup, so it keeps its admission
+// capacity and a concurrent Delete waits for the worker. If cleanup fails, the
+// capacity stays charged until Delete reclaims the runtime.
+func (m *SandboxManager) failImageBoot(ctx context.Context, metadata *SandboxMetadata, cause error) {
+	m.mu.RLock()
+	pending := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata && metadata.Phase == sandboxStateImagePending
+	m.mu.RUnlock()
+	if !pending {
+		return
+	}
+	phase := sandboxStateCreateFailed
+	checkpointPreserved := metadata.Config.Desired.Restore != nil && errors.Is(cause, runtimecontract.ErrCheckpointPreserved)
+	if err := m.cleanupFailedCreate(ctx, metadata); err != nil {
+		phase = sandboxStateCreateCleanupFailed
+		checkpointPreserved = false
+		cause = fmt.Errorf("%w; cleanup failed: %w", cause, err)
+	}
+	m.markCreateFailed(metadata, phase, cause, checkpointPreserved)
+}
+
+// markCreateFailed reports a cold Sandbox whose background boot cannot
+// converge. The Sandbox stays managed so the Controller observes the failure,
+// and the regular delete path removes it. Only create-failed releases its
+// admission capacity; create-cleanup-failed keeps it.
+func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase string, cause error, checkpointPreserved bool) {
 	uid := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sandboxes[uid] != metadata {
 		return
 	}
-	if metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting {
+	if metadata.Phase == sandboxStateTerminating {
 		return
 	}
-	m.setCommitmentPhaseLocked(metadata, sandboxStateCreateFailed)
+	metadata.CheckpointPreserved = checkpointPreserved
+	m.setCommitmentPhaseLocked(metadata, phase)
 	m.runtimeMessages[uid] = cause.Error()
 	m.cacheProtection.ProtectHotUntil(metadata.Config.Desired.Image, m.clock.Now().Add(time.Hour))
-	m.recordDiagnosticLocked(uid, "error", "runtime", sandboxStateCreateFailed, cause.Error())
+	m.recordDiagnosticLocked(uid, "error", "runtime", phase, cause.Error())
 	klog.ErrorS(cause, "cold Sandbox create failed", "sandboxID", uid, "image", metadata.Config.Desired.Image)
 }
 

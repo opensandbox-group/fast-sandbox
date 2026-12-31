@@ -93,11 +93,9 @@ func completeBuildManifest(options *buildOptions, createdAt time.Time, manifest 
 	if options.kernelSHA256 == "" {
 		return nil, fmt.Errorf("boot kernel digest is missing")
 	}
+	manifest.Machine.PCIEnabled = options.pciEnabled
 	manifest.Kernel.SHA256 = options.kernelSHA256
-	manifest.Kernel.Cmdline = options.bootArgs
-	if strings.TrimSpace(manifest.Kernel.Cmdline) == "" {
-		manifest.Kernel.Cmdline = defaultBootArgs + " init=" + options.initPath
-	}
+	manifest.Kernel.Cmdline = options.kernelCmdline()
 	freePageReporting := options.freePageReporting
 	manifest.FreePageReporting = &freePageReporting
 	manifest.Lineage = &artifacts.VMLineage{Image: options.source, CreatedAt: createdAt.UTC().Format(time.RFC3339)}

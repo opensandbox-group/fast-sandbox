@@ -18,6 +18,7 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 const defaultCleanupTimeout = 30 * time.Second
@@ -65,6 +66,7 @@ type Config struct {
 	GuestInfra   GuestInfraDeliverer
 	RestoreInfra RestoreInfraQualifier
 	StateMover   runtimecontract.StateMover
+	VolumeDriver volumecontract.VolumeDriver
 
 	SnapshotChecker    SnapshotEligibilityChecker
 	SnapshotCleaner    SnapshotStagingCleaner
@@ -112,6 +114,7 @@ type Coordinator struct {
 	guestInfra   GuestInfraDeliverer
 	restoreInfra RestoreInfraQualifier
 	stateMover   runtimecontract.StateMover
+	volumeDriver volumecontract.VolumeDriver
 
 	snapshotChecker    SnapshotEligibilityChecker
 	snapshotCleaner    SnapshotStagingCleaner
@@ -153,6 +156,7 @@ func New(cfg Config) (*Coordinator, error) {
 	if !nodeCaps.RootfsOnlySnapshots {
 		nodeCaps.NativeRootfsOnlySnapshots = false
 	}
+	nodeCaps.Volumes = cfg.VolumeDriver != nil
 
 	stagingRoot := cfg.StagingRoot
 	if stagingRoot == "" && cfg.StateRoot != "" {
@@ -190,6 +194,7 @@ func New(cfg Config) (*Coordinator, error) {
 		guestInfra:              cfg.GuestInfra,
 		restoreInfra:            cfg.RestoreInfra,
 		stateMover:              cfg.StateMover,
+		volumeDriver:            cfg.VolumeDriver,
 		snapshotChecker:         cfg.SnapshotChecker,
 		snapshotCleaner:         cfg.SnapshotCleaner,
 		publishingRecorder:      cfg.PublishingRecorder,
@@ -528,22 +533,41 @@ func carriedPlatformState(prepared *PreparedBoot) map[runtimecontract.StateKind]
 	return merged
 }
 
-func (c *Coordinator) completePendingPlatformStateImport(ctx context.Context, record *InstanceRecord) {
+func (c *Coordinator) completePendingPlatformStateImport(ctx context.Context, record *InstanceRecord) error {
 	if !record.PendingPlatformStateImport {
-		return
+		return nil
 	}
 	files := carriedPlatformState(record.Prepared)
-	if len(files) > 0 && c.stateMover != nil {
+	if len(files) > 0 {
 		uid := record.Config.Identity.SandboxUID
 		isRestore := record.Config.Desired.Restore != nil ||
 			(record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint)
+		if c.stateMover == nil {
+			if files[runtimecontract.StateKindVault] != "" {
+				return fmt.Errorf("import vault state for sandbox %s: no StateMover configured", uid)
+			}
+			record.PendingPlatformStateImport = false
+			return nil
+		}
+		importCtx := runtimecontract.WithStateTransferIdentity(ctx, runtimecontract.StateTransferIdentity{
+			Identity: record.Config.Identity,
+			Network:  record.Allocation.Network,
+			Restored: isRestore,
+		})
 		if isRestore {
-			c.importPlatformStateWith(ctx, uid, files, c.stateMover.ImportState)
+			if err := c.importPlatformStateWith(importCtx, uid, files, c.stateMover.ImportState); err != nil {
+				return err
+			}
 		} else if carrier, ok := c.stateMover.(TemplateStateMover); ok {
-			c.importPlatformStateWith(ctx, uid, files, carrier.ImportTemplateState)
+			if err := c.importPlatformStateWith(importCtx, uid, files, carrier.ImportTemplateState); err != nil {
+				return err
+			}
+		} else if files[runtimecontract.StateKindVault] != "" {
+			return fmt.Errorf("import template vault state for sandbox %s: StateMover does not support template state transfer", uid)
 		}
 	}
 	record.PendingPlatformStateImport = false
+	return nil
 }
 
 func (c *Coordinator) importPlatformStateWith(
@@ -551,9 +575,9 @@ func (c *Coordinator) importPlatformStateWith(
 	sandboxUID string,
 	files map[runtimecontract.StateKind]string,
 	importFn func(context.Context, string, runtimecontract.StateKind, string) error,
-) {
+) error {
 	if importFn == nil || len(files) == 0 {
-		return
+		return nil
 	}
 	// Deterministic ordering: vault first, policy second, then any remaining kinds.
 	ordered := make([]runtimecontract.StateKind, 0, len(files))
@@ -577,9 +601,14 @@ func (c *Coordinator) importPlatformStateWith(
 	}
 	for _, kind := range ordered {
 		if err := importFn(ctx, sandboxUID, kind, files[kind]); err != nil {
-			// Import failure degrades the subject's state without failing the
-			// restore or fresh template create (FSEP-0006 & StateMover).
+			if kind == runtimecontract.StateKindVault {
+				// Fail closed on vault state import (OSEP-0040): abort launch
+				// and roll back without consuming one-shot checkpoints.
+				return fmt.Errorf("import %s state for sandbox %s: %w", kind, sandboxUID, err)
+			}
+			// Policy import retains its degrade-to-CRD-binding posture.
 			c.onImportStateError(sandboxUID, kind, err)
 		}
 	}
+	return nil
 }

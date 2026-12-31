@@ -2,7 +2,6 @@
 package action
 
 const APIVersion = "sandbox.fast.io/actions/v1"
-const APIVersionV2 = "sandbox.fast.io/actions/v2"
 
 // HeaderSandboxUID is the trusted sandbox identity header the Fastlet
 // injects on relayed handler requests. The relayed method/path/body are
@@ -10,13 +9,6 @@ const APIVersionV2 = "sandbox.fast.io/actions/v2"
 // platform-endorsed value (fence-validated by the Fastlet) instead of any
 // caller-controlled path segment.
 const HeaderSandboxUID = "X-Sandbox-Uid"
-const HeaderOwner = "X-Fast-Sandbox-Owner"
-
-const (
-	OwnerStateCurrent = "current"
-	OwnerStateRetired = "retired"
-	OwnerStateAbsent  = "absent"
-)
 
 type Operation string
 
@@ -64,30 +56,6 @@ type Revision struct {
 	RouteGeneration   int64  `json:"routeGeneration,omitempty"`
 }
 
-// Owner is the full platform-validated runtime fence carried on Actions v2.
-// It fences delayed relay and lifecycle calls but is not caller authentication.
-type Owner struct {
-	SandboxUID         string `json:"sandboxUid"`
-	FastletPodUID      string `json:"fastletPodUid"`
-	RuntimeInstanceID  string `json:"runtimeInstanceId"`
-	InstanceGeneration int64  `json:"instanceGeneration"`
-	AssignmentAttempt  int64  `json:"assignmentAttempt"`
-	RouteGeneration    int64  `json:"routeGeneration"`
-	AttachmentID       string `json:"attachmentId"`
-}
-
-func (o Owner) Valid() bool {
-	return o.SandboxUID != "" && o.FastletPodUID != "" && o.RuntimeInstanceID != "" &&
-		o.InstanceGeneration > 0 && o.AssignmentAttempt > 0 && o.RouteGeneration > 0 && o.AttachmentID != ""
-}
-
-func (o Owner) Matches(other Owner) bool { return o == other }
-
-type OwnerObservation struct {
-	State string `json:"state"`
-	Owner Owner  `json:"owner"`
-}
-
 type NetworkAttachment struct {
 	IP          string `json:"ip,omitempty"`
 	Gateway     string `json:"gateway,omitempty"`
@@ -111,6 +79,13 @@ type LifecycleHookPayload struct {
 	Sequence int64         `json:"sequence"`
 }
 
+// SnapshotTransfer scopes (OSEP-0040): distinguish pause checkpoints
+// (bound to sandbox.uid) from reusable templates (pool-keyring scoped).
+const (
+	SnapshotScopeCheckpoint = "checkpoint"
+	SnapshotScopeTemplate   = "template"
+)
+
 // SnapshotTransfer names the driver-provided staging file for one subject's
 // state snapshot: the export target inside the snapshot bundle, or the
 // bundle source at restore. One file per invocation; the path is Pod-local
@@ -128,16 +103,17 @@ type SnapshotTransfer struct {
 	// template-carry capability ignore the field and always seal — callers
 	// gate seal=false on the HandlerStatus.TemplateStateExport flag.
 	Seal *bool `json:"seal,omitempty"`
+	// Scope explicitly declares the transfer security domain ("checkpoint"
+	// or "template") when the Handler advertises ScopedStateTransfer=true.
+	Scope string `json:"scope,omitempty"`
 }
 
 type Request struct {
-	Mode         string                `json:"mode,omitempty"`
 	APIVersion   string                `json:"apiVersion"`
 	Operation    Operation             `json:"operation"`
 	InvocationID string                `json:"invocationId"`
 	Sandbox      SandboxIdentity       `json:"sandbox"`
 	Revision     Revision              `json:"revision"`
-	Owner        *Owner                `json:"owner,omitempty"`
 	Attachment   Attachment            `json:"attachment"`
 	Binding      *BindingPayload       `json:"binding,omitempty"`
 	Hook         *LifecycleHookPayload `json:"hook,omitempty"`
@@ -145,11 +121,10 @@ type Request struct {
 }
 
 type HandlerStatus struct {
-	APIVersion  string `json:"apiVersion"`
-	Ready       bool   `json:"ready"`
-	InstanceID  string `json:"instanceId"`
-	Message     string `json:"message,omitempty"`
-	OwnerStatus bool   `json:"ownerStatus,omitempty"`
+	APIVersion string `json:"apiVersion"`
+	Ready      bool   `json:"ready"`
+	InstanceID string `json:"instanceId"`
+	Message    string `json:"message,omitempty"`
 	// VaultTransfer reports that the Handler can carry a subject's vault
 	// file across pause/resume (VAULT_EXPORT / VAULT_IMPORT): it serves the
 	// vault operations and persists vault files. Absent (older Handler
@@ -173,4 +148,19 @@ type HandlerStatus struct {
 	// false: template snapshots export nothing and clones carry no
 	// template-borne state.
 	TemplateStateExport bool `json:"templateStateExport,omitempty"`
+	// ScopedStateTransfer reports that the Handler understands
+	// SnapshotTransfer.Scope ("checkpoint" | "template") on state transfer
+	// envelopes (OSEP-0040). Absent decodes as false: Fastlet omits Scope to
+	// stay wire-compatible with older Handlers.
+	ScopedStateTransfer bool `json:"scopedStateTransfer,omitempty"`
+	// VaultSealed reports that the Handler seals persisted and exported vault
+	// artifacts at rest under an active keyring (OSEP-0040).
+	VaultSealed bool `json:"vaultSealed,omitempty"`
+	// VaultActiveKid is the non-sensitive active KEK identifier for new seals.
+	VaultActiveKid string `json:"vaultActiveKid,omitempty"`
+	// VaultKeyIDs lists loaded non-sensitive decrypt KEK identifiers.
+	VaultKeyIDs []string `json:"vaultKeyIds,omitempty"`
+	// VaultKeyringReloadError surfaces a live keyring Secret hot-reload error
+	// while the last-known-good keyring stays active.
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 }

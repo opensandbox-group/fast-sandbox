@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,6 +32,8 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	"fast-sandbox/internal/ublkd"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 var (
@@ -41,7 +42,9 @@ var (
 )
 
 const (
-	vmmStopExitTimeout  = 2 * time.Second
+	// vmmStopExitTimeout allows kernel exit_mm / EPT teardown headroom when
+	// dozens of multi-GiB microVMs are SIGKILL'd concurrently during batch drain.
+	vmmStopExitTimeout  = 10 * time.Second
 	vmmStopPollInterval = 20 * time.Millisecond
 )
 
@@ -92,10 +95,14 @@ type VMMEngineConfig struct {
 	TriggerImageGC         func()
 	ReclaimCheckpointBlobs func(ctx context.Context, minFree int64) error
 	SyncGuestClock         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
+	StageJailVolume        func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
+	MountGuestVolumes      func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
+	QuiesceGuestVolumes    func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) (guestcontrol.VolumeQuiesceResult, error)
 	RunFSBVM               FSBVMCommandRunner
 	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
 	RootfsCaptureHooks     *rootfsCaptureHooks
+	PauseOptimizeHooks     *pauseOptimizeHooks
 }
 
 type trackedVM struct {
@@ -181,6 +188,15 @@ func NewVMMEngine(cfg VMMEngineConfig) *VMMEngine {
 	}
 	if cfg.SyncGuestClock == nil {
 		cfg.SyncGuestClock = syncGuestClockForVM
+	}
+	if cfg.StageJailVolume == nil {
+		cfg.StageJailVolume = stageJailVolume
+	}
+	if cfg.MountGuestVolumes == nil {
+		cfg.MountGuestVolumes = mountGuestVolumesForVM
+	}
+	if cfg.QuiesceGuestVolumes == nil {
+		cfg.QuiesceGuestVolumes = quiesceGuestVolumesForVM
 	}
 	if cfg.WriteVMMetadataPayload == nil {
 		cfg.WriteVMMetadataPayload = writeVMMetadataPayload
@@ -270,6 +286,9 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if err := validateBootGuestNetwork(ctx, spec); err != nil {
 		return err
 	}
+	if err := validateStartSpecVolumes(spec); err != nil {
+		return err
+	}
 
 	var err error
 	binaryPath, jailerPath, expectedVersion, err = e.resolveAndVerifyVMM(ctx, spec.Boot)
@@ -320,6 +339,11 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 		kernelAPI = pinnedKernel
 	}
 
+	volumeDrivePaths, err := e.stageVolumeDrives(jailRoot, spec.Volumes)
+	if err != nil {
+		return err
+	}
+
 	var client *Client
 	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
@@ -336,7 +360,29 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	defer client.Close()
 
 	manifest := e.buildColdBootManifest(spec)
-	if err := configureColdBootVM(ctx, client, &spec.Slot, manifest, kernelAPI, driveForAPI, jailRoot != ""); err != nil {
+	if err := e.configureAndBootColdVM(ctx, client, spec, manifest, kernelAPI, driveForAPI, jailRoot != "", volumeDrivePaths, launchedProc.PID()); err != nil {
+		return err
+	}
+
+	e.publishVMMetadata(logDir, spec.VM.Identity)
+	started = true
+	return nil
+}
+
+func (e *VMMEngine) configureAndBootColdVM(
+	ctx context.Context,
+	client *Client,
+	spec directvm.VMStartSpec,
+	manifest artifacts.VMManifest,
+	kernelAPI, driveForAPI string,
+	jailed bool,
+	volumeDrivePaths []string,
+	pid int,
+) error {
+	if err := configureColdBootVM(ctx, client, &spec.Slot, manifest, kernelAPI, driveForAPI, jailed); err != nil {
+		return err
+	}
+	if err := attachVolumeDrives(ctx, client, spec.Volumes, volumeDrivePaths); err != nil {
 		return err
 	}
 	if err := client.Start(ctx); err != nil {
@@ -345,10 +391,7 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if _, err := waitVMRunning(ctx, client, e.bootTimeoutOrDefault()); err != nil {
 		return err
 	}
-
-	e.publishVMMetadata(logDir, spec.VM.Identity)
-	started = true
-	return nil
+	return e.mountStartedVolumes(ctx, spec.VM.Identity.SandboxUID, pid, manifest.GuestControl, client, spec)
 }
 
 // Restore launches a Firecracker microVM and loads full vmstate + memory files
@@ -364,6 +407,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	}
 
 	started := false
+	vmResumed := false
 	var (
 		launchedProc    Process
 		dir             string
@@ -376,6 +420,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		if started {
 			return
 		}
+		resultErr = wrapPreResumeRestoreError(resultErr, vmResumed, spec)
 		pid := 0
 		if launchedProc != nil {
 			pid = launchedProc.PID()
@@ -401,6 +446,9 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		return fmt.Errorf("%w: slot %s has no pre-provisioned guest tap", ErrNetworkUnavailable, spec.Slot.ID)
 	}
 	if err := validateBootGuestNetwork(ctx, spec); err != nil {
+		return err
+	}
+	if err := validateStartSpecVolumes(spec); err != nil {
 		return err
 	}
 
@@ -436,6 +484,11 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		logDir = dir
 	}
 
+	volumeDrivePaths, err := e.stageVolumeDrives(jailRoot, spec.Volumes)
+	if err != nil {
+		return err
+	}
+
 	var client *Client
 	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
@@ -455,12 +508,15 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	if err := configureRestoreVM(ctx, client, &spec.Slot, state.StatePath, state.MemoryPath, jailRoot != "", trackDirtyPages); err != nil {
 		return err
 	}
+	vmResumed = true
 	if _, err := resumeVM(ctx, client, e.bootTimeoutOrDefault()); err != nil {
 		return err
 	}
 
 	// Best-effort guest clock calibration after restore: a missing or older
-	// helper never blocks restore.
+	// helper never blocks restore. Run strictly before PUT /drives and
+	// MountVolumes so slow journal replay or e2fsck never holds Service.mu
+	// across clockSyncTimeout.
 	guestControl := e.resolveGuestControlForRestore(spec)
 	if clockErr := e.cfg.SyncGuestClock(ctx, sandboxID, launchedProc.PID(), guestControl, client); clockErr != nil {
 		klog.FromContext(ctx).V(1).Info("firecracker guest clock sync skipped after restore",
@@ -468,9 +524,20 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 			"pid", launchedProc.PID(), "err", clockErr)
 	}
 
+	if err := e.finalizeRestoredVolumes(ctx, sandboxID, launchedProc.PID(), guestControl, client, spec, volumeDrivePaths); err != nil {
+		return err
+	}
+
 	e.publishVMMetadata(logDir, spec.VM.Identity)
 	started = true
 	return nil
+}
+
+func wrapPreResumeRestoreError(err error, vmResumed bool, spec directvm.VMStartSpec) error {
+	if err == nil || vmResumed || spec.Boot.Kind != directvm.BootKindCheckpoint || len(spec.Volumes) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %w", directvm.ErrRestoreBeforeVMResume, err)
 }
 
 // Inspect probes the Firecracker API endpoint and persisted capture journal.
@@ -953,6 +1020,9 @@ func (e *VMMEngine) RecoverCapture(ctx context.Context, vm directvm.VMRef) error
 		if manifest, ok, mErr := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, persisted); mErr == nil && ok {
 			_ = e.cfg.SyncGuestClock(ctx, sandboxID, e.resolvedPID(persisted, tracked, hasTracked), manifest.GuestControl, client)
 		}
+		if sandboxHasRWOVolumes(nil, persisted) {
+			e.thawRWVolumesForStateBestEffort(ctx, sandboxID, persisted, endpoint, client)
+		}
 	}
 	return nil
 }
@@ -1002,11 +1072,19 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
+	if sandboxHasAnyVolumes(spec.Volumes, state) {
+		if kind != fastletapi.SnapshotKindCheckpoint {
+			return directvm.BootArtifact{}, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+		}
+		if !spec.KeepPaused {
+			return directvm.BootArtifact{}, fmt.Errorf("%w: checkpoint snapshot of volume-attached sandbox requires KeepPaused=true", runtimecontract.ErrSnapshotUnsupported)
+		}
+	}
 	if !isOCI && kind == fastletapi.SnapshotKindTemplate && spec.TemplateName == "" {
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 
-	tracked, _ := e.getTracked(sandboxID)
+	tracked, hasTracked := e.getTracked(sandboxID)
 	binaryPath, jailerPath := e.resolveVMMPaths(state, tracked)
 	binaryName := filepath.Base(binaryPath)
 	jailed := jailerPath != ""
@@ -1026,6 +1104,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		spillRoot:        e.snapshotSpillRoot(),
 		ociSnapshot:      isOCI,
 		keepPaused:       spec.KeepPaused,
+		freezeRWVolumes:  kind == fastletapi.SnapshotKindCheckpoint && sandboxHasRWOVolumes(spec.Volumes, state),
 	}
 
 	endpoint := e.resolveControlEndpoint(spec.VM, dir, state, tracked)
@@ -1065,6 +1144,15 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 			_ = os.RemoveAll(plan.staging)
 			return directvm.BootArtifact{}, capErr
 		}
+	}
+
+	// Best-effort pre-pause optimization runs strictly after capacity admission
+	// (preserving zero-side-effect ErrInsufficientStorage rejection) and strictly
+	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
+	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
+	if optErr := e.maybeOptimizeCapture(ctx, spec, kind, sandboxID, state, e.resolvedPID(state, tracked, hasTracked), endpoint, prevalidatedDiff != nil); optErr != nil {
+		_ = os.RemoveAll(plan.staging)
+		return directvm.BootArtifact{}, optErr
 	}
 
 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
@@ -1366,7 +1454,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
-	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
@@ -1375,7 +1462,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	dumpSpan.SetAttributes(
 		attribute.Bool("fast_sandbox.spilled", plan.spilled),
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
-		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
 		attribute.Bool("fast_sandbox.oci_root", isOCI),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 		attribute.Int64("fast_sandbox.spill_wait_ms", acquired.waitDuration.Milliseconds()),
@@ -1390,18 +1476,83 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		dumpSpan.SetAttributes(attribute.String("fast_sandbox.diff_fallback_reason", plan.diffFallbackReason))
 	}
 
-	if err := client.Pause(ctx); err != nil {
-		plan.pauseWindow = time.Since(pauseStarted)
-		return fmt.Errorf("pause microVM: %w", err)
+	if err := e.pauseVMForFullSnapshotWindow(ctx, client, endpoint, plan, state, pauseStarted); err != nil {
+		return err
 	}
 
+	// Clone native rootfs strictly after PauseVM so live guest writeback
+	// (including a timed-out optimize_pause syncfs) cannot race the staged
+	// disk against the paused memory snapshot.
+	rootfsCloned := !isOCI && e.cfg.LocalStorage.cloneFunc()(targets.rootfs, stagedRootfs) == nil
+	dumpSpan.SetAttributes(attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned))
+
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
-	return e.finishFullSnapshotWindow(ctx, client, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
+	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
+}
+
+func (e *VMMEngine) pauseVMForFullSnapshotWindow(
+	ctx context.Context,
+	client *Client,
+	endpoint string,
+	plan *dumpPlan,
+	state *SandboxState,
+	pauseStarted time.Time,
+) error {
+	if !plan.freezeRWVolumes {
+		if err := client.Pause(ctx); err != nil {
+			plan.pauseWindow = time.Since(pauseStarted)
+			return fmt.Errorf("pause microVM: %w", err)
+		}
+		return nil
+	}
+
+	// Capture host monotonic time strictly before sending QuiesceVolumes("freeze")
+	// as a conservative upper bound on the guest's autoThaw lease timer.
+	freezeDeadline := time.Now().Add(volumeQuiesceFreezeLease)
+	if err := e.freezeRWVolumesForPause(ctx, plan.sandboxID, state, endpoint, client); err != nil {
+		plan.pauseWindow = time.Since(pauseStarted)
+		return fmt.Errorf("freeze guest volumes before pause: %w", err)
+	}
+	if !time.Now().Before(freezeDeadline) {
+		plan.pauseWindow = time.Since(pauseStarted)
+		e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+		return errors.New("volume freeze lease expired before microVM pause")
+	}
+
+	pauseCtx, cancelPause := context.WithDeadline(ctx, freezeDeadline)
+	pauseErr := client.Pause(pauseCtx)
+	cancelPause()
+	if pauseErr != nil {
+		plan.pauseWindow = time.Since(pauseStarted)
+		causeErr := fmt.Errorf("pause microVM: %w", pauseErr)
+		// If pauseCtx timed out after Firecracker already processed PATCH /vm,
+		// rollbackPausedCaptureClient resumes and thaws the VM; only thaw
+		// directly when the VM remained running so we never double-thaw or
+		// block trying to thaw a still-paused VM.
+		timeout := plan.bootTimeout
+		if timeout <= 0 {
+			timeout = e.bootTimeoutOrDefault()
+		}
+		inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeout)*time.Second)
+		vmState, stateErr := client.VMState(inspectCtx)
+		cancelInspect()
+		if stateErr == nil && vmState == vmRunning {
+			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+			return causeErr
+		}
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, causeErr)
+	}
+	if !time.Now().Before(freezeDeadline) {
+		plan.pauseWindow = time.Since(pauseStarted)
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, errors.New("volume freeze lease expired before microVM pause acknowledgement"))
+	}
+	return nil
 }
 
 func (e *VMMEngine) finishFullSnapshotWindow(
 	ctx context.Context,
 	client *Client,
+	endpoint string,
 	plan *dumpPlan,
 	state *SandboxState,
 	targets dumpTargets,
@@ -1430,6 +1581,9 @@ func (e *VMMEngine) finishFullSnapshotWindow(
 			}
 			return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
 		}
+		if plan.freezeRWVolumes {
+			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+		}
 		if dumpErr != nil {
 			klog.FromContext(ctx).Error(dumpErr, "firecracker snapshot dump failed; source VM resumed",
 				"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull)
@@ -1443,7 +1597,7 @@ func (e *VMMEngine) finishFullSnapshotWindow(
 	plan.pauseWindow = time.Since(pauseStarted)
 	releaseDumpSlot()
 	if err := e.finalizeAndNotifySpill(plan, dumpSpan, targets); err != nil {
-		return e.rollbackPausedCaptureClient(ctx, client, plan, state, err)
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, err)
 	}
 	return nil
 }
@@ -1460,10 +1614,10 @@ func (e *VMMEngine) finalizeAndNotifySpill(plan *dumpPlan, dumpSpan oteltrace.Sp
 func (e *VMMEngine) rollbackPausedCaptureEndpoint(ctx context.Context, endpoint string, plan *dumpPlan, state *SandboxState, causeErr error) error {
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
-	return e.rollbackPausedCaptureClient(ctx, client, plan, state, causeErr)
+	return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, causeErr)
 }
 
-func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Client, plan *dumpPlan, state *SandboxState, causeErr error) error {
+func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Client, endpoint string, plan *dumpPlan, state *SandboxState, causeErr error) error {
 	timeout := plan.bootTimeout
 	if timeout <= 0 {
 		timeout = e.bootTimeoutOrDefault()
@@ -1489,6 +1643,9 @@ func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Cli
 		if manifest, ok, mErr := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, state); mErr == nil && ok {
 			_ = e.cfg.SyncGuestClock(resumeCtx, plan.sandboxID, e.resolvedPID(state, tracked, hasTracked), manifest.GuestControl, client)
 		}
+	}
+	if plan.freezeRWVolumes {
+		e.thawRWVolumesForStateBestEffort(resumeCtx, plan.sandboxID, state, endpoint, client)
 	}
 	return causeErr
 }
@@ -1987,7 +2144,7 @@ func (e *VMMEngine) cleanupCaptureStagingDir(ctx context.Context, record capture
 		if e.cfg.RunFSBVM != nil {
 			output, runErr = e.cfg.RunFSBVM(ctx, args, nil)
 		} else {
-			output, runErr = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+			output, runErr = newFSBVMCommand(ctx, args).CombinedOutput()
 		}
 		if runErr != nil {
 			return fmt.Errorf("recover capture pack resources in %q: %w: %s", cleaned, runErr, strings.TrimSpace(string(output)))
@@ -2013,6 +2170,7 @@ type launchVMMParams struct {
 func (e *VMMEngine) launchAndDialVMM(ctx context.Context, spec directvm.VMStartSpec, params launchVMMParams) (Process, *Client, error) {
 	sandboxID := spec.VM.Identity.SandboxUID
 	plan := launchConfig{
+		PCIEnabled: spec.Boot.EngineMetadata[EngineMetadataPCIEnabled] == engineMetaBoolTrue,
 		BinaryPath: params.binaryPath,
 		JailerPath: params.jailerPath,
 		NetNSPath:  spec.Slot.NetNSPath,
@@ -2291,6 +2449,10 @@ func (e *VMMEngine) buildColdBootManifest(spec directvm.VMStartSpec) artifacts.V
 				}
 			}
 		}
+	}
+	if len(spec.Volumes) > 0 {
+		m.Kernel.Cmdline = appendVolInitBootArg(m.Kernel.Cmdline)
+		m.GuestControl = defaultVolumeGuestControl(m.GuestControl)
 	}
 	return m
 }
@@ -2848,7 +3010,27 @@ func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *Sandb
 		return "", err
 	}
 	if q.Backend != captureBackendNative {
-		if err := backendidentity.Verify(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"), q.OverlayBDSHA256); err != nil {
+		// Re-read the deployed bundle on transient retries so an OCI DaemonSet
+		// upgrade that switches current/ mid-rollout matches the new attestation.
+		firstDigest := q.OverlayBDSHA256
+		firstAttempt := true
+		err := backendidentity.VerifyWithRetry(
+			ctx,
+			filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"),
+			ublkd.DefaultDialRetryBudget,
+			func() (string, error) {
+				if firstAttempt {
+					firstAttempt = false
+					return firstDigest, nil
+				}
+				refreshed, refreshErr := readRootfsQualification(sources)
+				if refreshErr != nil {
+					return "", refreshErr
+				}
+				return refreshed.OverlayBDSHA256, nil
+			},
+		)
+		if err != nil {
 			return "", err
 		}
 	}

@@ -41,7 +41,9 @@ type vmmFakeServer struct {
 	failPath         map[string]int
 	failResume       bool
 	onSnapshotCreate func()
+	onPatchVM        func(state string)
 	patchStates      []string
+	balloon          *BalloonConfigResponse
 }
 
 func newVMMFakeServer(t *testing.T) *vmmFakeServer {
@@ -76,6 +78,12 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"state": s.state})
 	case "GET /machine-config":
 		_ = json.NewEncoder(w).Encode(MachineConfigRequest{VCPUs: s.vcpus, MemSizeMiB: s.memMiB})
+	case "GET /balloon":
+		if s.balloon == nil {
+			http.Error(w, "balloon device not configured", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.balloon)
 	case "PUT /machine-config":
 		var req MachineConfigRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
@@ -121,6 +129,9 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.state = vmRunning
+		}
+		if s.onPatchVM != nil {
+			s.onPatchVM(req["state"])
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -440,7 +451,8 @@ func TestVMMEngineStart(t *testing.T) {
 }
 
 func TestVMMEngineRestore(t *testing.T) {
-	t.Run("restores_snapshot_and_tolerates_clock_sync_failure", func(t *testing.T) {
+	restore := func(t *testing.T, kind directvm.BootKind, oci, pci bool) {
+		t.Helper()
 		stateRoot := t.TempDir()
 		server := newVMMFakeServer(t)
 		launcher := &vmmFakeLauncher{}
@@ -463,7 +475,14 @@ func TestVMMEngineRestore(t *testing.T) {
 		defer func() { require.NoError(t, engine.Close()) }()
 
 		spec := testStartSpec(t, stateRoot, "sb-restore-ok")
-		spec.Boot.Kind = directvm.BootKindFull
+		spec.Boot.Kind = kind
+		if oci {
+			spec.Disk.Ref.Provider = ArtifactProviderOCI
+			spec.Boot.RootfsDrivePath = rootfsDeviceName
+		}
+		if pci {
+			spec.Boot.EngineMetadata[EngineMetadataPCIEnabled] = engineMetaBoolTrue
+		}
 		spec.Boot.EngineMetadata[EngineMetadataDirtyPagesTracked] = engineMetaBoolTrue
 		vmstatePath := filepath.Join(stateRoot, vmstateSnapshotName)
 		memPath := filepath.Join(stateRoot, memorySnapshotName)
@@ -475,6 +494,11 @@ func TestVMMEngineRestore(t *testing.T) {
 			MemoryPath: memPath,
 		}))
 
+		if pci {
+			require.Contains(t, launcher.lastArgs, "--enable-pci")
+		} else {
+			require.NotContains(t, launcher.lastArgs, "--enable-pci")
+		}
 		assert.True(t, clockSyncCalled)
 		assert.Equal(t, vmRunning, server.currentState())
 		require.Len(t, server.snapshotLoads, 1)
@@ -483,7 +507,15 @@ func TestVMMEngineRestore(t *testing.T) {
 		assert.Equal(t, memPath, server.snapshotLoads[0].MemBackend.BackendPath)
 		require.Len(t, server.snapshotLoads[0].NetworkOverrides, 1)
 		assert.Equal(t, "tap-slot-1", server.snapshotLoads[0].NetworkOverrides[0].HostDevName)
+	}
+
+	t.Run("restores_snapshot_and_tolerates_clock_sync_failure", func(t *testing.T) {
+		restore(t, directvm.BootKindFull, false, false)
 	})
+	t.Run("OCI_legacy_MMIO", func(t *testing.T) { restore(t, directvm.BootKindFull, true, false) })
+	t.Run("OCI_PCI_golden", func(t *testing.T) { restore(t, directvm.BootKindFull, true, true) })
+	t.Run("OCI_MMIO_resume", func(t *testing.T) { restore(t, directvm.BootKindCheckpoint, true, false) })
+	t.Run("OCI_PCI_resume", func(t *testing.T) { restore(t, directvm.BootKindCheckpoint, true, true) })
 
 	t.Run("kills_process_on_snapshot_load_failure", func(t *testing.T) {
 		stateRoot := t.TempDir()
@@ -816,6 +848,95 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 		return stateRoot, server, spec
 	}
 
+	for _, tc := range []struct {
+		name   string
+		pci    bool
+		oci    bool
+		legacy bool
+		kind   fastletapi.SnapshotKind
+	}{
+		{name: "MMIO_snapshot_after_tag_moves_to_PCI", kind: fastletapi.SnapshotKindTemplate},
+		{name: "PCI_checkpoint_after_tag_moves_to_MMIO", pci: true, kind: fastletapi.SnapshotKindCheckpoint},
+		{name: "OCI_MMIO_snapshot_with_stale_PCI_manifest", oci: true, legacy: true, kind: fastletapi.SnapshotKindTemplate},
+		{name: "OCI_MMIO_snapshot", oci: true, kind: fastletapi.SnapshotKindTemplate},
+		{name: "OCI_PCI_snapshot", oci: true, pci: true, kind: fastletapi.SnapshotKindTemplate},
+		{name: "OCI_MMIO_checkpoint", oci: true, kind: fastletapi.SnapshotKindCheckpoint},
+		{name: "OCI_PCI_checkpoint", oci: true, pci: true, kind: fastletapi.SnapshotKindCheckpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateRoot, server, spec := seedFullCaptureFixture(t, "sb-cap-transport")
+			spec.Kind = tc.kind
+			if tc.kind == fastletapi.SnapshotKindCheckpoint {
+				spec.TemplateName = ""
+			}
+			state, err := loadState(spec.VM.Dir)
+			require.NoError(t, err)
+			cmdline := "console=ttyS0 pci=off root=/dev/vda rw"
+			boot := directvm.BootParameters{Kind: directvm.BootKindFull, RootfsDrivePath: rootfsImageName}
+			if tc.pci {
+				cmdline = "console=ttyS0 root=/dev/vda rw"
+				boot.EngineMetadata = map[string]string{EngineMetadataPCIEnabled: engineMetaBoolTrue}
+			}
+			boot.KernelCmdline = cmdline
+
+			// A moved native tag or a legacy OCI manifest can disagree with the running VM.
+			replacement := testBootManifestDoc(t, false, nil)
+			if !tc.pci {
+				replacement["machine"].(map[string]any)["pciEnabled"] = true
+			}
+			engine := NewVMMEngine(VMMEngineConfig{
+				Config:       testVMMConfig(stateRoot),
+				SnapshotFree: func(string) int64 { return 10 << 30 },
+			})
+			if tc.oci {
+				state.Config.Desired.Image = testOCIFullRef
+				spec.Disk.Ref.Provider = ArtifactProviderOCI
+				boot.RootfsDrivePath = rootfsDeviceName
+				if tc.kind == fastletapi.SnapshotKindTemplate {
+					spec.TemplateName = "oci://r.example/templates/out:v1"
+				} else {
+					spec.KeepPaused = true
+				}
+				seedOCISandboxHome(t, engine.ociRoot, "", spec.VM.Identity.SandboxUID, spec.Disk.Path, replacement, false, nil)
+			} else {
+				seedNativeCacheEntry(t, stateRoot, state.Config.Desired.Image, replacement, false, true)
+			}
+			if tc.legacy {
+				cmdline = replacement["kernel"].(map[string]any)["cmdline"].(string)
+			} else {
+				state, err = recordToSandboxState(directvm.InstanceRecord{
+					Config: state.Config, Attempt: spec.VM, PID: state.PID, Phase: directvm.InstancePhaseRunning,
+					Prepared: &directvm.PreparedBoot{Boot: boot},
+				}, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.pci, state.BootPCIEnabled)
+				require.Equal(t, tc.pci, state.BootMachine.PCIEnabled)
+			}
+			require.NoError(t, saveState(spec.VM.Dir, state))
+
+			artifact, err := engine.Capture(t.Context(), spec)
+			require.NoError(t, err)
+			require.Equal(t, spec.Disk.Ref.Provider, artifact.Rootfs.Provider)
+			if spec.KeepPaused {
+				require.Equal(t, vmPaused, server.currentState())
+			}
+			raw, err := os.ReadFile(filepath.Join(artifact.StagingDir, snapshotManifestName))
+			require.NoError(t, err)
+			var manifest map[string]any
+			require.NoError(t, json.Unmarshal(raw, &manifest))
+			require.Equal(t, cmdline, manifest["kernel"].(map[string]any)["cmdline"])
+			if tc.kind == fastletapi.SnapshotKindCheckpoint {
+				require.Contains(t, manifest["platform"], "checkpoint")
+			}
+			machine := manifest["machine"].(map[string]any)
+			if tc.pci {
+				require.Equal(t, true, machine["pciEnabled"])
+			} else {
+				require.NotContains(t, machine, "pciEnabled")
+			}
+		})
+	}
+
 	t.Run("full_capture_succeeds_and_resumes_vm", func(t *testing.T) {
 		stateRoot, server, spec := seedFullCaptureFixture(t, "sb-cap-ok")
 		engine := NewVMMEngine(VMMEngineConfig{
@@ -1023,13 +1144,17 @@ func TestVMMEngineCaptureRootfsOnlyAndRecover(t *testing.T) {
 		return stateRoot, server, guest, spec
 	}
 
-	t.Run("rootfs_only_quiesces_invokes_cut_and_resumes", func(t *testing.T) {
+	capture := func(t *testing.T, oci, pci bool) {
+		t.Helper()
 		stateRoot, server, guest, spec := setupRootfsEnv(t, "sb-rcap-ok")
 		cutCalled := false
 		spec.CutRootFS = func(ctx context.Context, stagingDir string) (directvm.ArtifactRef, error) {
 			cutCalled = true
 			// Verify VM is paused while CutRootFS runs inside the capture fence.
 			assert.Equal(t, vmPaused, server.currentState())
+			if oci {
+				return directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef}, nil
+			}
 			res, err := NewLocalFileStorage().CutRootFS(ctx, spec.Disk.Path, stagingDir)
 			if err != nil {
 				return directvm.ArtifactRef{}, err
@@ -1071,6 +1196,27 @@ func TestVMMEngineCaptureRootfsOnlyAndRecover(t *testing.T) {
 			},
 		})
 
+		cmdline := "console=ttyS0 pci=off root=/dev/vda rw"
+		if oci {
+			spec.Disk.Ref.Provider = ArtifactProviderOCI
+			spec.TemplateName = "oci://r.example/templates/rootfs:v1"
+			state, err := loadState(spec.VM.Dir)
+			require.NoError(t, err)
+			state.Config.Desired.Image = testOCIFullRef
+			state.BootPCIEnabled = pci
+			if pci {
+				cmdline = "console=ttyS0 root=/dev/vda rw"
+			}
+			state.Direct = &directInstanceEnvelope{Prepared: &directvm.PreparedBoot{
+				Boot: directvm.BootParameters{KernelCmdline: cmdline},
+			}}
+			require.NoError(t, saveState(spec.VM.Dir, state))
+			doc := testBootManifestDoc(t, false, nil)
+			doc["machine"].(map[string]any)["pciEnabled"] = !pci
+			doc["guestControl"] = &artifacts.VMGuestControl{Protocol: guestcontrol.Protocol, Transport: "vsock", Port: 1234, HelperVersion: "v1"}
+			seedOCISandboxHome(t, engine.ociRoot, "", spec.VM.Identity.SandboxUID, spec.Disk.Path, doc, false, nil)
+		}
+
 		artifact, err := engine.Capture(context.Background(), spec)
 		require.NoError(t, err)
 		assert.True(t, cutCalled)
@@ -1078,15 +1224,29 @@ func TestVMMEngineCaptureRootfsOnlyAndRecover(t *testing.T) {
 		assert.Equal(t, 1, guest.thawCalled)
 		assert.Equal(t, vmRunning, server.currentState())
 		assert.Equal(t, fastletapi.SnapshotModeRootfsOnly, artifact.Mode)
-		assert.Equal(t, ArtifactProviderNative, artifact.Rootfs.Provider)
-		assert.FileExists(t, filepath.Join(artifact.StagingDir, publishedRootfsName))
-		assert.FileExists(t, filepath.Join(artifact.StagingDir, snapshotManifestName))
+		if oci {
+			require.Equal(t, ArtifactProviderOCI, artifact.Rootfs.Provider)
+			raw, err := os.ReadFile(filepath.Join(artifact.StagingDir, snapshotManifestName))
+			require.NoError(t, err)
+			manifest, err := artifacts.DecodeVMManifest(raw)
+			require.NoError(t, err)
+			require.True(t, manifest.IsRootfsOnly())
+			require.Equal(t, pci, manifest.Machine.PCIEnabled)
+			require.Equal(t, cmdline, manifest.Kernel.Cmdline)
+		} else {
+			assert.Equal(t, ArtifactProviderNative, artifact.Rootfs.Provider)
+			assert.FileExists(t, filepath.Join(artifact.StagingDir, publishedRootfsName))
+			assert.FileExists(t, filepath.Join(artifact.StagingDir, snapshotManifestName))
+		}
 
 		j, err := loadCaptureJournal(filepath.Join(spec.VM.Dir, "rootfs-capture"))
 		require.NoError(t, err)
 		assert.Equal(t, captureRecovered, j.record.Phase)
 		assert.True(t, j.record.PublicationOwned)
-	})
+	}
+	t.Run("rootfs_only_quiesces_invokes_cut_and_resumes", func(t *testing.T) { capture(t, false, false) })
+	t.Run("OCI_MMIO_rootfs_only", func(t *testing.T) { capture(t, true, false) })
+	t.Run("OCI_PCI_rootfs_only", func(t *testing.T) { capture(t, true, true) })
 
 	t.Run("recover_capture_resumes_and_thaws_interrupted_journal", func(t *testing.T) {
 		stateRoot, server, guest, spec := setupRootfsEnv(t, "sb-rec-live")

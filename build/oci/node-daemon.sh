@@ -50,12 +50,63 @@ case "$cache_refill_size" in
     exit 1
     ;;
 esac
+log_path=${OVERLAYBD_LOG_PATH:-/dev/stdout}
+case "$log_path" in
+  /*) ;;
+  *)
+    echo 'OVERLAYBD_LOG_PATH must be an absolute file path' >&2
+    exit 1
+    ;;
+esac
+case "$log_path" in
+  */|*/..|*/../*|*[![:alnum:]._/+-]*)
+    echo 'OVERLAYBD_LOG_PATH must be a clean absolute file path without spaces, quotes, or .. segments' >&2
+    exit 1
+    ;;
+esac
+log_level=${OVERLAYBD_LOG_LEVEL:-1}
+case "$log_level" in
+  0|1|2|3|4|5) ;;
+  *)
+    echo 'OVERLAYBD_LOG_LEVEL must be an integer between 0 and 5' >&2
+    exit 1
+    ;;
+esac
+# OverlayBD multiplies logSizeMB by 1024*1024 into a uint32_t; cap at 2047 MiB
+# to prevent 32-bit overflow.
+log_size_mb=${OVERLAYBD_LOG_SIZE_MB:-10}
+case "$log_size_mb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_size_mb}" -gt 4 ] || [ "$log_size_mb" -lt 1 ] || [ "$log_size_mb" -gt 2047 ]; then
+  echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+  exit 1
+fi
+log_rotate_num=${OVERLAYBD_LOG_ROTATE_NUM:-3}
+case "$log_rotate_num" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_rotate_num}" -gt 3 ] || [ "$log_rotate_num" -lt 1 ] || [ "$log_rotate_num" -gt 100 ]; then
+  echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+  exit 1
+fi
+if [ "$log_path" != "/dev/stdout" ] && [ "$log_path" != "/dev/stderr" ]; then
+  mkdir -p "$(dirname -- "$log_path")"
+fi
 jq -n --arg cache "$cache" --arg credentials "$socket_dir/cred.json" \
+  --arg logPath "$log_path" --argjson logLevel "$log_level" \
+  --argjson logSizeMB "$log_size_mb" --argjson logRotateNum "$log_rotate_num" \
   --argjson refillSize "$cache_refill_size" \
   --argjson cacheSize "$cache_size" --argjson downloadEnable "$download_enable" \
   --argjson downloadDelay "$download_delay" --argjson downloadMaxMBps "$download_max_mbps" '
 {
-  "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
+  "logConfig": {"logLevel": $logLevel, "logPath": $logPath, "logSizeMB": $logSizeMB, "logRotateNum": $logRotateNum},
   "cacheConfig": {"cacheType": "file", "cacheDir": $cache, "cacheSizeGB": $cacheSize, "refillSize": $refillSize},
   "gzipCacheConfig": {"enable": false},
   "credentialConfig": {"mode": "file", "path": $credentials},
@@ -171,5 +222,7 @@ if ! attest_backend; then
   rm -f "$socket_dir/ublkd.sock.qualification.json"
   echo 'WARNING: RootfsOnly qualification unavailable; continuing without an attestation record' >&2
 fi
+# Clear any preStop drain marker once ublkd is listening and attested.
+rm -f "$socket_dir/draining"
 # Preserve supervision and the real daemon exit status even without a record.
 wait "$daemon_pid"

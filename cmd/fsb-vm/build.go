@@ -47,6 +47,7 @@ type buildOptions struct {
 	diskSizeGiB         int
 	snapfilesSizeMB     int
 	rootfsDriveID       string
+	pciEnabled          bool
 	bootArgs            string
 	initPath            string
 	initScriptFile      string
@@ -104,6 +105,11 @@ func newBuildCommand() *cobra.Command {
 			return runBuild(cmd.Context(), options)
 		},
 	}
+	options.bindBuildFlags(command)
+	return command
+}
+
+func (options *buildOptions) bindBuildFlags(command *cobra.Command) {
 	flags := command.Flags()
 	flags.Uint32Var(&options.guestControlPort, "guest-control-port", 0, "validate an injected root filesystem helper on the reserved vsock port 1234")
 	flags.StringVar(&options.manifestExtraFile, "manifest-extra-file", "", "optional guestNetwork, lineage and platform fields to supplement the VM manifest")
@@ -119,6 +125,7 @@ func newBuildCommand() *cobra.Command {
 	flags.IntVar(&options.diskSizeGiB, "disk-size-gb", defaultBuildDiskSizeGiB, "rootfs virtual disk size in GiB")
 	flags.IntVar(&options.snapfilesSizeMB, "snapfiles-size-mb", 0, "snapfiles virtual disk size in MiB (default: derived from memfile + vmstate + headroom)")
 	flags.StringVar(&options.rootfsDriveID, "rootfs-drive-id", defaultRootfsDriveID, "drive_id the rootfs is attached with (baked into the snapshot)")
+	flags.BoolVar(&options.pciEnabled, "enable-pci", false, "use VirtIO-PCI instead of MMIO for the guest devices")
 	flags.StringVar(&options.bootArgs, "boot-args", "", "full kernel boot-args override (default: console=ttyS0 ... init=<init-path>)")
 	flags.StringVar(&options.initPath, "init-path", defaultInitPath, "guest path of the injected init script")
 	flags.StringVar(&options.initScriptFile, "init-script-file", "", "custom init script file (default: built-in redis script)")
@@ -131,7 +138,6 @@ func newBuildCommand() *cobra.Command {
 	_ = command.MarkFlagRequired("source")
 	_ = command.MarkFlagRequired("output")
 	_ = command.MarkFlagRequired("kernel")
-	return command
 }
 
 // outputNames splits --output (<name>:<tag>) and derives the logical image
@@ -627,7 +633,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	progress.start("injecting guest runtime")
 	if options.injectDir != "" {
-		if err := injectDirectory(rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
+		if err := injectDirectory(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-inject"), options.injectDir, undo); err != nil {
 			return err
 		}
 	}
@@ -638,7 +644,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 			return fmt.Errorf("read init script %s: %w", options.initScriptFile, err)
 		}
 	}
-	if err := injectInitScript(rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
+	if err := injectInitScript(ctx, rootfs.devPath, filepath.Join(workDir, "mnt-rootfs"), options.initPath, initScript, undo); err != nil {
 		return err
 	}
 
@@ -804,10 +810,10 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return 0, err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
+	mounted, err := mountWritable(snapfiles.devPath, snapMount, mountSnapfilesReadWrite, undo)
+	if err != nil {
 		return 0, err
 	}
-	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
 		return 0, err
 	}
@@ -834,7 +840,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 	if err := syncFilesystemChecked(snapMount); err != nil {
 		return 0, err
 	}
-	if err := unmount(snapMount); err != nil {
+	if err := mounted.release(ctx); err != nil {
 		return 0, err
 	}
 	if err := snapfiles.detach(ctx); err != nil {

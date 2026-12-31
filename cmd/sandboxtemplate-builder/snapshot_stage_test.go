@@ -19,6 +19,33 @@ import (
 	"fast-sandbox/internal/guestnetwork"
 )
 
+func TestNativeVMMStartsWithSelectedTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pci  bool
+	}{{"MMIO", false}, {"PCI", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "firecracker")
+			require.NoError(t, os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > args\ntouch \"$2\"\n"), 0755))
+			original := firecrackerBin
+			firecrackerBin = stub
+			t.Cleanup(func() { firecrackerBin = original })
+			socket := filepath.Join(dir, "api.sock")
+			vm, err := startNativeVMM(socket, filepath.Join(dir, "console"), dir, tc.pci)
+			require.NoError(t, err)
+			defer vm.stop()
+			args, err := os.ReadFile(filepath.Join(dir, "args"))
+			require.NoError(t, err)
+			want := []string{"--api-sock", socket}
+			if tc.pci {
+				want = append(want, "--enable-pci")
+			}
+			require.Equal(t, want, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"))
+		})
+	}
+}
+
 func TestEnsureBuildTapSetsGatewayMACBeforeLinkUp(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "ip.log")
@@ -140,6 +167,28 @@ func TestLastMarkerLineMissingLogFallsBackToMarker(t *testing.T) {
 	if got := lastMarkerLine(filepath.Join(t.TempDir(), "missing.log"), startupFailedMarker); got != startupFailedMarker {
 		t.Fatalf("lastMarkerLine = %q, want %q", got, startupFailedMarker)
 	}
+}
+
+func TestFormatStartupFailureErrorIncludesConsoleTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "boot.console.log")
+	content := strings.Repeat("x", consoleLogTailBytes+512) +
+		"\nwarning: update-ca-certificates failed\n" +
+		"mitm_ca_gate: debian anchor missing\n" +
+		"SANDBOX_STARTUP_FAILED mitm_ca_not_installed\n"
+	require.NoError(t, os.WriteFile(logPath, []byte(content), 0o644))
+
+	err := formatStartupFailureError(logPath)
+	require.Error(t, err)
+	msg := err.Error()
+	require.Contains(t, msg, "guest init startup failed: SANDBOX_STARTUP_FAILED mitm_ca_not_installed")
+	require.Contains(t, msg, "warning: update-ca-certificates failed")
+	require.Contains(t, msg, "mitm_ca_gate: debian anchor missing")
+	require.LessOrEqual(t, len(readConsoleLogTail(logPath, consoleLogTailBytes)), consoleLogTailBytes)
+
+	// Missing log still degrades cleanly to the marker-only error.
+	missingErr := formatStartupFailureError(filepath.Join(dir, "missing.log"))
+	require.Equal(t, "guest init startup failed: "+startupFailedMarker, missingErr.Error())
 }
 
 func TestCPUTemplateForVendor(t *testing.T) {
@@ -269,6 +318,9 @@ func testNativeSnapshotStage(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode)
 	require.NotEmpty(t, phases.GuestControl.HelperVersion)
 	require.NotEmpty(t, phases.KernelSHA256)
 	require.Contains(t, phases.KernelCmdline, "root=/dev/vda")
+	wantPCI := os.Getenv(pciEnv) == "1" || os.Getenv(nativePCIEnv) == "1"
+	require.Equal(t, wantPCI, phases.PCIEnabled)
+	require.Equal(t, !wantPCI, strings.Contains(phases.KernelCmdline, "pci=off"))
 	if mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
 		after, err := artifacts.FileEntry(rootfs, map[string]string{})
 		require.NoError(t, err)

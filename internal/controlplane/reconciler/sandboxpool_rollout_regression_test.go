@@ -745,7 +745,7 @@ func TestRolloutRegressionRestoresCurrentTemplateDrainAcrossRestart(t *testing.T
 	surge := getFastletPod(t, h.client, replacement.Name)
 	require.Empty(t, surge.Annotations[annotationPoolAdoption])
 	require.True(t, poolIsSurge(surge))
-	steady, _ := snapshot(*recovered, *surge).steadyProjection(restarted, nil)
+	steady, _, _ := snapshot(*recovered, *surge).steadyProjection(restarted, nil)
 	require.Equal(t, 1, steady)
 }
 

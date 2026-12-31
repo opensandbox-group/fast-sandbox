@@ -143,13 +143,14 @@ func loadAndValidateNativeManifest(
 		return loadedNativeManifest{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	manifestDigest := artifacts.SHA256Of(payload)
-	if err := validateNativeManifestConstraints(manifest, manifestDigest, config.Desired); err != nil {
+	if err := validateNativeManifestConstraints(manifest, manifestDigest, config); err != nil {
 		return loadedNativeManifest{}, err
 	}
 	return loadedNativeManifest{manifest: manifest, digest: manifestDigest, present: true}, nil
 }
 
-func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDigest string, desired fastletapi.SandboxDesiredSpec) error {
+func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDigest string, config fastletapi.RuntimeSandboxConfig) error {
+	desired := config.Desired
 	if sum := desired.RootfsBootDigest; sum != "" {
 		if manifestDigest != normalizeSHA256Hex(sum) {
 			return fmt.Errorf("%w: native rootfs manifest digest mismatch", ErrInvalidConfig)
@@ -164,6 +165,28 @@ func validateNativeManifestConstraints(manifest artifacts.VMManifest, manifestDi
 	if desired.Restore != nil && desired.Restore.ArtifactDigest != "" &&
 		manifestDigest != normalizeSHA256Hex(desired.Restore.ArtifactDigest) {
 		return fmt.Errorf("%w: native checkpoint manifest digest mismatch", ErrInvalidConfig)
+	}
+	if err := validateNativeResumeOwner(manifest, config); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Checkpoints are instance-private and cannot be booted as golden templates or
+// resumed by a different sandbox (aligned with validateOCIResumeOwner).
+func validateNativeResumeOwner(manifest artifacts.VMManifest, config fastletapi.RuntimeSandboxConfig) error {
+	var owner *artifacts.CheckpointOwner
+	if manifest.Platform != nil {
+		owner = manifest.Platform.Checkpoint
+	}
+	if config.Desired.Restore != nil && owner == nil {
+		return fmt.Errorf("%w: native resume reference is not a checkpoint", ErrInvalidConfig)
+	}
+	if owner == nil {
+		return nil
+	}
+	if config.Desired.Restore == nil || owner.SandboxUID != config.Identity.SandboxUID || owner.Namespace != config.Identity.Namespace {
+		return fmt.Errorf("%w: native checkpoint belongs to a different sandbox", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -256,6 +279,7 @@ func (p *nativeArtifactProvider) prepare(
 		RootfsSource:  rootfsSource,
 		StateFiles:    assets.stateFiles,
 		PlatformState: assets.platformState,
+		PausedVolumes: pausedVolumeHandlesFromManifest(manifest),
 	}, nil
 }
 
@@ -751,6 +775,9 @@ func (p *nativeArtifactProvider) publishCheckpoint(
 	if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
 		return directvm.ArtifactRef{}, err
 	}
+	if _, _, _, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
 	_, doc, _, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
 		return directvm.ArtifactRef{}, err
@@ -799,6 +826,9 @@ func (p *nativeArtifactProvider) recordPublishing(ctx context.Context, artifact 
 			Namespace:  artifact.SnapshotIdentity.Namespace,
 		}
 		if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
+			return directvm.BootArtifact{}, err
+		}
+		if _, _, _, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes); err != nil {
 			return directvm.BootArtifact{}, err
 		}
 	}
@@ -861,6 +891,7 @@ func (p *nativeArtifactProvider) recordPublishing(ctx context.Context, artifact 
 		Kind:           kind,
 		Mode:           producedMode,
 		TemplateName:   templateName,
+		Optimize:       boolPtr(artifact.Optimize),
 		ProducerPodUID: p.parent.cfg.PodUID,
 		Destination:    prepared.ManifestRef,
 		SizeBytes:      artifact.SizeBytes,
@@ -956,6 +987,7 @@ func (p *nativeArtifactProvider) recoverOnePublishingEntry(
 			Kind:             kind,
 			Mode:             record.Mode,
 			TemplateName:     record.TemplateName,
+			Optimize:         cloneBoolPtr(record.Optimize),
 			Result:           baseResult,
 			LocalConsumable:  !record.NonLocal,
 			AlreadyPublished: true,
@@ -979,6 +1011,7 @@ func (p *nativeArtifactProvider) recoverOnePublishingEntry(
 			Kind:            kind,
 			Mode:            record.Mode,
 			TemplateName:    record.TemplateName,
+			Optimize:        cloneBoolPtr(record.Optimize),
 			Result:          baseResult,
 			LocalConsumable: false,
 			FailedReason:    publishingArtifactCorruptedReason,
@@ -995,6 +1028,7 @@ func (p *nativeArtifactProvider) recoverOnePublishingEntry(
 		Kind:            kind,
 		Mode:            record.Mode,
 		TemplateName:    record.TemplateName,
+		Optimize:        cloneBoolPtr(record.Optimize),
 		Result:          baseResult,
 		LocalConsumable: localConsumable,
 	}, false, nil

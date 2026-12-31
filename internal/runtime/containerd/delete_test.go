@@ -307,7 +307,7 @@ func TestDeleteSandboxFailureConvergesThroughRestartRecovery(t *testing.T) {
 
 	require.ErrorContains(t, runtime.DeleteSandbox(context.Background(), identity), "release network slot")
 
-	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil))
 	require.Equal(t, 0, manager.Snapshot().Destroying, "recovery must converge the recorded teardown")
 	anchor, err := store.load(identity.SandboxUID)
 	require.NoError(t, err)

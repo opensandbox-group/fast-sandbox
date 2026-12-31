@@ -166,7 +166,7 @@ func (m *MockRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox
 	return result, nil
 }
 
-func (m *MockRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (m *MockRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	return m.ListSandboxes(ctx)
 }
 

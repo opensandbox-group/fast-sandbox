@@ -60,5 +60,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer service.Close()
 	return service.ServeVSock(uint32(*port))
 }

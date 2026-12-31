@@ -23,13 +23,13 @@
 # for interrupted runs.
 #
 # Overrides (environment):
-#   FC_VERSION    firecracker release tag, default v1.16.1 (latest upstream stable)
+#   FC_VERSION    firecracker release tag, default v1.17.0 (includes CVE-2026-122192 fix)
 #   FC_BINARY     firecracker binary path (skips download when set)
 #   FC_JAILER     jailer binary path (skips download when set); empty disables
 #                 the jailer (direct launch, no per-clone netns/chroot)
 #   FC_KERNEL     kernel image path, snapshot-prep asset (skips download when set)
 #   FC_ROOTFS     converted rootfs ext4 image, snapshot-prep input (skips download when set)
-#   FC_STATE_ROOT driver StateRoot; defaults to $WORK/state-root so the
+#   FC_STATE_ROOT driver StateRoot; defaults to $WORK/state-root-$FC_VERSION so the
 #                 prepared golden snapshot set is reused across runs (use a
 #                 reflink-capable filesystem to avoid the first-fsync
 #                 writeback cost)
@@ -45,12 +45,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${WORK:-$PWD/.firecracker-e2e}"
 BIN_DIR="$WORK/bin"
 ART_DIR="$WORK/artifacts"
-FC_VERSION="${FC_VERSION:-v1.16.1}"
-FC_BINARY="${FC_BINARY:-$BIN_DIR/firecracker}"
-FC_JAILER="${FC_JAILER:-$BIN_DIR/jailer}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
+FC_BINARY="${FC_BINARY:-$BIN_DIR/$FC_VERSION/firecracker}"
+FC_JAILER="${FC_JAILER:-$BIN_DIR/$FC_VERSION/jailer}"
 FC_KERNEL="${FC_KERNEL:-$ART_DIR/vmlinux.bin}"
 FC_ROOTFS="${FC_ROOTFS:-$ART_DIR/bionic.rootfs.ext4}"
-FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root}"
+FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root-$FC_VERSION}"
 
 PRIVATE_CIDR="172.30.0.0/24"
 BRIDGE_NAME="fsb0"
@@ -194,7 +194,7 @@ for cmd in ip iptables sysctl ping tcpdump tar curl; do
     command -v "$cmd" >/dev/null || die "missing required command: $cmd"
 done
 
-mkdir -p "$BIN_DIR" "$ART_DIR" /run/netns /run/fast-sandbox/netns
+mkdir -p "$(dirname "$FC_BINARY")" "$(dirname "$FC_JAILER")" "$ART_DIR" /run/netns /run/fast-sandbox/netns
 
 # --- artifacts ---------------------------------------------------------------
 download() { # url target

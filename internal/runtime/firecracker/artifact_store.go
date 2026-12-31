@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 const (
@@ -38,10 +40,12 @@ const (
 	EngineMetadataVMMVersion        = "firecracker.vmm.version"
 	EngineMetadataVMMBinaryPath     = "firecracker.vmm.binaryPath"
 	EngineMetadataVMMJailerPath     = "firecracker.vmm.jailerPath"
+	EngineMetadataPCIEnabled        = "firecracker.pciEnabled"
 	EngineMetadataDirtyPagesTracked = "firecracker.dirtyPagesTracked"
 	EngineMetadataOCIHome           = "firecracker.oci.home"
 	EngineMetadataSourceRef         = "firecracker.sourceRef"
 	EngineMetadataHelperVersion     = "firecracker.guestControl.helperVersion"
+	EngineMetadataMemorySnapshot    = "firecracker.memorySnapshot"
 )
 
 // Compile-time checks that Firecracker's ArtifactStore satisfies DirectVM's
@@ -168,17 +172,20 @@ type ArtifactStoreConfig struct {
 	OnImageNotReady func(ctx context.Context, reference string, restore *fastletapi.RestoreSpec)
 	OnSpillFreed    func()
 
-	MaxPublishingTasks        int
-	MaxConcurrentOCIUploads   int
-	MaxConcurrentPacks        int
-	MaxPublishingPinBytes     int64
-	OCIPushRetryInitial       time.Duration
-	OCIPushRetryMax           time.Duration
-	OCIPublishMaxDuration     time.Duration
-	PostPublishPinTTL         time.Duration
-	NativePublishRetryInitial time.Duration
-	NativePublishRetryMax     time.Duration
-	NativePublishMaxDuration  time.Duration
+	MaxPublishingTasks                   int
+	MaxConcurrentOCIUploads              int
+	MaxConcurrentPacks                   int
+	MaxConcurrentDeletes                 int
+	MaxPublishingPinBytes                int64
+	OCICheckpointUploadDelay             time.Duration
+	OCIDelayedUploadSoftWatermarkPercent int
+	OCIPushRetryInitial                  time.Duration
+	OCIPushRetryMax                      time.Duration
+	OCIPublishMaxDuration                time.Duration
+	PostPublishPinTTL                    time.Duration
+	NativePublishRetryInitial            time.Duration
+	NativePublishRetryMax                time.Duration
+	NativePublishMaxDuration             time.Duration
 }
 
 // ArtifactStore unifies Firecracker's native host-cached artifacts and
@@ -511,6 +518,13 @@ func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
 	return s.oci.hasRetainedPin(snapshotID)
 }
 
+// SetPublishingDraining updates the Fastlet drain state for delayed OCI
+// checkpoint uploads. Entering draining immediately flushes any checkpoints
+// waiting in the upload grace window and bypasses the window for new pauses.
+func (s *ArtifactStore) SetPublishingDraining(draining bool) {
+	s.oci.setDraining(draining)
+}
+
 // RecoverPublishingTasks scans this Pod's snapshot staging directory and
 // reconstructs locally pinned Publishing tasks and published checkpoint
 // recovery handles from durable .publish-task.json records so same-Pod restarts
@@ -824,6 +838,9 @@ func buildBootParameters(
 		ResourceLimits:  admittedResourceLimits(admittedLimits),
 		EngineMetadata:  make(map[string]string),
 	}
+	if manifest.Machine.PCIEnabled {
+		boot.EngineMetadata[EngineMetadataPCIEnabled] = engineMetaBoolTrue
+	}
 	if hasManifest && manifest.Machine.RootfsDrivePath != "" && rootfsDrivePath == "" {
 		boot.RootfsDrivePath = manifest.Machine.RootfsDrivePath
 	}
@@ -847,6 +864,9 @@ func buildBootParameters(
 	}
 	if manifest.GuestControl != nil && manifest.GuestControl.HelperVersion != "" {
 		boot.EngineMetadata[EngineMetadataHelperVersion] = manifest.GuestControl.HelperVersion
+	}
+	if manifest.MemorySnapshot != nil && manifest.MemorySnapshot.Type != "" {
+		boot.EngineMetadata[EngineMetadataMemorySnapshot] = manifest.MemorySnapshot.Type
 	}
 	if bootCompat != nil {
 		if raw, err := json.Marshal(bootCompat); err == nil {
@@ -993,7 +1013,89 @@ func ensureTemplateManifestNoCheckpointOwner(stagingDir string) ([]byte, artifac
 	if doc.Platform != nil && doc.Platform.Checkpoint != nil {
 		return nil, artifacts.VMManifest{}, fmt.Errorf("%w: template manifest must not carry checkpoint ownership", ErrInvalidConfig)
 	}
+	if doc.Platform != nil && len(doc.Platform.PausedVolumes) > 0 {
+		return nil, artifacts.VMManifest{}, fmt.Errorf("%w: template manifest must not carry pausedVolumes", ErrInvalidConfig)
+	}
 	return raw, doc, nil
+}
+
+func pausedVolumeHandlesFromManifest(manifest artifacts.VMManifest) []volumecontract.PausedVolumeHandle {
+	if manifest.Platform == nil || len(manifest.Platform.PausedVolumes) == 0 {
+		return nil
+	}
+	out := make([]volumecontract.PausedVolumeHandle, len(manifest.Platform.PausedVolumes))
+	for i, h := range manifest.Platform.PausedVolumes {
+		out[i] = volumecontract.PausedVolumeHandle{
+			ClaimName:   h.ClaimName,
+			FSUUID:      h.FSUUID,
+			ReadOnly:    h.ReadOnly,
+			CacheType:   h.CacheType,
+			VolumeEpoch: h.VolumeEpoch,
+		}
+	}
+	return out
+}
+
+func manifestPausedVolumeHandles(handles []volumecontract.PausedVolumeHandle) []artifacts.PausedVolumeHandle {
+	if len(handles) == 0 {
+		return nil
+	}
+	out := make([]artifacts.PausedVolumeHandle, len(handles))
+	for i, h := range handles {
+		out[i] = artifacts.PausedVolumeHandle{
+			ClaimName:   h.ClaimName,
+			FSUUID:      h.FSUUID,
+			ReadOnly:    h.ReadOnly,
+			CacheType:   h.CacheType,
+			VolumeEpoch: h.VolumeEpoch,
+		}
+	}
+	return out
+}
+
+// ensurePausedVolumesInManifest validates or stamps platform.pausedVolumes on
+// the staged checkpoint manifest.json. When handles is empty, any already
+// stamped pausedVolumes are preserved so restart-recovered publish tasks retain
+// the handles recorded before the restart.
+func ensurePausedVolumesInManifest(stagingDir string, handles []volumecontract.PausedVolumeHandle) ([]byte, artifacts.VMManifest, bool, error) {
+	manifestPath := filepath.Join(stagingDir, snapshotManifestName)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, fmt.Errorf("read staged checkpoint manifest: %w", err)
+	}
+	doc, err := artifacts.DecodeVMManifest(raw)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	want := manifestPausedVolumeHandles(handles)
+	var existing []artifacts.PausedVolumeHandle
+	if doc.Platform != nil {
+		existing = doc.Platform.PausedVolumes
+	}
+	if len(want) == 0 {
+		return raw, doc, false, nil
+	}
+	if slices.Equal(existing, want) {
+		return raw, doc, false, nil
+	}
+	if len(existing) > 0 {
+		return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: staged checkpoint pausedVolumes %+v disagree with %+v",
+			ErrInvalidConfig, existing, want)
+	}
+	envelope, platform, err := decodeManifestPlatformEnvelope(raw)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, err
+	}
+	volsRaw, err := json.Marshal(want)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, err
+	}
+	platform["pausedVolumes"] = volsRaw
+	updated, decoded, err := writeManifestPlatformEnvelope(stagingDir, envelope, platform)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, err
+	}
+	return updated, decoded, true, nil
 }
 
 // syncCarriedStateFilesInManifest reconciles platform.stateFiles in the staged

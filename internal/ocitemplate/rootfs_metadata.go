@@ -251,11 +251,14 @@ func deleteRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return oci.Descriptor{}, oci.Manifest{}, false, err
 	}
+	if hasCheckpointOwnerAnnotations(manifest.Annotations) {
+		return oci.Descriptor{}, oci.Manifest{}, true, fmt.Errorf("%w %s: pause checkpoint manifests cannot be deleted as snapshots", ErrManifestOwnershipMismatch, desc.Digest)
+	}
 	if _, marked := manifest.Annotations[AnnotationRootfsMetadata]; !marked {
 		return desc, manifest, false, nil
 	}
 	if manifest.Annotations[annotationRootfsID] != id {
-		return oci.Descriptor{}, oci.Manifest{}, true, errors.New("refusing to delete RootfsOnly OCI manifest: snapshot ID or digest mismatch")
+		return oci.Descriptor{}, oci.Manifest{}, true, fmt.Errorf("%w: RootfsOnly OCI manifest snapshot ID or digest mismatch", ErrManifestOwnershipMismatch)
 	}
 	err = repo.Manifests().Delete(ctx, desc)
 	if errors.Is(err, errdef.ErrNotFound) {

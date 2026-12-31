@@ -64,7 +64,7 @@ func (r *terminalInfraCallbackRuntime) GetAccessDescriptor(ctx context.Context, 
 }
 
 type terminalActionCallbackCaller struct {
-	legacyOnlyActionCaller
+	noopActionCaller
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once

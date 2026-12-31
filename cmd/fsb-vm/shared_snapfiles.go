@@ -640,30 +640,58 @@ func pruneSharedSnapfiles(ctx context.Context, client *ublkdClient, all bool) er
 		return err
 	}
 	type candidate struct {
-		key  string
-		used time.Time
+		key                 string
+		used                time.Time
+		evictableWhenNotAll bool
 	}
 	var candidates []candidate
+	anyEvictableWhenNotAll := false
+	now := time.Now()
 	for _, entry := range entries {
 		if !entry.IsDir() || !validSharedSnapfilesKey(entry.Name()) {
 			continue
 		}
-		info, err := os.Stat(statePath(filepath.Join(sharedSnapfilesRoot(), entry.Name())))
+		home := filepath.Join(sharedSnapfilesRoot(), entry.Name())
+		info, err := os.Stat(statePath(home))
 		if errors.Is(err, os.ErrNotExist) {
 			// Include orphaned generation directories missing state.json (e.g.
 			// interrupted prune or crash before persist) so cleanup removes them
 			// instead of leaving stale directories that block Janitor.
-			candidates = append(candidates, candidate{entry.Name(), time.Time{}})
+			candidates = append(candidates, candidate{key: entry.Name(), evictableWhenNotAll: true})
+			anyEvictableWhenNotAll = true
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		candidates = append(candidates, candidate{entry.Name(), info.ModTime()})
+		evictable := true
+		if !all {
+			if cached, readErr := readSharedSnapfiles(home); readErr == nil {
+				evictable = cached.Retired || cached.Checkpoint || now.Sub(info.ModTime()) >= sharedSnapfilesIdleTTL
+			}
+		}
+		if evictable {
+			anyEvictableWhenNotAll = true
+		}
+		candidates = append(candidates, candidate{
+			key:                 entry.Name(),
+			used:                info.ModTime(),
+			evictableWhenNotAll: evictable,
+		})
+	}
+	// When total cached templates fit within the idle budget and none are
+	// retired, instance-private checkpoints, expired, or corrupt, opportunistic
+	// post-delete pruning cannot evict anything; avoid acquiring exclusive
+	// scope locks or scanning every live sandbox state.json across a batch.
+	if !all && len(candidates) <= sharedSnapfilesMaxIdle && !anyEvictableWhenNotAll {
+		return nil
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].used.After(candidates[j].used) })
 	idle := 0
 	for _, candidate := range candidates {
+		if !all && len(candidates) <= sharedSnapfilesMaxIdle && !candidate.evictableWhenNotAll {
+			continue
+		}
 		isIdle, err := pruneSharedSnapfilesEntry(ctx, client, candidate.key, all, idle)
 		if err != nil {
 			return err

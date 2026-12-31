@@ -150,6 +150,7 @@ func TestCallerMethodInventoryMatchesService(t *testing.T) {
 		&pb.CreateSandboxRequest{}, &pb.CreateRootfsSandboxRequest{}, &pb.GetSandboxRequest{}, &pb.DeleteRequest{}, &pb.UpdateSandboxRequest{},
 		&pb.ListSandboxesRequest{}, &pb.SandboxDiagnosticsRequest{}, &pb.ResolveEndpointRequest{}, &pb.GetPoolRequest{},
 		&pb.ListPoolsRequest{}, &pb.CreateSandboxSnapshotRequest{}, &pb.GetSandboxSnapshotRequest{}, &pb.DeleteSandboxSnapshotRequest{},
+		&pb.DeleteSnapshotManifestRequest{},
 		&pb.PauseSandboxRequest{}, &pb.ResumeSandboxRequest{}, &pb.InvokeHandlerActionRequest{},
 	}
 	known := map[string]bool{}

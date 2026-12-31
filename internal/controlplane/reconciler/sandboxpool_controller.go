@@ -786,15 +786,14 @@ func resourceFastletsForPoolChildren(
 	if registry == nil {
 		return observed
 	}
-	children := childPodIdentities(pods)
-	for _, info := range registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
+	for index := range pods {
+		pod := &pods[index]
+		info, ok := registry.GetFastletByID(placement.NewFastletID(pod.Namespace, pod.Name))
+		if !ok || info.Namespace != pool.Namespace || info.PoolName != pool.Name ||
+			info.PodName != pod.Name || info.PodUID != string(pod.UID) {
 			continue
 		}
-		identity := info.PodName + "/" + info.PodUID
-		if _, exists := children[identity]; exists {
-			observed[identity] = info
-		}
+		observed[podIdentity(pod)] = info
 	}
 	return observed
 }
@@ -1224,7 +1223,8 @@ func publishingCheckpointsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string
 	result := make(map[string]int)
 	for index := range sandboxes {
 		sandbox := &sandboxes[index]
-		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil {
+		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil ||
+			terminalRuntimeFailureRecorded(sandbox) || terminalCheckpointPublishLost(sandbox) {
 			continue
 		}
 		cp := sandbox.Status.Runtime.Checkpoint
@@ -2869,7 +2869,8 @@ func summarizePoolFastlets(
 	}
 	for index := range pods {
 		pod := &pods[index]
-		if placement.PodDrainRequested(pod) {
+		draining := placement.PodDrainRequested(pod)
+		if draining {
 			fastlets.Draining++
 		}
 		capacity, err := fastletsettings.DecodeCommitmentCapacity(pod.Annotations[fastletsettings.CommitmentCapacityAnnotation])
@@ -2881,7 +2882,7 @@ func summarizePoolFastlets(
 			continue
 		}
 		addDemand(&resources.Committed, info.ResourceCommitted)
-		if _, blocked := blockedNodes[info.NodeName]; blocked {
+		if _, blocked := blockedNodes[info.NodeName]; draining || blocked {
 			continue
 		}
 		view := placement.ResourceSchedulability(info, now, placement.DefaultObservationStaleAfter)

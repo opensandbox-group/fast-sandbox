@@ -155,7 +155,7 @@ spec:
 | `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
 
-| `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions; protocol mode is platform-owned runtime configuration, not part of the public Pool API |
+| `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
 
 For ResourceAware pools, `bufferMin` and `bufferMax` are thresholds measured in immediately placeable standard Sandbox slots. Crossing a threshold sizes that batch toward the integer midpoint. `status.upgrade` reports the target revision, the Pool's rollout phase, replica counts, and timestamps. See the [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) for the status contract and operation ordering.
@@ -368,7 +368,7 @@ The protobuf contract is
 | RPC | Semantics |
 | --- | --- |
 | `CreateSandbox` | Atomic durable intent followed by Fastlet admission; omitted completion waits for aggregate `READY`, explicit `RUNTIME_READY` returns early. For digest-pinned `oci://...@sha256:` images matching a same-namespace `SandboxSnapshot`, `Publishing` (`localConsumable=true`) enforces hard affinity (`Required`, `LocalOnly=true`, failing with `ResourceExhausted`/`Unavailable`/`FailedPrecondition` rather than drifting) and `Succeeded` applies soft affinity (`Preferred`) to the producing Fastlet |
-| `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
+| `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`snapshot_name`, or CR-independent `artifact` + `source_limits`; `Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
 | `GetSandbox` | Fenced point-in-time live view from the assigned Fastlet |
 | `ListSandboxes` | Lightweight CRD-backed identity/generation summaries with metadata filtering |
 | `UpdateSandbox` | Asynchronously commit a typed desired-state mutation, complete ordered Binding replacement, or metadata upsert/delete; the returned generation is not an applied/Ready acknowledgement |

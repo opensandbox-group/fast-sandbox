@@ -286,3 +286,88 @@ func TestAgentClientPreparePublishImageRequestAndResponse(t *testing.T) {
 	_, err = preparer.PreparePublishImage(context.Background(), "req-prep-2", agentprotocol.PublishKindTemplate, "app-v1", "/tmp/staging")
 	require.Error(t, err)
 }
+
+func TestAgentClientRetriesDialAcrossRestart(t *testing.T) {
+	socket := testAgentSocketPath(t)
+	rawClient, err := NewAgentClient(socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	httpClient := rawClient.(*agentHTTPClient)
+	httpClient.dialRetryBudget = 3 * time.Second
+
+	srvDone := make(chan *http.Server, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		listener, listenErr := net.Listen("unix", socket)
+		if listenErr != nil {
+			srvDone <- nil
+			return
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, agentprotocol.RoutePinImage, r.URL.Path)
+			_ = json.NewEncoder(w).Encode(agentprotocol.PinImageResponse{ManifestDigest: "sha256:restarted", Ready: true})
+		})}
+		srvDone <- srv
+		_ = srv.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		if srv := <-srvDone; srv != nil {
+			_ = srv.Close()
+		}
+	})
+
+	digest, err := rawClient.PinImage(t.Context(), "req-restart-1", "registry.example.com/sandbox:v1")
+	require.NoError(t, err)
+	require.Equal(t, "sha256:restarted", digest)
+}
+
+func TestAgentClientHealthFailsFastWithoutDialRetry(t *testing.T) {
+	socket := testAgentSocketPath(t)
+	client, err := NewAgentClient(socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+
+	start := time.Now()
+	err = client.Health(t.Context())
+	require.ErrorIs(t, err, errAgentUnreachable)
+	require.Less(t, time.Since(start), time.Second, "Health must not consume the 90s dial retry budget")
+}
+
+func TestAgentClientDoesNotRetryPostConnectEOF(t *testing.T) {
+	socket := testAgentSocketPath(t)
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var accepts atomic.Int32
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			accepts.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	rawClient, err := NewAgentClient(socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	rawClient.(*agentHTTPClient).dialRetryBudget = 2 * time.Second
+
+	_, err = rawClient.PinImage(t.Context(), "req-eof-1", "registry.example.com/sandbox:v1")
+	require.ErrorIs(t, err, errAgentUnreachable)
+	require.EqualValues(t, 1, accepts.Load(), "post-connect EOF must not be retried by dial retry")
+}
+
+func TestAgentClientDialRetryRespectsContextDeadline(t *testing.T) {
+	socket := testAgentSocketPath(t)
+	client, err := NewAgentClient(socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = client.PinImage(ctx, "req-timeout-1", "registry.example.com/sandbox:v1")
+	require.ErrorIs(t, err, errAgentUnreachable)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 2*time.Second)
+}

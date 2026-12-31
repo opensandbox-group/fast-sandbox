@@ -25,6 +25,7 @@ type fakeRegistry struct {
 	fastlets    map[placement.FastletID]placement.FastletInfo
 	feedback    []placement.FastletID
 	feedbacks   []placement.LocalFeedback
+	heartbeats  int
 	lastRequest placement.CandidateRequest
 	selectErr   error
 	reserve     func(placement.FastletID, placement.ResourceDemand) bool
@@ -56,7 +57,8 @@ func (r *fakeRegistry) RecordFeedback(id placement.FastletID, feedback placement
 	r.feedbacks = append(r.feedbacks, feedback)
 }
 
-func (*fakeRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
+func (r *fakeRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
+	r.heartbeats++
 	return nil
 }
 
@@ -654,6 +656,59 @@ func TestDeleteImmediatelyForwardsAdmissionSnapshot(t *testing.T) {
 	require.NotNil(t, registry.feedbacks[0].Admission)
 	require.Equal(t, uint64(4), registry.feedbacks[0].Admission.Resources.Revision)
 	require.Equal(t, "0", registry.feedbacks[0].Admission.Resources.Committed.CPU)
+}
+
+func TestDeleteRuntimeAndWaitRefreshesLegacySlotCapacity(t *testing.T) {
+	orchestrator, registry, fastletClient, sandbox := newHarness(t)
+	parameters, err := orchestrator.ResolveRuntime(context.Background(), sandbox)
+	require.NoError(t, err)
+	candidate := candidateFor(parameters)
+	registry.fastlets[candidate.ID] = candidate
+	sandbox.UID = types.UID("sandbox-uid-legacy-del")
+	envelope, err := AssignmentForCandidate(candidate, 1, 1, 1, "runtime-a")
+	require.NoError(t, err)
+	require.NoError(t, assignment.SetAssignmentAnnotation(sandbox, envelope))
+
+	heartbeatCalls := 0
+	fastletClient.heartbeat = func(string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		heartbeatCalls++
+		return &fastletapi.HeartbeatResponse{}, nil
+	}
+
+	// LegacySlot synchronous release (Resources == nil) must refresh via Heartbeat because RuntimeGone is skipped.
+	fastletClient.delete = func(_ string, req *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+		require.Equal(t, DefaultDeleteWaitMillis, req.WaitMillis)
+		return &fastletapi.DeleteSandboxResponse{
+			RuntimeReleased: true,
+			Admission:       fastletapi.AdmissionStatus{Capacity: 1, Used: 0},
+		}, nil
+	}
+	released, err := orchestrator.DeleteRuntimeAndWait(context.Background(), sandbox)
+	require.NoError(t, err)
+	require.True(t, released)
+	require.Equal(t, 1, heartbeatCalls)
+	require.Equal(t, 1, registry.heartbeats)
+
+	// ResourceAware synchronous release (Resources != nil) updates via RecordFeedback without an extra Heartbeat RPC.
+	fastletClient.delete = func(string, *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+		return &fastletapi.DeleteSandboxResponse{
+			RuntimeReleased: true,
+			Admission: fastletapi.AdmissionStatus{
+				Capacity: 8,
+				Resources: &fastletapi.ResourceAdmissionStatus{
+					Version: "v2", Epoch: "resource-epoch-a", Revision: 5,
+					Capacity:  fastletapi.SandboxResourceVector{CPU: "2", Memory: "8Gi"},
+					Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
+					State:     fastletapi.AdmissionStateOpen,
+				},
+			},
+		}, nil
+	}
+	released, err = orchestrator.DeleteRuntimeAndWait(context.Background(), sandbox)
+	require.NoError(t, err)
+	require.True(t, released)
+	require.Equal(t, 1, heartbeatCalls)
+	require.Equal(t, 1, registry.heartbeats)
 }
 
 func TestCreateNeedsLocalReservationOnlyBeforeCurrentIdentityIsReported(t *testing.T) {

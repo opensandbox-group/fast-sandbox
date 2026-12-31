@@ -298,6 +298,8 @@ func callerTarget(req any) (string, string) {
 		return "GetSandboxSnapshot", r.GetSnapshot().GetNamespace()
 	case *pb.DeleteSandboxSnapshotRequest:
 		return "DeleteSandboxSnapshot", r.GetSnapshot().GetNamespacedName().GetNamespace()
+	case *pb.DeleteSnapshotManifestRequest:
+		return "DeleteSnapshotManifest", r.GetNamespace()
 	case *pb.PauseSandboxRequest:
 		return "PauseSandbox", r.GetSandbox().GetNamespacedName().GetNamespace()
 	case *pb.ResumeSandboxRequest:

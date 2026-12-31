@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,43 @@ import (
 	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/guestnetwork"
 )
+
+func TestOCIBuildPCIOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		env       string
+		nativeEnv string
+		wantPCI   bool
+	}{
+		{name: "default MMIO"},
+		{name: "explicit MMIO", env: "0"},
+		{name: "native setting is scoped", nativeEnv: "1"},
+		{name: "PCI", env: "1", wantPCI: true},
+		{name: "both enabled", env: "1", nativeEnv: "1", wantPCI: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(pciEnv, tc.env)
+			t.Setenv(nativePCIEnv, tc.nativeEnv)
+			spec := apiv1alpha2.SandboxTemplateSpec{
+				Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "512Mi"},
+				Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: "1Gi", Publish: "oci://example.test/template"},
+				Envs:    []corev1.EnvVar{{Name: pciEnv, Value: "1"}},
+			}
+			dir := t.TempDir()
+			args, err := prepareFSBVMBuildArgs(spec, dir, "/vmlinux-6.1", "source", "", dir, "", nil, builderRegistryPolicy{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPCI, slices.Contains(args, "--enable-pci"))
+			i := slices.Index(args, "--boot-args")
+			require.GreaterOrEqual(t, i, 0)
+			require.Greater(t, len(args), i+1)
+			require.Equal(t, !tc.wantPCI, slices.Contains(strings.Fields(args[i+1]), "pci=off"))
+			script := renderGuestInitWithControl(spec, true, "")
+			for _, check := range []string{"/sys/bus/pci/rescan", "/sys/bus/virtio/drivers/virtio_blk", "/sys/bus/pci/drivers/virtio-pci"} {
+				require.Equal(t, tc.wantPCI, strings.Contains(script, check), check)
+			}
+		})
+	}
+}
 
 func TestOCIBuildUsesRemoteSourceWithoutDownloadingSourceLayers(t *testing.T) {
 	for _, test := range []struct {

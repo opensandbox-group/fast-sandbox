@@ -2,6 +2,7 @@ package hostready
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -21,13 +22,21 @@ const DefaultInterval = 5 * time.Minute
 // timeout is relabeled promptly instead of waiting the full DefaultInterval.
 const DefaultFailureRetryInterval = 15 * time.Second
 
+// DefaultVolumeStoreCheckTimeout bounds each volumeStore admission check so a
+// stalled hard-mounted NFS call or .init.lock wait cannot freeze host readiness
+// convergence or leave fast-sandbox.io/volume-store-ready stale.
+const DefaultVolumeStoreCheckTimeout = 15 * time.Second
+
+const reasonVolumeStoreCheckTimedOut = "VolumeStoreCheckTimedOut"
+
 // Settings is the mutable subset of the manager configuration, re-read
 // before every pass (a mounted ConfigMap file can retune the thresholds,
 // the asset source and the cadence without a restart).
 type Settings struct {
-	Check    CheckConfig
-	Assets   *AssetConfig
-	Interval time.Duration
+	Check       CheckConfig
+	Assets      *AssetConfig
+	VolumeStore *VolumeStoreConfig
+	Interval    time.Duration
 }
 
 // ManagerConfig assembles the readiness manager.
@@ -41,6 +50,13 @@ type ManagerConfig struct {
 	// config always produces one (a pass installs before it checks).
 	// Tests may pass nil to keep a pass checks-only.
 	Assets *AssetConfig
+	// VolumeStore enables independent volumeStore mount admission and seed init.
+	VolumeStore *VolumeStoreConfig
+	// VolumeStoreDeps overrides volumeStore observations/backend assembly (tests).
+	VolumeStoreDeps VolumeStoreDeps
+	// VolumeStoreCheckTimeout bounds how long pass waits for a single
+	// volumeStore check (0 = DefaultVolumeStoreCheckTimeout).
+	VolumeStoreCheckTimeout time.Duration
 	// Interval is the recheck cadence (0 = DefaultInterval).
 	Interval time.Duration
 	// FailureRetryInterval is the recheck cadence after a failed pass
@@ -67,13 +83,29 @@ type Manager struct {
 	// current is the settings of the upcoming pass (Run-goroutine only).
 	current Settings
 
-	mu      sync.RWMutex
-	last    *Report
-	checked time.Time
+	mu                sync.RWMutex
+	last              *Report
+	lastVolumeStore   VolumeStoreReport
+	vsWithdrawPending bool
+	vsFlight          *volumeStoreFlight
+	checked           time.Time
+}
+
+type volumeStoreFlight struct {
+	key    string
+	done   chan VolumeStoreReport
+	cancel context.CancelFunc
+}
+
+func volumeStoreConfigKey(cfg VolumeStoreConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%v", cfg.MountPath, cfg.Driver, cfg.DeliveryMode, cfg.StateRoot, cfg.SeedSizes)
 }
 
 // NewManager assembles the readiness manager.
 func NewManager(config ManagerConfig) *Manager {
+	if config.VolumeStoreDeps.NodeName == "" {
+		config.VolumeStoreDeps.NodeName = config.NodeName
+	}
 	manager := &Manager{config: config}
 	manager.current = manager.staticSettings()
 	if config.Client != nil && config.NodeName != "" {
@@ -88,7 +120,12 @@ func (m *Manager) staticSettings() Settings {
 	if interval <= 0 {
 		interval = DefaultInterval
 	}
-	return Settings{Check: m.config.Check, Assets: m.config.Assets, Interval: interval}
+	return Settings{
+		Check:       m.config.Check,
+		Assets:      m.config.Assets,
+		VolumeStore: m.config.VolumeStore,
+		Interval:    interval,
+	}
 }
 
 // reloadSettings refreshes the mutable subset; an error (or a Settings
@@ -163,6 +200,41 @@ func (m *Manager) pass(ctx context.Context) bool {
 			klog.Warningf("host readiness %s: %s", check.Name, check.Detail)
 		}
 	}
+
+	var volumeStoreReport VolumeStoreReport
+	var volumeStoreReady *bool
+	volumeStoreHealthy := true
+	withdrawPending := false
+	if m.current.VolumeStore != nil && m.current.VolumeStore.MountPath != "" {
+		m.mu.Lock()
+		m.vsWithdrawPending = false
+		m.mu.Unlock()
+		vsCfg := *m.current.VolumeStore
+		if vsCfg.StateRoot == "" {
+			vsCfg.StateRoot = m.current.Check.StateRoot
+		}
+		volumeStoreReport = m.runVolumeStoreCheck(ctx, vsCfg)
+		volumeStoreHealthy = volumeStoreReport.Ready
+		readyVal := volumeStoreReport.Ready
+		volumeStoreReady = &readyVal
+		if volumeStoreReport.Ready {
+			klog.InfoS("volume store readiness check passed", "driver", volumeStoreReport.Driver, "mountPath", vsCfg.MountPath)
+		} else {
+			klog.Warningf("volume store readiness check degraded: driver=%s reason=%s message=%s", volumeStoreReport.Driver, volumeStoreReport.Reason, volumeStoreReport.Message)
+		}
+	} else {
+		m.cancelVolumeStoreFlight()
+		m.mu.Lock()
+		needWithdraw := m.reconciler != nil && (m.lastVolumeStore.Configured || m.vsWithdrawPending)
+		m.vsWithdrawPending = needWithdraw
+		m.mu.Unlock()
+		if needWithdraw {
+			readyVal := false
+			volumeStoreReady = &readyVal
+			withdrawPending = true
+		}
+	}
+
 	if m.reconciler != nil {
 		// The CPU tier is a fact of hardware + the installed binary;
 		// resolved every pass so a first-pass asset install is reflected.
@@ -175,12 +247,18 @@ func (m *Manager) pass(ctx context.Context) bool {
 			cpuIdentity = artifacts.CPUIdentityLabel(identity)
 			cpuStepping = artifacts.CPUSteppingLabel(identity)
 		}
-		if err := m.reconciler.Apply(ctx, report, cpuTemplate, cpuIdentity, cpuStepping); err != nil {
-			klog.ErrorS(err, "node readiness convergence failed", "ready", report.Ready, "cpuTemplate", cpuTemplate)
+		if err := m.reconciler.ApplyWithVolumeStore(ctx, report, cpuTemplate, cpuIdentity, cpuStepping, volumeStoreReady); err != nil {
+			klog.ErrorS(err, "node readiness convergence failed", "ready", report.Ready, "volumeStoreReady", volumeStoreReport.Ready, "cpuTemplate", cpuTemplate)
+		} else if withdrawPending {
+			m.mu.Lock()
+			m.vsWithdrawPending = false
+			m.mu.Unlock()
+			withdrawPending = false
 		}
 	}
 	m.mu.Lock()
 	m.last = &report
+	m.lastVolumeStore = volumeStoreReport
 	m.checked = time.Now()
 	m.mu.Unlock()
 	if report.Ready {
@@ -189,7 +267,121 @@ func (m *Manager) pass(ctx context.Context) bool {
 		klog.InfoS("host readiness check failed", "summary", report.Summary)
 	}
 	klog.V(2).InfoS("host readiness detail", "report", report.String())
-	return report.Ready
+	return report.Ready && volumeStoreHealthy && !withdrawPending
+}
+
+// VolumeStoreSnapshot returns the last volume store readiness report.
+func (m *Manager) VolumeStoreSnapshot() VolumeStoreReport {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lastVolumeStore
+}
+
+func (m *Manager) volumeStoreTimeout() time.Duration {
+	if m.config.VolumeStoreCheckTimeout > 0 {
+		return m.config.VolumeStoreCheckTimeout
+	}
+	return DefaultVolumeStoreCheckTimeout
+}
+
+func (m *Manager) cancelVolumeStoreFlight() {
+	m.mu.Lock()
+	flight := m.vsFlight
+	m.mu.Unlock()
+	if flight != nil {
+		flight.cancel()
+	}
+}
+
+func (m *Manager) finishVolumeStoreFlight(flight *volumeStoreFlight) {
+	m.mu.Lock()
+	if m.vsFlight == flight {
+		m.vsFlight = nil
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) checkInFlightVolumeStore(key string) (VolumeStoreReport, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	flight := m.vsFlight
+	if flight == nil {
+		return VolumeStoreReport{}, false
+	}
+	select {
+	case rep := <-flight.done:
+		m.vsFlight = nil
+		if flight.key == key {
+			return rep, true
+		}
+		return VolumeStoreReport{}, false
+	default:
+		return VolumeStoreReport{
+			Configured: true,
+			Ready:      false,
+			Reason:     reasonVolumeStoreCheckTimedOut,
+			Message:    "previous volume store check is still blocked",
+		}, true
+	}
+}
+
+// runVolumeStoreCheck executes CheckVolumeStoreMount under a bounded deadline
+// and single-flight guard. Uninterruptible kernel calls (such as a hung
+// hard-mounted NFS syscall) therefore time out cleanly without leaking
+// goroutines or blocking FirecrackerReady publication.
+func (m *Manager) runVolumeStoreCheck(ctx context.Context, cfg VolumeStoreConfig) VolumeStoreReport {
+	key := volumeStoreConfigKey(cfg)
+	if rep, handled := m.checkInFlightVolumeStore(key); handled {
+		return rep
+	}
+
+	timeout := m.volumeStoreTimeout()
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	flight := &volumeStoreFlight{
+		key:    key,
+		done:   make(chan VolumeStoreReport, 1),
+		cancel: cancel,
+	}
+	m.mu.Lock()
+	if m.vsFlight != nil {
+		m.mu.Unlock()
+		cancel()
+		return VolumeStoreReport{
+			Configured: true,
+			Ready:      false,
+			Reason:     reasonVolumeStoreCheckTimedOut,
+			Message:    "previous volume store check is still blocked",
+		}
+	}
+	m.vsFlight = flight
+	m.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		rep := CheckVolumeStoreMount(checkCtx, cfg, m.config.VolumeStoreDeps)
+		flight.done <- rep
+		m.finishVolumeStoreFlight(flight)
+	}()
+
+	select {
+	case rep := <-flight.done:
+		m.finishVolumeStoreFlight(flight)
+		return rep
+	case <-checkCtx.Done():
+		cancel()
+		select {
+		case rep := <-flight.done:
+			m.finishVolumeStoreFlight(flight)
+			return rep
+		default:
+			return VolumeStoreReport{
+				Configured: true,
+				Ready:      false,
+				Reason:     reasonVolumeStoreCheckTimedOut,
+				Message:    fmt.Sprintf("volume store check timed out after %s: %v", timeout, checkCtx.Err()),
+			}
+		}
+	}
 }
 
 // Snapshot returns the last report and whether one has completed.

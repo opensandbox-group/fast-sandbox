@@ -167,17 +167,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		if created {
 			return
 		}
-		if err := releaseSandbox(context.Background(), ublkd, layout, state); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: rollback of sandbox %s is incomplete; state kept in %s, retry with `delete %s`: %v\n",
-				template.SandboxID, layout.home, template.SandboxID, err)
-			return
-		}
-		if err := removeSandboxDirs(layout); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
-		}
-		if err := pruneSharedSnapfiles(context.Background(), ublkd, false); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: prune shared snapfiles: %v\n", err)
-		}
+		rollbackFailedCreate(ublkd, template.SandboxID, layout, state)
 	}()
 	persist := func() error { return writeState(layout.home, state) }
 
@@ -282,7 +272,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	if _, err := linkRootfsDrive(layout.runtime, rootfsDevPath); err != nil {
 		return err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog, metadata.Machine.PCIEnabled)
 	if err != nil {
 		return err
 	}
@@ -412,12 +402,14 @@ func attachSandboxDevice(ctx context.Context, attach func(context.Context, strin
 	if err := persistBefore(); err != nil {
 		return "", err
 	}
-	devID, devPath, err := attach(ctx, (*record).Config)
+	var stamp ublkdSocketStamp
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &stamp)
+	devID, devPath, err := attach(captureCtx, (*record).Config)
 	if err != nil {
 		(*record).addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return "", err
 	}
-	(*record).DevID, (*record).DevPath = devID, devPath
+	(*record).DevID, (*record).DevPath, (*record).Socket = devID, devPath, stamp.toRecord()
 	return devPath, persistAfter()
 }
 
@@ -528,4 +520,23 @@ func configureRootfsBoot(ctx context.Context, client *firecrackerClient, layout 
 	}
 	success = true
 	return nil
+}
+
+func rollbackFailedCreate(ublkd *ublkdClient, sandboxID string, layout sandboxLayout, state *sandboxState) {
+	rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+	err := releaseSandbox(rollbackCtx, ublkd, layout, state)
+	cancelRollback()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: rollback of sandbox %s is incomplete; state kept in %s, retry with `delete %s`: %v\n",
+			sandboxID, layout.home, sandboxID, err)
+		return
+	}
+	if err := removeSandboxDirs(layout); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+	}
+	pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := pruneSharedSnapfiles(pruneCtx, ublkd, false); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: prune shared snapfiles: %v\n", err)
+	}
+	cancelPrune()
 }

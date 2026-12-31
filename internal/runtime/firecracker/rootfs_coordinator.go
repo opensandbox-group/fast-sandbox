@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fast-sandbox/internal/artifacts"
@@ -20,7 +21,83 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	"fast-sandbox/internal/ublkd"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
+
+var (
+	verifyCaptureProcessIdentity = captureProcessIdentity
+	verifyCaptureNativeIdentity  = captureNativeIdentity
+	resolveCaptureDrivePath      = defaultResolveCaptureDrivePath
+)
+
+func defaultResolveCaptureDrivePath(pid int, drivePath string) string {
+	if filepath.IsAbs(drivePath) {
+		return filepath.Join(fmt.Sprintf("/proc/%d/root", pid), drivePath)
+	}
+	return filepath.Join(fmt.Sprintf("/proc/%d/cwd", pid), drivePath)
+}
+
+type vmConfigDrive struct {
+	DriveID  string `json:"drive_id"`
+	Path     string `json:"path_on_host"`
+	Engine   string `json:"io_engine"`
+	IsRoot   bool   `json:"is_root_device"`
+	ReadOnly bool   `json:"is_read_only"`
+}
+
+func isAllowedCaptureVolumeDrive(d vmConfigDrive, persistedVolumes []volumecontract.PersistedVolumeAttachment) bool {
+	if d.IsRoot || d.Path == "" {
+		return false
+	}
+	cleaned := filepath.Clean(d.Path)
+	if cleaned == d.Path {
+		const prefix = "/" + jailerVolumesDir + "/vol-"
+		const suffix = ".img"
+		if strings.HasPrefix(d.Path, prefix) && strings.HasSuffix(d.Path, suffix) {
+			idx := d.Path[len(prefix) : len(d.Path)-len(suffix)]
+			if isASCIIDigits(idx) && (d.DriveID == "" || d.DriveID == "vol_"+idx) {
+				return true
+			}
+		}
+	}
+	for i, vol := range persistedVolumes {
+		if vol.HostSource != "" && filepath.Clean(vol.HostSource) == cleaned &&
+			(d.DriveID == "" || d.DriveID == volumeDriveID(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func selectRootfsCaptureDrive(drives []vmConfigDrive, persistedVolumes []volumecontract.PersistedVolumeAttachment) (vmConfigDrive, error) {
+	var (
+		rootfs      vmConfigDrive
+		rootfsCount int
+	)
+	for _, drive := range drives {
+		if isAllowedCaptureVolumeDrive(drive, persistedVolumes) {
+			continue
+		}
+		rootfsCount++
+		rootfs = drive
+	}
+	if rootfsCount != 1 || rootfs.ReadOnly {
+		return vmConfigDrive{}, fmt.Errorf("%w: capture requires one writable rootfs drive", errCaptureIdentityMismatch)
+	}
+	return rootfs, nil
+}
 
 func captureFileHash(path string) (string, error) {
 	f, e := os.Open(path)
@@ -73,7 +150,7 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 	if !runtimecontract.SameRuntimeIdentity(current.Config.Identity, l.state.Config.Identity) || current.PID != l.state.PID || current.APIAddress != l.state.APIAddress {
 		return fmt.Errorf("%w: capture runtime ownership changed", errCaptureIdentityMismatch)
 	}
-	identity, err := captureProcessIdentity(ctx, l.resolvedAPIAddress(current), current.PID)
+	identity, err := verifyCaptureProcessIdentity(ctx, l.resolvedAPIAddress(current), current.PID)
 	if err != nil {
 		return err
 	}
@@ -81,24 +158,16 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 		return fmt.Errorf("%w: capture VMM incarnation changed", errCaptureIdentityMismatch)
 	}
 	var config struct {
-		Drives []struct {
-			Path     string `json:"path_on_host"`
-			Engine   string `json:"io_engine"`
-			ReadOnly bool   `json:"is_read_only"`
-		} `json:"drives"`
+		Drives []vmConfigDrive `json:"drives"`
 	}
 	if err = l.client.do(ctx, "GET", "/vm/config", nil, &config); err != nil {
 		return err
 	}
-	if len(config.Drives) != 1 || config.Drives[0].ReadOnly {
-		return fmt.Errorf("%w: capture requires one writable rootfs drive", errCaptureIdentityMismatch)
+	rootDrive, err := selectRootfsCaptureDrive(config.Drives, current.Volumes)
+	if err != nil {
+		return err
 	}
-	path := config.Drives[0].Path
-	if filepath.IsAbs(path) {
-		path = filepath.Join(fmt.Sprintf("/proc/%d/root", current.PID), path)
-	} else {
-		path = filepath.Join(fmt.Sprintf("/proc/%d/cwd", current.PID), path)
-	}
+	path := resolveCaptureDrivePath(current.PID, rootDrive.Path)
 	actual, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -111,7 +180,7 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 		return fmt.Errorf("%w: capture drive is not the owned block device", errCaptureIdentityMismatch)
 	}
 	if r.Backend == captureBackendNative {
-		dev, ino, err := captureNativeIdentity(l.device)
+		dev, ino, err := verifyCaptureNativeIdentity(l.device)
 		if err != nil {
 			return err
 		}
@@ -128,7 +197,7 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 	if !os.SameFile(expected, held) {
 		return fmt.Errorf("%w: capture device ownership changed", errCaptureIdentityMismatch)
 	}
-	engine := config.Drives[0].Engine
+	engine := rootDrive.Engine
 	if engine == "" {
 		engine = "Sync"
 	}
@@ -185,7 +254,7 @@ func captureGuestForVM(ctx context.Context, pid int, m artifacts.VMManifest, c *
 	if err != nil {
 		return guest, empty, err
 	}
-	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: "capabilities"})
+	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
 	if err != nil {
 		return guest, caps, err
 	}
@@ -198,10 +267,15 @@ func captureGuestForVM(ctx context.Context, pid int, m artifacts.VMManifest, c *
 	return guest, caps, nil
 }
 
+var (
+	errGuestControlUnsupported = errors.New("template missing supported guest control")
+	errGuestControlNoVSock     = errors.New("VMM has no vsock device")
+)
+
 // Capture and restart recovery share actual vsock path resolution; the Guest need not be running here.
 func resolveCaptureGuestByPID(ctx context.Context, pid int, gc *artifacts.VMGuestControl, c *Client) (guestcontrol.Client, error) {
 	if gc == nil || gc.Port != 1234 {
-		return guestcontrol.Client{}, errors.New("template missing supported guest control")
+		return guestcontrol.Client{}, errGuestControlUnsupported
 	}
 	var config struct {
 		VSock *struct {
@@ -212,7 +286,7 @@ func resolveCaptureGuestByPID(ctx context.Context, pid int, gc *artifacts.VMGues
 		return guestcontrol.Client{}, err
 	}
 	if config.VSock == nil {
-		return guestcontrol.Client{}, errors.New("VMM has no vsock device")
+		return guestcontrol.Client{}, errGuestControlNoVSock
 	}
 	// Restore may retain a build-time socket name; use the actual VMM configuration rather than guessing a new path.
 	socket := config.VSock.Path
@@ -257,6 +331,7 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 		}
 	}
 	delete(platform, "checkpoint")
+	delete(platform, "pausedVolumes")
 	if err := setSnapshotResourceLimits(platform, limits); err != nil {
 		return nil, err
 	}
@@ -274,7 +349,7 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 		return nil, err
 	}
 	document["platform"] = raw
-	if err := setSnapshotKernelDigest(document, manifest.Kernel.SHA256); err != nil {
+	if err := setSnapshotKernelProvenance(document, manifest.Kernel.SHA256, manifest.Kernel.Cmdline); err != nil {
 		return nil, err
 	}
 	delete(document, "memorySnapshot")
@@ -299,6 +374,7 @@ func writeRootfsCapturedManifest(staging string, raw []byte, manifest artifacts.
 	}
 	manifest.Platform.SnapshotMode = "rootfsOnly"
 	manifest.Platform.Checkpoint = nil
+	manifest.Platform.PausedVolumes = nil
 	manifest.Platform.StateFiles = nil
 	manifest.MemorySnapshot = nil
 	manifest.Files = nil
@@ -406,11 +482,20 @@ func validateCaptureHelper(expected *artifacts.VMGuestControl, actual guestcontr
 }
 
 func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxState, helperVersion string) error {
+	// A mutable source tag may now select a different transport and kernel command line.
+	cmdline := state.bootKernelCmdline()
+	if cmdline == "" && manifest.Machine.PCIEnabled != state.BootPCIEnabled {
+		return errors.New("source PCI setting differs from the running VM and its boot kernel command line is missing")
+	}
 	if state.Config.Desired.RootfsBootDigest != "" {
 		if state.BootMachine == nil {
 			return errors.New("missing actual rootfs boot machine")
 		}
 		manifest.Machine.VCPUCount, manifest.Machine.MemoryMiB = state.BootMachine.VCPUCount, state.BootMachine.MemoryMiB
+	}
+	manifest.Machine.PCIEnabled = state.BootPCIEnabled
+	if cmdline != "" {
+		manifest.Kernel.Cmdline = cmdline
 	}
 	manifest.Kernel.SHA256 = state.BootKernelSHA256
 	manifest.GuestControl.HelperVersion = helperVersion

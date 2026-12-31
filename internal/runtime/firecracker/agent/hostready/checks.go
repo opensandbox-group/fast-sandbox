@@ -44,6 +44,8 @@ type Probes struct {
 	Arch func() string
 	// MemAvailable returns the available memory in bytes.
 	MemAvailable func() (int64, error)
+	// MaxMapCount returns the host vm.max_map_count limit.
+	MaxMapCount func() (int64, error)
 	// ReflinkProbe attempts a FICLONE inside dir and reports whether the
 	// filesystem supports copy-on-write reflinks.
 	ReflinkProbe func(dir string) (bool, error)
@@ -61,6 +63,7 @@ func DefaultProbes() Probes {
 		CPUFlags:      cpuFlags,
 		Arch:          func() string { return runtime.GOARCH },
 		MemAvailable:  memAvailable,
+		MaxMapCount:   maxMapCount,
 		ReflinkProbe:  reflinkProbe,
 		VerifyBinary:  verifyBinary,
 	}
@@ -93,6 +96,10 @@ type CheckConfig struct {
 const (
 	DefaultMinFreeBytes = int64(10) << 30 // 10GiB
 	DefaultMinMemBytes  = int64(2) << 30  // 2GiB
+	// DefaultMinMaxMapCount is the recommended vm.max_map_count floor for
+	// File-backed (MAP_PRIVATE) snapshot restores under FPR or L1 balloon
+	// reclamation, where non-contiguous discards split VMAs via MAP_FIXED.
+	DefaultMinMaxMapCount int64 = 262144
 	// DefaultOCICheckTimeout matches overlaybd-node's default startup recovery
 	// + pool prewarm window (60s recovery timeout + 30s headroom) so a rolling
 	// restart does not strip node scheduling labels while ublkd is recovering.
@@ -134,6 +141,7 @@ func runChecks(parent context.Context, config CheckConfig, probes Probes) Report
 	checkNested(&report, probes)
 	checkDevice(&report, probes, "net-tun", "/dev/net/tun")
 	checkMemory(&report, probes, config)
+	checkMaxMapCount(&report, probes)
 	checkStateRootDirs(&report, config)
 	checkStateRootFS(&report, probes, config)
 	checkAssets(&report, config, probes)
@@ -174,6 +182,9 @@ func withDefaults(probes Probes) Probes {
 	}
 	if probes.MemAvailable == nil {
 		probes.MemAvailable = fallback.MemAvailable
+	}
+	if probes.MaxMapCount == nil {
+		probes.MaxMapCount = fallback.MaxMapCount
 	}
 	if probes.ReflinkProbe == nil {
 		probes.ReflinkProbe = fallback.ReflinkProbe
@@ -284,6 +295,23 @@ func checkMemory(report *Report, probes Probes, config CheckConfig) {
 		return
 	}
 	report.pass("memory-available", detail)
+}
+
+// checkMaxMapCount warns when vm.max_map_count is below the recommended floor
+// for File-backed snapshot restores with balloon/FPR VMA splitting. It stays
+// non-blocking so nodes with the Linux default (65530) remain schedulable while
+// surfacing the tuning recommendation.
+func checkMaxMapCount(report *Report, probes Probes) {
+	limit, err := probes.MaxMapCount()
+	if err != nil {
+		report.warn("vm-max-map-count", "vm.max_map_count unavailable: "+err.Error())
+		return
+	}
+	if limit < DefaultMinMaxMapCount {
+		report.warn("vm-max-map-count", fmt.Sprintf("%d (recommended >= %d for File-backed snapshot restore with balloon/FPR)", limit, DefaultMinMaxMapCount))
+		return
+	}
+	report.pass("vm-max-map-count", fmt.Sprintf("%d (recommended >= %d)", limit, DefaultMinMaxMapCount))
 }
 
 // checkStateRootDirs materializes the StateRoot layout (the storage

@@ -15,20 +15,52 @@ const (
 	UserProcessStartUnknown               UserProcessStartSource = "unknown"
 )
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+type VolumeCacheMode string
+
+const (
+	VolumeCacheModeUnsafe    VolumeCacheMode = "Unsafe"
+	VolumeCacheModeWriteback VolumeCacheMode = "Writeback"
+)
+
+// SandboxVolumeMountSpec maps one directory inside a SandboxVolumeSpec onto a
+// guest path.
+type SandboxVolumeMountSpec struct {
+	MountPath string `json:"mountPath"`
+	SubPath   string `json:"subPath,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+// SandboxVolumeSpec describes one persistent virtio-blk volume attached to a
+// Sandbox on the Fastlet internal wire.
+type SandboxVolumeSpec struct {
+	Name                string                   `json:"name"`
+	ClaimName           string                   `json:"claimName"`
+	FSUUID              string                   `json:"fsUuid,omitempty"`
+	SizeBytes           int64                    `json:"sizeBytes"`
+	ReadOnly            bool                     `json:"readOnly,omitempty"`
+	CreateIfNotExists   bool                     `json:"createIfNotExists,omitempty"`
+	DeleteOnTermination bool                     `json:"deleteOnTermination,omitempty"`
+	CacheMode           VolumeCacheMode          `json:"cacheMode,omitempty"`
+	Mounts              []SandboxVolumeMountSpec `json:"mounts"`
+}
+
 // SandboxDesiredSpec is caller-owned desired state sent to a Fastlet. Runtime
 // identity and fencing are owned exclusively by SandboxIdentity. Resolved
 // resources travel separately and are validated against the immutable Fastlet
 // resource profile before RuntimeSandboxConfig is built.
 type SandboxDesiredSpec struct {
-	RootfsBootDigest    string            `json:"rootfsBootDigest,omitempty"`
-	Image               string            `json:"image"`
-	RuntimeProfileHash  string            `json:"runtimeProfileHash,omitempty"`
-	ResourceProfileHash string            `json:"resourceProfileHash,omitempty"`
-	InfraRevision       string            `json:"infraRevision,omitempty"`
-	Command             []string          `json:"command,omitempty"`
-	Args                []string          `json:"args,omitempty"`
-	Env                 map[string]string `json:"env,omitempty"`
-	WorkingDir          string            `json:"workingDir,omitempty"`
+	RootfsBootDigest    string              `json:"rootfsBootDigest,omitempty"`
+	Image               string              `json:"image"`
+	RuntimeProfileHash  string              `json:"runtimeProfileHash,omitempty"`
+	ResourceProfileHash string              `json:"resourceProfileHash,omitempty"`
+	InfraRevision       string              `json:"infraRevision,omitempty"`
+	Command             []string            `json:"command,omitempty"`
+	Args                []string            `json:"args,omitempty"`
+	Env                 map[string]string   `json:"env,omitempty"`
+	WorkingDir          string              `json:"workingDir,omitempty"`
+	Volumes             []SandboxVolumeSpec `json:"volumes,omitempty"`
 	// Restore, when set, materializes this runtime from a checkpoint
 	// artifact set (SnapshotKindCheckpoint) instead of booting Image from
 	// scratch: the driver delivers and validates the set, loads vmstate and
@@ -48,6 +80,13 @@ func (s SandboxDesiredSpec) DeepCopy() SandboxDesiredSpec {
 		copied.Env = make(map[string]string, len(s.Env))
 		for key, value := range s.Env {
 			copied.Env[key] = value
+		}
+	}
+	if s.Volumes != nil {
+		copied.Volumes = make([]SandboxVolumeSpec, len(s.Volumes))
+		for i, volume := range s.Volumes {
+			volume.Mounts = append([]SandboxVolumeMountSpec(nil), volume.Mounts...)
+			copied.Volumes[i] = volume
 		}
 	}
 	if s.Restore != nil {
@@ -95,11 +134,10 @@ type RestoreSpec struct {
 // configuration. The two authorities remain explicitly nested so runtime
 // implementations cannot silently merge or overwrite duplicate fields.
 type RuntimeSandboxConfig struct {
-	Identity          SandboxIdentity      `json:"identity"`
-	ActionsAPIVersion string               `json:"actionsApiVersion,omitempty"`
-	Desired           SandboxDesiredSpec   `json:"desired"`
-	Limits            SandboxRuntimeLimits `json:"limits"`
-	CPURequest        string               `json:"cpuRequest,omitempty"` // Validated commitment used for host CPU weight.
+	Identity   SandboxIdentity      `json:"identity"`
+	Desired    SandboxDesiredSpec   `json:"desired"`
+	Limits     SandboxRuntimeLimits `json:"limits"`
+	CPURequest string               `json:"cpuRequest,omitempty"` // Validated commitment used for host CPU weight.
 }
 
 // UnmarshalJSON keeps durable runtime state written before desired state and
@@ -114,12 +152,11 @@ func (c *RuntimeSandboxConfig) UnmarshalJSON(data []byte) error {
 		PIDs   int64  `json:"pids,omitempty"`
 	}
 	var wire struct {
-		Identity          SandboxIdentity           `json:"identity"`
-		ActionsAPIVersion string                    `json:"actionsApiVersion,omitempty"`
-		Desired           *SandboxDesiredSpec       `json:"desired"`
-		Limits            *SandboxRuntimeLimits     `json:"limits"`
-		CPURequest        string                    `json:"cpuRequest,omitempty"`
-		Spec              *legacyRuntimeSandboxSpec `json:"spec"`
+		Identity   SandboxIdentity           `json:"identity"`
+		Desired    *SandboxDesiredSpec       `json:"desired"`
+		Limits     *SandboxRuntimeLimits     `json:"limits"`
+		CPURequest string                    `json:"cpuRequest,omitempty"`
+		Spec       *legacyRuntimeSandboxSpec `json:"spec"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -127,7 +164,7 @@ func (c *RuntimeSandboxConfig) UnmarshalJSON(data []byte) error {
 	if wire.Desired != nil && wire.Spec != nil {
 		return errors.New("runtime Sandbox config cannot contain both desired and legacy spec")
 	}
-	*c = RuntimeSandboxConfig{Identity: wire.Identity, ActionsAPIVersion: wire.ActionsAPIVersion, CPURequest: wire.CPURequest}
+	*c = RuntimeSandboxConfig{Identity: wire.Identity, CPURequest: wire.CPURequest}
 	if wire.Spec != nil {
 		c.Desired = wire.Spec.SandboxDesiredSpec
 		c.Limits = SandboxRuntimeLimits{CPU: wire.Spec.CPU, Memory: wire.Spec.Memory, PIDs: wire.Spec.PIDs}
@@ -145,8 +182,9 @@ func (c *RuntimeSandboxConfig) UnmarshalJSON(data []byte) error {
 // EnsureSandboxInput represents one idempotent Ensure call. RequestID
 // correlates the invocation but is not part of the stable runtime identity.
 type EnsureSandboxInput struct {
-	RequestID string               `json:"requestId,omitempty"`
-	Sandbox   RuntimeSandboxConfig `json:"sandbox"`
+	RequestID               string               `json:"requestId,omitempty"`
+	Sandbox                 RuntimeSandboxConfig `json:"sandbox"`
+	ExpectEntrypointRestart bool                 `json:"expectEntrypointRestart,omitempty"`
 }
 
 // NetworkAllocation is produced by a runtime driver after admission. It is
@@ -195,6 +233,12 @@ const (
 type RuntimeObservation struct {
 	State   RuntimeState `json:"state"`
 	Message string       `json:"message,omitempty"`
+	// CheckpointPreserved is true when a checkpoint resume failed strictly
+	// before guest vCPUs thawed and local/volume state rolled back cleanly
+	// (e.g. cold-resume pre-launch VAULT_IMPORT failure), allowing the control
+	// plane to return the Sandbox to Paused/Publishing with its checkpoint
+	// intact for retry.
+	CheckpointPreserved bool `json:"checkpointPreserved,omitempty"`
 }
 
 type DataPlaneObservation struct {
@@ -270,6 +314,17 @@ type FastletStatus struct {
 	// dispatch on them: an old Fastlet reports none and must never receive
 	// a request whose semantics depend on a capability it silently ignores.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// NodeRuntimeUnavailable reports that node-level runtime daemons (such as
+	// firecracker-runtime's agent/ublkd) are draining or restarting. Unlike
+	// RuntimeReady=false, existing VM operations and LocalOnly resumes remain
+	// allowed while new unpinned creates are fenced away from this node.
+	NodeRuntimeUnavailable bool   `json:"nodeRuntimeUnavailable,omitempty"`
+	NodeRuntimeReason      string `json:"nodeRuntimeReason,omitempty"`
+	// VolumeState and VolumeReason surface the independently probed readiness
+	// of the optional shared-filesystem VolumeDriver backend without gating
+	// RuntimeReady for non-volume sandboxes.
+	VolumeState  string `json:"volumeState,omitempty"`
+	VolumeReason string `json:"volumeReason,omitempty"`
 }
 
 // CapabilityRootfsOnlySnapshots marks a Fastlet whose runtime driver
@@ -290,10 +345,35 @@ const CapabilityRootfsBootCreate = "rootfsBootCreate"
 // hard-affinity consumers can use Publishing artifacts on the same node.
 const CapabilityPublishingLocalConsume = "publishingLocalConsume"
 
+// CapabilityVolumes marks a Fastlet whose runtime backend has a healthy
+// VolumeDriver assembled and can attach persistent virtio-blk volumes.
+const CapabilityVolumes = "volumes"
+
+// CapabilityVolumeReconcile marks a Fastlet wired to a shared volumeStore and
+// node-local NodeJanitor control socket that can forward fenced volume orphan
+// reclamation requests for unassigned deleting Sandboxes.
+const CapabilityVolumeReconcile = "volumeReconcile"
+
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
+
+// ReconcileVolumePath forwards a single-claim volume orphan reconciliation
+// request from the singleton control-plane SandboxReconciler to node-local
+// NodeJanitor over /run/fast-sandbox/janitor/control.sock.
+const ReconcileVolumePath = "/api/v2/fastlet/volumes/reconcile"
 
 // HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
 const HeartbeatPath = "/api/v2/fastlet/heartbeat"
+
+type ReconcileVolumeRequest struct {
+	Namespace          string `json:"namespace"`
+	ClaimName          string `json:"claimName"`
+	ExpectedSandboxUID string `json:"expectedSandboxUID,omitempty"`
+}
+
+type ReconcileVolumeResponse struct {
+	Reconciled bool          `json:"reconciled"`
+	Error      *FastletError `json:"error,omitempty"`
+}
 
 type WarmImageState struct {
 	Image   string `json:"image"`
@@ -328,6 +408,9 @@ const (
 	// ErrorSnapshotUnsupported reports that the Fastlet's runtime driver
 	// does not implement snapshots.
 	ErrorSnapshotUnsupported FastletErrorCode = "SnapshotUnsupported"
+	// ErrorVolumeReconcileUnsupported reports that the Fastlet is not configured
+	// with a volumeStore + NodeJanitor control socket for volume reclamation.
+	ErrorVolumeReconcileUnsupported FastletErrorCode = "VolumeReconcileUnsupported"
 	// ErrorAuthRejected reports that the control authentication middleware
 	// rejected the request before admission: the bearer token is missing,
 	// malformed, or invalid (HTTP 401).
@@ -343,6 +426,13 @@ const (
 	// ErrorLocalArtifactUnavailable reports that a LocalOnly create could not
 	// find the required manifest or layer blob in the Fastlet's local cache.
 	ErrorLocalArtifactUnavailable FastletErrorCode = "LocalArtifactUnavailable"
+	// ErrorVolumeInUse reports an RWO/ROX claim conflict or unrecovered RWO crash fence.
+	ErrorVolumeInUse FastletErrorCode = "VolumeInUse"
+	// ErrorVolumeCapacityMismatch reports a requested volume capacity exceeding
+	// an existing claim's persisted sizeBytes.
+	ErrorVolumeCapacityMismatch FastletErrorCode = "VolumeCapacityMismatch"
+	// ErrorVolumeNotFound reports a missing claim when createIfNotExists is false.
+	ErrorVolumeNotFound FastletErrorCode = "VolumeNotFound"
 )
 
 type FastletError struct {
@@ -407,11 +497,12 @@ const (
 	AdmissionReasonHostMemoryPressure         AdmissionReason = "HOST_MEMORY_PRESSURE"
 	// AdmissionReasonNodeMemoryPressure is accepted from older Fastlets during
 	// rolling upgrades. New observations use AdmissionReasonHostMemoryPressure.
-	AdmissionReasonNodeMemoryPressure  AdmissionReason = "NODE_MEMORY_PRESSURE"
-	AdmissionReasonTelemetryStale      AdmissionReason = "TELEMETRY_STALE"
-	AdmissionReasonTelemetryMissing    AdmissionReason = "TELEMETRY_MISSING"
-	AdmissionReasonRecoveryIncomplete  AdmissionReason = "RECOVERY_INCOMPLETE"
-	AdmissionReasonUnsupportedProtocol AdmissionReason = "UNSUPPORTED_PROTOCOL"
+	AdmissionReasonNodeMemoryPressure     AdmissionReason = "NODE_MEMORY_PRESSURE"
+	AdmissionReasonTelemetryStale         AdmissionReason = "TELEMETRY_STALE"
+	AdmissionReasonTelemetryMissing       AdmissionReason = "TELEMETRY_MISSING"
+	AdmissionReasonRecoveryIncomplete     AdmissionReason = "RECOVERY_INCOMPLETE"
+	AdmissionReasonUnsupportedProtocol    AdmissionReason = "UNSUPPORTED_PROTOCOL"
+	AdmissionReasonNodeRuntimeUnavailable AdmissionReason = "NODE_RUNTIME_UNAVAILABLE"
 )
 
 type ResourceAdmissionStatus struct {
@@ -425,13 +516,14 @@ type ResourceAdmissionStatus struct {
 }
 
 type CreateSandboxRequest struct {
-	RequestID      string                    `json:"requestId,omitempty"`
-	Identity       SandboxIdentity           `json:"identity"`
-	Sandbox        SandboxDesiredSpec        `json:"sandbox"`
-	Resources      *ResolvedSandboxResources `json:"resources,omitempty"`
-	SpecGeneration int64                     `json:"specGeneration,omitempty"`
-	ActionBindings []ActionBindingInput      `json:"actionBindings,omitempty"`
-	Completion     CreateCompletion          `json:"completion,omitempty"`
+	RequestID               string                    `json:"requestId,omitempty"`
+	Identity                SandboxIdentity           `json:"identity"`
+	Sandbox                 SandboxDesiredSpec        `json:"sandbox"`
+	Resources               *ResolvedSandboxResources `json:"resources,omitempty"`
+	SpecGeneration          int64                     `json:"specGeneration,omitempty"`
+	ActionBindings          []ActionBindingInput      `json:"actionBindings,omitempty"`
+	Completion              CreateCompletion          `json:"completion,omitempty"`
+	ExpectEntrypointRestart bool                      `json:"expectEntrypointRestart,omitempty"`
 }
 
 type CreateCompletion string
@@ -507,6 +599,10 @@ type DeleteSandboxRequest struct {
 	// completes asynchronously in the background. Older Fastlets ignore this
 	// field and return RuntimeReleased=false, falling back to RuntimeGone polling.
 	ReleasePaused bool `json:"releasePaused,omitempty"`
+	// WaitMillis asks Fastlet to await asynchronous runtime teardown for up to
+	// the specified bounded duration (in milliseconds) before returning,
+	// setting RuntimeReleased=true when teardown finishes cleanly within budget.
+	WaitMillis int64 `json:"waitMillis,omitempty"`
 }
 
 type DeleteSandboxResponse struct {
@@ -597,6 +693,10 @@ type RuntimeDiagnostics struct {
 	State              string `json:"state"`
 	Reason             string `json:"reason,omitempty"`
 	Message            string `json:"message,omitempty"`
+	VolumeDriver       string `json:"volumeDriver,omitempty"`
+	VolumeState        string `json:"volumeState,omitempty"`
+	VolumeReason       string `json:"volumeReason,omitempty"`
+	VolumeMessage      string `json:"volumeMessage,omitempty"`
 }
 
 // SandboxDiagnosticEvent is a bounded Fastlet-side lifecycle record. It is
@@ -715,6 +815,9 @@ type SnapshotSpec struct {
 	// artifact-store index key. OCI templates use SnapshotID instead and need
 	// no name index. Must be empty for Checkpoint.
 	TemplateName string `json:"templateName,omitempty"`
+	// Optimize requests best-effort pre-pause checkpoint optimization (e.g.
+	// guest page-cache reclamation + FPR wait) for Full Checkpoint snapshots.
+	Optimize bool `json:"optimize,omitempty"`
 }
 
 // SnapshotStatus is the Fastlet observation of one snapshot task. Reason
@@ -766,13 +869,14 @@ type InspectSnapshotResponse struct {
 }
 
 // DeleteSnapshotRequest discards the node-local artifacts of a terminal
-// snapshot task, or cancels the background upload of a Publishing Checkpoint
-// task when CancelPublishing is true. Creating tasks and Template uploads
-// are still rejected with ErrorInProgress.
+// snapshot task, or cancels the background upload of a Publishing task
+// (Checkpoint or Template) when CancelPublishing is true. Creating tasks are
+// still rejected with ErrorInProgress.
 type DeleteSnapshotRequest struct {
 	Identity SnapshotIdentity `json:"identity"`
 	// CancelPublishing requests best-effort cancellation of a Publishing
-	// SnapshotKindCheckpoint upload once its resume has succeeded.
+	// background upload (for example, once a Checkpoint resume succeeds or
+	// when a consumer-free OCI SandboxSnapshot is deleted).
 	CancelPublishing bool `json:"cancelPublishing,omitempty"`
 }
 

@@ -76,6 +76,7 @@ type FastletInfo struct {
 	Capabilities           []string
 	PodReady               bool
 	RuntimeReady           bool
+	NodeRuntimeUnavailable bool
 	DrainRequested         bool
 	Draining               bool
 	AwaitingSurgeAdmission bool
@@ -101,6 +102,25 @@ type FastletInfo struct {
 	LastHeartbeat     time.Time
 	PodObservedAt     time.Time
 	RejectedUntil     time.Time
+}
+
+// HeartbeatTarget identifies a Fastlet Pod and its last accepted cache cursor.
+type HeartbeatTarget struct {
+	ID      FastletID
+	PodUID  string
+	PodName string
+	PodIP   string
+	Cache   fastletapi.CacheCursor
+}
+
+func (i *FastletInfo) HeartbeatTarget() HeartbeatTarget {
+	return HeartbeatTarget{
+		ID:      i.ID,
+		PodUID:  i.PodUID,
+		PodName: i.PodName,
+		PodIP:   i.PodIP,
+		Cache:   fastletapi.CacheCursor{Epoch: i.CacheEpoch, Revision: i.CacheRevision},
+	}
 }
 
 func (i FastletInfo) Used() int {
@@ -225,18 +245,63 @@ type rankedFastlet struct {
 	stableOrder uint64
 }
 
+const (
+	// defaultNodeRuntimeFeedbackTTL fences every Fastlet for the same runtime
+	// on a rolling node after one Fastlet reports AdmissionReasonNodeRuntimeUnavailable.
+	// 30s bridges the default 20s (+/-20%, up to 24s) periodic heartbeat interval
+	// without an unfenced gap, while fresh healthy heartbeats clear the fence early
+	// once recovery settles past nodeRuntimeClearGrace.
+	defaultNodeRuntimeFeedbackTTL = 30 * time.Second
+	nodeRuntimeClearGrace         = 2 * time.Second
+)
+
+type nodeRuntimeKey struct {
+	nodeName    string
+	runtimeName apiv1alpha2.RuntimeName
+}
+
+type nodeRuntimeFence struct {
+	blockedAt    time.Time
+	blockedUntil time.Time
+}
+
 type InMemoryRegistry struct {
-	mu         sync.RWMutex
-	fastlets   map[FastletID]*fastletSlot
-	staleAfter atomic.Int64
-	clock      func() time.Time
-	serverSeed string
+	mu                 sync.RWMutex
+	fastlets           map[FastletID]*fastletSlot
+	fastletsByNode     map[string]map[*fastletSlot]struct{}
+	nodeRuntimeBlocked map[nodeRuntimeKey]nodeRuntimeFence
+	nodeRuntimeFenceCh chan struct{}
+	staleAfter         atomic.Int64
+	clock              func() time.Time
+	serverSeed         string
 }
 
 func NewInMemoryRegistry() *InMemoryRegistry {
-	registry := &InMemoryRegistry{fastlets: make(map[FastletID]*fastletSlot), clock: time.Now}
+	registry := &InMemoryRegistry{
+		fastlets:           make(map[FastletID]*fastletSlot),
+		fastletsByNode:     make(map[string]map[*fastletSlot]struct{}),
+		nodeRuntimeBlocked: make(map[nodeRuntimeKey]nodeRuntimeFence),
+		nodeRuntimeFenceCh: make(chan struct{}, 1),
+		clock:              time.Now,
+	}
 	registry.staleAfter.Store(int64(DefaultObservationStaleAfter))
 	return registry
+}
+
+// NodeRuntimeFenceNotify returns a signal channel pulsed whenever a node-level
+// runtime fence is recorded or a heartbeat reports NodeRuntimeUnavailable=true.
+func (r *InMemoryRegistry) NodeRuntimeFenceNotify() <-chan struct{} {
+	return r.nodeRuntimeFenceCh
+}
+
+func (r *InMemoryRegistry) signalNodeRuntimeFence() {
+	if r.nodeRuntimeFenceCh == nil {
+		return
+	}
+	select {
+	case r.nodeRuntimeFenceCh <- struct{}{}:
+	default:
+	}
 }
 
 func (r *InMemoryRegistry) SetStaleAfter(duration time.Duration) { r.staleAfter.Store(int64(duration)) }
@@ -304,10 +369,22 @@ func (r *InMemoryRegistry) UpsertPod(info FastletInfo) {
 		slot = &fastletSlot{}
 		r.fastlets[info.ID] = slot
 	}
-	r.mu.Unlock()
-
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
+	if oldNode := slot.info.NodeName; oldNode != info.NodeName {
+		r.removeNodeSlotLocked(oldNode, slot)
+		if info.NodeName != "" {
+			nodeSlots := r.fastletsByNode[info.NodeName]
+			if nodeSlots == nil {
+				nodeSlots = make(map[*fastletSlot]struct{})
+				r.fastletsByNode[info.NodeName] = nodeSlots
+			}
+			nodeSlots[slot] = struct{}{}
+		}
+	}
+	// Keep the slot locked until its Pod state matches the published node membership.
+	r.mu.Unlock()
+
 	if slot.info.PodUID != "" && slot.info.PodUID == info.PodUID {
 		preserveHeartbeat(&info, slot.info)
 	}
@@ -319,6 +396,7 @@ func (r *InMemoryRegistry) UpsertPod(info FastletInfo) {
 
 func preserveHeartbeat(target *FastletInfo, previous FastletInfo) {
 	target.RuntimeReady = previous.RuntimeReady
+	target.NodeRuntimeUnavailable = previous.NodeRuntimeUnavailable
 	target.InfraReady = previous.InfraReady
 	target.Draining = target.DrainRequested || previous.Draining
 	target.Admission = previous.Admission
@@ -351,11 +429,12 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 		return ErrFastletNotFound
 	}
 	slot.mu.Lock()
-	defer slot.mu.Unlock()
 	if slot.info.PodUID == "" || slot.info.PodUID != expectedPodUID || heartbeat.FastletPodUID != expectedPodUID {
+		slot.mu.Unlock()
 		return ErrStalePodIdentity
 	}
 	if heartbeat.Cache.Epoch == slot.info.CacheEpoch && heartbeat.Sequence <= slot.info.HeartbeatSequence {
+		slot.mu.Unlock()
 		return ErrStaleHeartbeat
 	}
 	if (slot.info.RuntimeProfileHash != "" && heartbeat.RuntimeProfileHash != slot.info.RuntimeProfileHash) ||
@@ -363,10 +442,12 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 		(slot.info.InfraRevision != "" && heartbeat.InfraRevision != slot.info.InfraRevision) {
 		slot.info.RuntimeReady = false
 		slot.info.LastHeartbeat = observedAt
+		slot.mu.Unlock()
 		return ErrProfileMismatch
 	}
 
 	slot.info.RuntimeReady = heartbeat.RuntimeReady
+	slot.info.NodeRuntimeUnavailable = heartbeat.NodeRuntimeUnavailable
 	slot.info.InfraReady = heartbeat.InfraReady
 	slot.info.Draining = slot.info.DrainRequested || heartbeat.Draining
 	slot.info.PreparedArtifacts = append([]string(nil), heartbeat.PreparedArtifacts...)
@@ -407,6 +488,17 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 	if resourceRejectionCleared(slot.info) {
 		slot.info.RejectedUntil = time.Time{}
 	}
+	nodeName := slot.info.NodeName
+	runtimeName := slot.info.RuntimeName
+	slot.mu.Unlock()
+
+	if nodeName != "" {
+		if heartbeat.NodeRuntimeUnavailable {
+			r.signalNodeRuntimeFence()
+		} else {
+			r.maybeClearNodeRuntimeFence(nodeRuntimeKey{nodeName: nodeName, runtimeName: runtimeName}, observedAt)
+		}
+	}
 	return nil
 }
 
@@ -446,10 +538,12 @@ func (r *InMemoryRegistry) RecordFeedback(id FastletID, feedback LocalFeedback) 
 		feedback.RetryAfter = 5 * time.Second
 	}
 	slot.mu.Lock()
-	defer slot.mu.Unlock()
 	if feedback.PodUID != "" && slot.info.PodUID != feedback.PodUID {
+		slot.mu.Unlock()
 		return
 	}
+	nodeName := slot.info.NodeName
+	runtimeName := slot.info.RuntimeName
 	admissionAccepted := feedback.Admission == nil || feedback.Admission.Resources == nil
 	if feedback.Admission != nil && feedback.Admission.Resources != nil {
 		admissionAccepted = applyFeedbackAdmission(&slot.info, *feedback.Admission, feedback)
@@ -467,17 +561,76 @@ func (r *InMemoryRegistry) RecordFeedback(id FastletID, feedback LocalFeedback) 
 			slot.info.SandboxStatuses[status.SandboxID] = status
 		}
 	}
-	if !admissionAccepted {
-		return
+	isNodeRuntimeRejection := feedback.Code == fastletapi.ErrorRuntimeUnavailable &&
+		feedback.Reason == fastletapi.AdmissionReasonNodeRuntimeUnavailable
+	if admissionAccepted {
+		applyFeedbackRejectionLocked(&slot.info, feedback, isNodeRuntimeRejection)
 	}
+	slot.mu.Unlock()
+
+	if nodeName != "" && isNodeRuntimeRejection {
+		ttl := max(defaultNodeRuntimeFeedbackTTL, feedback.RetryAfter)
+		r.recordNodeRuntimeFence(nodeRuntimeKey{nodeName: nodeName, runtimeName: runtimeName}, feedback.ObservedAt, feedback.ObservedAt.Add(ttl))
+	}
+}
+
+func applyFeedbackRejectionLocked(info *FastletInfo, feedback LocalFeedback, isNodeRuntimeRejection bool) {
 	switch feedback.Code {
 	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorRuntimeUnavailable, fastletapi.ErrorNetworkUnavailable, fastletapi.ErrorInfraUnavailable:
-		slot.info.RejectedUntil = feedback.ObservedAt.Add(feedback.RetryAfter)
+		// Node-level runtime unavailability is tracked in nodeRuntimeBlocked
+		// so unpinned traffic avoids the whole node while AffinityRequired
+		// (LocalOnly) traffic is not blocked by per-Fastlet RejectedUntil.
+		if !isNodeRuntimeRejection || info.NodeName == "" {
+			info.RejectedUntil = feedback.ObservedAt.Add(feedback.RetryAfter)
+		}
 	default:
-		if resourceRejectionCleared(slot.info) {
-			slot.info.RejectedUntil = time.Time{}
+		if resourceRejectionCleared(*info) {
+			info.RejectedUntil = time.Time{}
 		}
 	}
+}
+
+func (r *InMemoryRegistry) recordNodeRuntimeFence(key nodeRuntimeKey, observedAt, blockedUntil time.Time) {
+	r.mu.Lock()
+	if r.nodeRuntimeBlocked == nil {
+		r.nodeRuntimeBlocked = make(map[nodeRuntimeKey]nodeRuntimeFence)
+	}
+	current := r.nodeRuntimeBlocked[key]
+	if observedAt.After(current.blockedAt) {
+		current.blockedAt = observedAt
+	}
+	if blockedUntil.After(current.blockedUntil) {
+		current.blockedUntil = blockedUntil
+	}
+	r.nodeRuntimeBlocked[key] = current
+	r.mu.Unlock()
+	r.signalNodeRuntimeFence()
+}
+
+func (r *InMemoryRegistry) maybeClearNodeRuntimeFence(key nodeRuntimeKey, observedAt time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fence, exists := r.nodeRuntimeBlocked[key]
+	if !exists {
+		return
+	}
+	// Require a brief settle grace so an in-flight pre-drain heartbeat from a
+	// sibling Fastlet cannot prematurely clear a freshly recorded node fence.
+	if observedAt.Before(fence.blockedAt.Add(nodeRuntimeClearGrace)) {
+		return
+	}
+	staleAfter := time.Duration(r.staleAfter.Load())
+	for _, slot := range r.fastlets {
+		slot.mu.RLock()
+		stillUnavailable := slot.info.NodeName == key.nodeName &&
+			slot.info.RuntimeName == key.runtimeName &&
+			HasFreshNodeRuntimeUnavailable(slot.info, observedAt, staleAfter)
+		slot.mu.RUnlock()
+		if stillUnavailable {
+			return
+		}
+	}
+	delete(r.nodeRuntimeBlocked, key)
 }
 
 func applyFeedbackAdmission(info *FastletInfo, incoming fastletapi.AdmissionStatus, feedback LocalFeedback) bool {
@@ -668,8 +821,9 @@ func requiredAffinityCapacityRejection(info FastletInfo, request CandidateReques
 
 func (r *InMemoryRegistry) hasFreshHostMemoryPressureOnNode(nodeName string, now time.Time, staleAfter time.Duration) bool {
 	r.mu.RLock()
-	slots := make([]*fastletSlot, 0, len(r.fastlets))
-	for _, slot := range r.fastlets {
+	nodeSlots := r.fastletsByNode[nodeName]
+	slots := make([]*fastletSlot, 0, len(nodeSlots))
+	for slot := range nodeSlots {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
@@ -693,14 +847,18 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	r.mu.RUnlock()
 
 	heartbeats := heartbeatAgeSummary{}
-	blockedNodes := resourceBlockedNodes(slots, request.Now, staleAfter)
+	var blockedNodes map[string]struct{}
+	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
+		blockedNodes = resourceBlockedNodes(slots, request.Now, staleAfter)
+	}
+	runtimeBlocked := r.runtimeBlockedNodes(slots, request.Now, staleAfter)
 	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
 	ranked := make([]rankedFastlet, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
 		info := slot.info
 		heartbeats.observe(info.LastHeartbeat, request.Now, staleAfter)
-		if !hardFilter(info, request, staleAfter, blockedNodes) {
+		if !hardFilter(info, request, staleAfter, blockedNodes, runtimeBlocked) {
 			slot.mu.RUnlock()
 			continue
 		}
@@ -768,7 +926,7 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	return selected
 }
 
-func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}) bool {
+func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Duration, blockedNodes map[string]struct{}, runtimeBlockedNodes map[nodeRuntimeKey]struct{}) bool {
 	if request.RequiredCapability != "" && !info.SupportsCapability(request.RequiredCapability) {
 		return false
 	}
@@ -778,8 +936,13 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
 		return false
 	}
-	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {
+	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || info.NodeRuntimeUnavailable || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {
 		return false
+	}
+	if info.NodeName != "" {
+		if _, blocked := runtimeBlockedNodes[nodeRuntimeKey{nodeName: info.NodeName, runtimeName: info.RuntimeName}]; blocked {
+			return false
+		}
 	}
 	if request.Now.Sub(info.LastHeartbeat) > staleAfter || request.Now.Before(info.RejectedUntil) {
 		return false
@@ -813,14 +976,83 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 	return true
 }
 
-func resourceBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.Duration) map[string]struct{} {
-	infos := make([]FastletInfo, 0, len(slots))
+// HasFreshNodeRuntimeUnavailable reports whether a fresh heartbeat indicates
+// that node-level runtime daemons are draining or restarting on info.NodeName.
+func HasFreshNodeRuntimeUnavailable(info FastletInfo, now time.Time, staleAfter time.Duration) bool {
+	return info.NodeName != "" && info.NodeRuntimeUnavailable &&
+		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter
+}
+
+// FencedNodeRuntimeFastlets returns ready Fastlets with a PodIP whose
+// (NodeName, RuntimeName) currently has an active node-runtime fence or a fresh
+// NodeRuntimeUnavailable heartbeat. fastletcontrol.Loop uses this to run fast
+// recovery probes only against fenced nodes so DaemonSet wave handoffs do not
+// overlap stale fences.
+func (r *InMemoryRegistry) FencedNodeRuntimeFastlets(now time.Time) []FastletInfo {
+	if now.IsZero() {
+		now = r.clock()
+	}
+	staleAfter := time.Duration(r.staleAfter.Load())
+	r.mu.RLock()
+	slots := make([]*fastletSlot, 0, len(r.fastlets))
+	for _, slot := range r.fastlets {
+		slots = append(slots, slot)
+	}
+	r.mu.RUnlock()
+
+	blocked := r.runtimeBlockedNodes(slots, now, staleAfter)
+	if len(blocked) == 0 {
+		return nil
+	}
+	var targets []FastletInfo
 	for _, slot := range slots {
 		slot.mu.RLock()
-		infos = append(infos, slot.info)
+		info := slot.info
+		if info.PodReady && info.PodIP != "" && info.NodeName != "" {
+			if _, fenced := blocked[nodeRuntimeKey{nodeName: info.NodeName, runtimeName: info.RuntimeName}]; fenced {
+				targets = append(targets, cloneInfo(info))
+			}
+		}
 		slot.mu.RUnlock()
 	}
-	return FreshHostMemoryPressureNodes(infos, now, staleAfter)
+	return targets
+}
+
+func (r *InMemoryRegistry) runtimeBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.Duration) map[nodeRuntimeKey]struct{} {
+	var blocked map[nodeRuntimeKey]struct{}
+	r.mu.RLock()
+	for key, fence := range r.nodeRuntimeBlocked {
+		if now.Before(fence.blockedUntil) {
+			if blocked == nil {
+				blocked = make(map[nodeRuntimeKey]struct{})
+			}
+			blocked[key] = struct{}{}
+		}
+	}
+	r.mu.RUnlock()
+	for _, slot := range slots {
+		slot.mu.RLock()
+		if HasFreshNodeRuntimeUnavailable(slot.info, now, staleAfter) {
+			if blocked == nil {
+				blocked = make(map[nodeRuntimeKey]struct{})
+			}
+			blocked[nodeRuntimeKey{nodeName: slot.info.NodeName, runtimeName: slot.info.RuntimeName}] = struct{}{}
+		}
+		slot.mu.RUnlock()
+	}
+	return blocked
+}
+
+func resourceBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.Duration) map[string]struct{} {
+	blocked := make(map[string]struct{})
+	for _, slot := range slots {
+		slot.mu.RLock()
+		if HasFreshHostMemoryPressure(slot.info, now, staleAfter) {
+			blocked[slot.info.NodeName] = struct{}{}
+		}
+		slot.mu.RUnlock()
+	}
+	return blocked
 }
 
 // FreshHostMemoryPressureNodes returns the host-wide pressure fence reported by
@@ -941,13 +1173,30 @@ func stableOrder(key string, id FastletID) uint64 {
 	return hash.Sum64()
 }
 
-func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+func (r *InMemoryRegistry) fastletSlots() []*fastletSlot {
 	r.mu.RLock()
 	slots := make([]*fastletSlot, 0, len(r.fastlets))
 	for _, slot := range r.fastlets {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
+	return slots
+}
+
+// HeartbeatTargets snapshots the probe fields together under each slot's read lock.
+func (r *InMemoryRegistry) HeartbeatTargets() []HeartbeatTarget {
+	slots := r.fastletSlots()
+	result := make([]HeartbeatTarget, 0, len(slots))
+	for _, slot := range slots {
+		slot.mu.RLock()
+		result = append(result, slot.info.HeartbeatTarget())
+		slot.mu.RUnlock()
+	}
+	return result
+}
+
+func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+	slots := r.fastletSlots()
 	result := make([]FastletInfo, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
@@ -978,10 +1227,18 @@ func (r *InMemoryRegistry) RemoveIfPodUID(id FastletID, podUID string) {
 		return
 	}
 	slot.mu.RLock()
-	matches := slot.info.PodUID == podUID
-	slot.mu.RUnlock()
-	if matches {
+	defer slot.mu.RUnlock()
+	if slot.info.PodUID == podUID {
 		delete(r.fastlets, id)
+		r.removeNodeSlotLocked(slot.info.NodeName, slot)
+	}
+}
+
+func (r *InMemoryRegistry) removeNodeSlotLocked(nodeName string, slot *fastletSlot) {
+	nodeSlots := r.fastletsByNode[nodeName]
+	delete(nodeSlots, slot)
+	if len(nodeSlots) == 0 {
+		delete(r.fastletsByNode, nodeName)
 	}
 }
 
