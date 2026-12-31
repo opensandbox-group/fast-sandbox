@@ -402,12 +402,14 @@ func attachSandboxDevice(ctx context.Context, attach func(context.Context, strin
 	if err := persistBefore(); err != nil {
 		return "", err
 	}
-	devID, devPath, err := attach(ctx, (*record).Config)
+	var stamp ublkdSocketStamp
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &stamp)
+	devID, devPath, err := attach(captureCtx, (*record).Config)
 	if err != nil {
 		(*record).addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return "", err
 	}
-	(*record).DevID, (*record).DevPath = devID, devPath
+	(*record).DevID, (*record).DevPath, (*record).Socket = devID, devPath, stamp.toRecord()
 	return devPath, persistAfter()
 }
 

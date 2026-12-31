@@ -109,6 +109,27 @@ func TestS3GetClientErrorNotRetried(t *testing.T) {
 	require.Contains(t, err.Error(), "AccessDenied")
 }
 
+func TestS3PutClientErrorNotRetried(t *testing.T) {
+	store := &fakeStore{bucket: testBucket, prefix: testPrefix, objects: map[string][]byte{}}
+	client := testS3Client(t, store)
+	client.writeAccessKey, client.writeSecretKey = "writer", "writer-secret"
+
+	// A missing bucket is a 404: it must fail fast and keep the store's answer.
+	attempts := 0
+	client.putHTTP = &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		attempts++
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("NoSuchBucket"))}, nil
+	})}
+	err := client.put(context.Background(), "manifest.json", 2, func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("{}")), nil
+	})
+	require.Error(t, err)
+	require.Equal(t, 1, attempts)
+	require.Contains(t, err.Error(), "404")
+	require.Contains(t, err.Error(), "NoSuchBucket")
+	require.NotContains(t, err.Error(), "GET")
+}
+
 func TestS3GetContextCancellation(t *testing.T) {
 	store := &fakeStore{bucket: testBucket, prefix: testPrefix, objects: map[string][]byte{}, flaky: map[string]int{"x": 100}}
 	client := testS3Client(t, store)

@@ -414,6 +414,7 @@ func quiesceGuestVolumesForVM(
 	return guestcontrol.VolumeQuiesceResult{
 		NeedsRecoveryVolumes:   resp.NeedsRecoveryVolumes,
 		VolumeRecoveryRequired: resp.VolumeRecoveryRequired,
+		BusyMountDiagnostics:   resp.BusyMountDiagnostics,
 	}, nil
 }
 
@@ -493,6 +494,7 @@ func (e *VMMEngine) QuiesceVolumesForStop(
 	return directvm.VolumeQuiesceResult{
 		NeedsRecoveryFSUUIDs: slices.Clone(res.NeedsRecoveryVolumes),
 		AllRWONeedRecovery:   res.VolumeRecoveryRequired,
+		BusyMountDiagnostics: slices.Clone(res.BusyMountDiagnostics),
 	}, nil
 }
 

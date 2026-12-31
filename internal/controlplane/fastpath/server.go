@@ -64,6 +64,11 @@ type Server struct {
 	recentSnapshotTTL   time.Duration
 	snapshotPollBackoff []time.Duration
 	now                 func() time.Time
+
+	proactiveDeleteMu      sync.Mutex
+	proactiveDeleteQueue   chan *apiv1alpha2.Sandbox
+	proactiveDeleteWorkers int
+	proactiveDeleteDone    func(types.NamespacedName, error)
 }
 
 // SnapshotManifestDeleter deletes a published OCI snapshot manifest pair.
@@ -93,6 +98,9 @@ const (
 	metadataLabelPrefix             = "metadata.sandbox.fast.io/"
 	maxCreateCandidateAttempts      = 32
 	assignmentProjectionWaitTimeout = 2 * time.Second
+	maxProactiveDeleteWorkers       = 64
+	maxProactiveDeleteQueue         = 2048
+	proactiveDeleteTimeout          = 5 * time.Second
 	defaultRecentPublishingTTL      = 60 * time.Second
 )
 
@@ -1596,14 +1604,35 @@ func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCrea
 	return sandbox, err
 }
 
+func (s *Server) withReferenceIdentity(ctx context.Context, ref *fastpathv2.SandboxReference) context.Context {
+	if ref == nil || ref.NamespacedName == nil || ref.NamespacedName.Name == "" {
+		return ctx
+	}
+	namespace := ref.NamespacedName.Namespace
+	if namespace == "" {
+		namespace = s.defaultNamespace()
+	}
+	return observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: ref.NamespacedName.Name,
+		SandboxUID:  ref.ExpectedUid,
+	})
+}
+
 func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
 	if request == nil || request.Sandbox == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1773,7 +1802,9 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		if err != nil {
 			return status.Errorf(codes.InvalidArgument, "invalid reset_revision: %v", err)
 		}
-		sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		if current := sandbox.Spec.ResetRevision; current == nil || parsed.After(current.Time) {
+			sandbox.Spec.ResetRevision = &metav1.Time{Time: parsed}
+		}
 	case *fastpathv2.UpdateSandboxRequest_FailurePolicy:
 		if value.FailurePolicy != fastpathv2.FailurePolicy_MANUAL && value.FailurePolicy != fastpathv2.FailurePolicy_AUTO_RECREATE {
 			return status.Error(codes.InvalidArgument, "failure_policy is invalid")
@@ -1873,6 +1904,7 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		return nil, err
 	}
 	uid := sandbox.UID
+	alreadyDeleting := sandbox.DeletionTimestamp != nil
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
@@ -1883,18 +1915,82 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		return nil, grpcKubernetesError(err)
 	}
 	s.markDeletedSandboxReleasing(sandbox, err)
+	if err == nil && !alreadyDeleting {
+		s.dispatchProactiveRuntimeDelete(sandbox)
+	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")
 	return &fastpathv2.DeleteResponse{}, nil
+}
+
+// dispatchProactiveRuntimeDelete kicks off best-effort Fastlet runtime teardown
+// immediately after DeletionTimestamp is persisted so VM/binding cleanup runs in
+// parallel with controller watch delivery instead of queueing behind first-pass
+// SandboxReconciler workers. SandboxReconciler remains the durable finalizer owner.
+func (s *Server) dispatchProactiveRuntimeDelete(sandbox *apiv1alpha2.Sandbox) {
+	if s.Orchestrator == nil || sandbox == nil || sandbox.UID == "" {
+		return
+	}
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	if err != nil || envelope == nil {
+		return
+	}
+	target := sandbox.DeepCopy()
+	target.Status.Placement = envelope.StatusPlacement()
+	target.Status.Runtime.Generation = envelope.InstanceGeneration
+	target.Status.DataPlane.RouteGeneration = envelope.RouteGeneration
+
+	s.proactiveDeleteMu.Lock()
+	if s.proactiveDeleteQueue == nil {
+		s.proactiveDeleteQueue = make(chan *apiv1alpha2.Sandbox, maxProactiveDeleteQueue)
+	}
+	select {
+	case s.proactiveDeleteQueue <- target:
+		if s.proactiveDeleteWorkers < maxProactiveDeleteWorkers {
+			s.proactiveDeleteWorkers++
+			go s.runProactiveDeleteWorker()
+		}
+	default:
+	}
+	s.proactiveDeleteMu.Unlock()
+}
+
+func (s *Server) runProactiveDeleteWorker() {
+	for {
+		var target *apiv1alpha2.Sandbox
+		s.proactiveDeleteMu.Lock()
+		select {
+		case target = <-s.proactiveDeleteQueue:
+		default:
+			s.proactiveDeleteWorkers--
+			s.proactiveDeleteMu.Unlock()
+			return
+		}
+		doneHook := s.proactiveDeleteDone
+		s.proactiveDeleteMu.Unlock()
+
+		bgCtx, cancel := context.WithTimeout(observability.WithoutTracing(context.Background()), proactiveDeleteTimeout)
+		delErr := s.Orchestrator.DeleteRuntime(bgCtx, target)
+		cancel()
+		if doneHook != nil {
+			doneHook(client.ObjectKeyFromObject(target), delErr)
+		}
+	}
 }
 
 func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.ResolveEndpointRequest) (*fastpathv2.ResolveEndpointResponse, error) {
 	if request == nil || request.Sandbox == nil || request.Target == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference and endpoint target are required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1902,6 +1998,7 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{TargetPort: port})
 	info, envelope, fastlet, err := s.inspectAssignedSandbox(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -2030,10 +2127,19 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 	if namespace == "" {
 		namespace = s.defaultNamespace()
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: request.SandboxName,
+	})
 	var sandbox apiv1alpha2.Sandbox
 	if err := s.K8sClient.Get(ctx, client.ObjectKey{Name: request.SandboxName, Namespace: namespace}, &sandbox); err != nil {
 		return nil, grpcKubernetesError(err)
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	response := &fastpathv2.SandboxDiagnosticsResponse{}
 	envelope, annotationErr := assignment.AssignmentFromAnnotation(&sandbox)
 	if annotationErr != nil {
@@ -2041,6 +2147,7 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 		return response, nil //nolint:nilerr // diagnostics endpoint reports the error in the response instead of failing the call
 	}
 	if envelope == nil {
+		response.Sandbox = s.sandboxInfoFromCRD(&sandbox)
 		response.AssignmentState, response.FastletError = "unassigned", "Sandbox has no durable assignment"
 		return response, nil
 	}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -405,7 +406,30 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 			return ctrl.Result{Requeue: true}, nil
 		}
 	}
+	if forPause {
+		return r.markPauseCheckpointPublishLost(ctx, orchestrator, sandbox, checkpoint, lostMessage)
+	}
 	return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMessage)
+}
+
+func (r *SandboxReconciler) markPauseCheckpointPublishLost(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	checkpoint *apiv1alpha2.CheckpointStatus,
+	lostMessage string,
+) (ctrl.Result, error) {
+	traceCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+	attrs := []attribute.KeyValue{
+		attribute.String("fast_sandbox.reason", ReasonCheckpointPublishLost),
+	}
+	if checkpoint != nil && checkpoint.CheckpointID != "" {
+		attrs = append(attrs, attribute.String("fast_sandbox.checkpoint_id", checkpoint.CheckpointID))
+	}
+	traceCtx, span := observability.Start(traceCtx, "reconciler.pause.publish_lost", attrs...)
+	res, err := r.markCheckpointPublishLost(traceCtx, orchestrator, sandbox, lostMessage)
+	observability.End(span, err)
+	return res, err
 }
 
 func redactRemoteProbeError(err error) string {
@@ -742,12 +766,19 @@ func canFinalizePublishedPause(sandbox, current *apiv1alpha2.Sandbox, checkpoint
 }
 
 func (r *SandboxReconciler) finalizePublishedPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, observed *fastletapi.SnapshotStatus) (ctrl.Result, error) {
+	traceCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+	traceCtx, span := observability.Start(traceCtx, "reconciler.pause.finalize",
+		attribute.String("fast_sandbox.checkpoint_id", checkpoint.CheckpointID),
+	)
+	var finalizeErr error
+	defer func() { observability.End(span, finalizeErr) }()
+
 	durable := r.durableClient(orchestrator)
 	key := client.ObjectKeyFromObject(sandbox)
 	committed := false
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
-		if err := durable.Get(ctx, key, &current); err != nil {
+		if err := durable.Get(traceCtx, key, &current); err != nil {
 			if apierrors.IsNotFound(err) {
 				committed = false
 				return nil
@@ -776,19 +807,20 @@ func (r *SandboxReconciler) finalizePublishedPause(ctx context.Context, orchestr
 		setSandboxReadyCondition(&current.Status, current.Generation, "Suspended", pausedResumeMessage)
 		setSandboxSuspendedCondition(&current.Status, current.Generation, true, "CheckpointPublished", pausedResumeMessage)
 		current.Status.ObservedGeneration = current.Generation
-		if err := durable.Status().Update(ctx, &current); err != nil {
+		if err := durable.Status().Update(traceCtx, &current); err != nil {
 			return err
 		}
 		committed = true
 		return nil
 	}); err != nil {
+		finalizeErr = err
 		return ctrl.Result{}, err
 	}
 	if !committed {
 		return ctrl.Result{Requeue: true}, nil
 	}
-	cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Checkpoint task cleanup deferred")
-	klog.FromContext(ctx).Info("publishing checkpoint upload succeeded; sandbox paused",
+	cleanupCheckpointTaskBestEffort(traceCtx, orchestrator, sandbox, checkpoint.CheckpointID, "Checkpoint task cleanup deferred")
+	klog.FromContext(traceCtx).Info("publishing checkpoint upload succeeded; sandbox paused",
 		"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 	return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 }
@@ -826,7 +858,7 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 	}
 	checkpoint := sandbox.Status.Runtime.Checkpoint
 	if checkpoint == nil {
-		return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, "Sandbox is in Publishing without a recorded checkpoint")
+		return r.markPauseCheckpointPublishLost(ctx, orchestrator, sandbox, nil, "Sandbox is in Publishing without a recorded checkpoint")
 	}
 	if !isPublishingCheckpoint(checkpoint) {
 		return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, nil)
@@ -842,7 +874,8 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 	case fastletapi.SnapshotPhaseSucceeded:
 		return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, observed)
 	case fastletapi.SnapshotPhaseFailed:
-		cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Failed publishing checkpoint task cleanup deferred")
+		cleanupCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+		cleanupCheckpointTaskBestEffort(cleanupCtx, orchestrator, sandbox, checkpoint.CheckpointID, "Failed publishing checkpoint task cleanup deferred")
 		message := observed.Message
 		if message == "" {
 			message = "Checkpoint background upload failed after runtime release"

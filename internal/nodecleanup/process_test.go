@@ -92,6 +92,33 @@ func TestProcProcessTableDoesNotSignalReusedPID(t *testing.T) {
 	require.Empty(t, signals)
 }
 
+func TestProcProcessTableIgnoresESRCHDuringConcurrentExit(t *testing.T) {
+	root := t.TempDir()
+	writeProcFixture(t, root, 201, "/firecracker\x00--id\x00sandbox-keep\x00", "201 (firecracker) S "+statFields(19, "111"))
+	writeProcFixture(t, root, 202, "/firecracker\x00--id\x00sandbox-exiting\x00", "202 (firecracker) S "+statFields(19, "222"))
+
+	exitingCmdline := filepath.Join(root, "202", "cmdline")
+	table := &procProcessTable{
+		root:   root,
+		signal: func(int, syscall.Signal) error { return nil },
+		readFile: func(path string) ([]byte, error) {
+			if path == exitingCmdline {
+				return nil, &os.PathError{Op: "read", Path: path, Err: syscall.ESRCH}
+			}
+			return os.ReadFile(path)
+		},
+	}
+
+	processes, err := table.List(runtimecatalog.ResidualProcessFirecracker, "sandbox-keep")
+	require.NoError(t, err)
+	require.Len(t, processes, 1)
+	require.Equal(t, 201, processes[0].PID)
+
+	require.NoError(t, table.Signal(processIdentity{
+		PID: 202, StartTime: "222", Kind: runtimecatalog.ResidualProcessFirecracker, SandboxID: "sandbox-exiting",
+	}, syscall.SIGKILL))
+}
+
 func testHostProcessCleaner(table processTable) *HostProcessCleaner {
 	return &HostProcessCleaner{
 		table: table, naturalExitWait: 0, terminateWait: 0, killWait: 0,

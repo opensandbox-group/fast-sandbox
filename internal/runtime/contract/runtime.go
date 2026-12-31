@@ -163,6 +163,10 @@ type SnapshotInput struct {
 	// locally consumable or durably published must still resume the source VM
 	// as part of rollback. Only valid with Full snapshots.
 	KeepPaused bool
+	// Optimize requests best-effort pre-pause checkpoint optimization for Full
+	// Checkpoint snapshots. Ignored by runtimes or templates that do not
+	// support it.
+	Optimize bool
 }
 
 // Snapshotter is the optional runtime extension for snapshotting a running
@@ -342,11 +346,14 @@ func SameRuntimeIdentity(existing, requested fastletapi.SandboxIdentity) bool {
 // reconstructed from durable staging metadata during same-Pod Fastlet startup
 // recovery.
 type RecoveredPublishingTask struct {
-	Identity         fastletapi.SnapshotIdentity
-	SnapshotID       string
-	Kind             fastletapi.SnapshotKind
-	Mode             fastletapi.SnapshotMode
-	TemplateName     string
+	Identity     fastletapi.SnapshotIdentity
+	SnapshotID   string
+	Kind         fastletapi.SnapshotKind
+	Mode         fastletapi.SnapshotMode
+	TemplateName string
+	// Optimize records the persisted pre-pause optimization intent when present
+	// in durable staging metadata; nil indicates legacy metadata without it.
+	Optimize         *bool
 	Result           SnapshotResult
 	LocalConsumable  bool
 	AlreadyPublished bool

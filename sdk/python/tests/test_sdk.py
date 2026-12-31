@@ -265,6 +265,11 @@ class SDKTest(unittest.TestCase):
 
         sandbox.pause(request_id="pause-1")
         self.assertEqual("pause-1", self.stub.pause_requests[-1].request_id)
+        self.assertFalse(self.stub.pause_requests[-1].optimize)
+
+        sandbox.pause(request_id="pause-opt", optimize=True)
+        self.assertEqual("pause-opt", self.stub.pause_requests[-1].request_id)
+        self.assertTrue(self.stub.pause_requests[-1].optimize)
 
         sandbox.resume(request_id="resume-1", expected_checkpoint_id="ckpt-1", expires_at_unix_seconds=1800003600)
         resume_req = self.stub.resume_requests[-1]

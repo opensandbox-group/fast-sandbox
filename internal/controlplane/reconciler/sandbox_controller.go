@@ -1507,25 +1507,30 @@ func (r *SandboxReconciler) ensureRuntimeDeletedWithLoss(ctx context.Context, or
 	}
 	// Deletion must also work before status is populated or when its projection
 	// lags a candidate switch. Repair only the projection, never adopt a newer
-	// assignment that replaced the one being deleted.
-	projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
-	if err != nil {
-		return false, false, err
+	// assignment that replaced the one being deleted. When normal deletion
+	// already sees a matching projection in the informer cache, skip the
+	// uncached API-server GET on every poll; finalizer removal remains fenced
+	// by ResourceVersion and AnnotationAssignment equality.
+	if releasePaused || !assignment.StatusMatchesEnvelope(sandbox, *envelope) {
+		projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
+		if err != nil {
+			return false, false, err
+		}
+		if projected.UID != sandbox.UID {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
+		if err != nil {
+			return false, false, err
+		}
+		if projectedEnv == nil || *projectedEnv != *envelope {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		*sandbox = *projected
 	}
-	if projected.UID != sandbox.UID {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
-	if err != nil {
-		return false, false, err
-	}
-	if projectedEnv == nil || *projectedEnv != *envelope {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
-		return false, false, assignment.ErrAssignmentAnnotationChanged
-	}
-	*sandbox = *projected
 	return r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, releasePaused)
 }
 
@@ -1541,6 +1546,10 @@ func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Con
 	return done, err
 }
 
+func sandboxNeedsSyncDeleteWait(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && len(sandbox.Spec.Volumes) > 0
+}
+
 func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
@@ -1550,8 +1559,13 @@ func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Con
 	)
 	if releasePaused {
 		released, err = orchestrator.DeletePausedRuntime(ctx, sandbox)
-	} else {
+	} else if sandboxNeedsSyncDeleteWait(sandbox) {
+		// Wait synchronously only when CleanupFinalizer removal gates volume
+		// claim release or unassigned volume cleanup; non-volume Sandboxes use
+		// non-blocking DeleteRuntime so reconciler workers fan out bulk drains.
 		released, err = orchestrator.DeleteRuntimeAndWait(ctx, sandbox)
+	} else {
+		err = orchestrator.DeleteRuntime(ctx, sandbox)
 	}
 	if err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
