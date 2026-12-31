@@ -204,11 +204,29 @@ func createDownloadChild(dir *downloadRoot, name string, sd *windows.SECURITY_DE
 }
 
 func (dst *downloadAccess) checkStage(out *os.File) error {
-	return checkDownloadDACL(windows.Handle(out.Fd()), dst.private)
+	return checkDownloadAccess(windows.Handle(out.Fd()), dst.private, windows.DACL_SECURITY_INFORMATION)
+}
+
+// OWNER RIGHTS entries apply to the file owner, even when the DACL is identical.
+const downloadSecurity = windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+
+func checkDownloadOwner(source, staged *windows.SECURITY_DESCRIPTOR) error {
+	owner, _, err := source.Owner()
+	if err != nil {
+		return err
+	}
+	actual, _, err := staged.Owner()
+	if err != nil {
+		return err
+	}
+	if owner == nil || actual == nil || !owner.IsValid() || !actual.IsValid() || !owner.Equals(actual) {
+		return errors.New("cannot preserve the download destination owner")
+	}
+	return nil
 }
 
 func (dst *downloadAccess) snapshotDACL() error {
-	want, err := windows.GetSecurityInfo(windows.Handle(dst.file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	want, err := windows.GetSecurityInfo(windows.Handle(dst.file.Fd()), windows.SE_FILE_OBJECT, downloadSecurity)
 	if err != nil {
 		return err
 	}
@@ -234,7 +252,7 @@ func (dst *downloadAccess) finishStage(dir *downloadRoot, out *os.File) error {
 		defer template.Close()
 		source = template
 	}
-	want, err := windows.GetSecurityInfo(windows.Handle(source.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	want, err := windows.GetSecurityInfo(windows.Handle(source.Fd()), windows.SE_FILE_OBJECT, downloadSecurity)
 	if err != nil {
 		return err
 	}
@@ -242,7 +260,15 @@ func (dst *downloadAccess) finishStage(dir *downloadRoot, out *os.File) error {
 	if expected == "" || (dst.file != nil && expected != dst.dacl) {
 		return errors.New("download access control list changed or could not be verified")
 	}
-	if expected == dst.private {
+	handle := windows.Handle(out.Fd())
+	staged, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, downloadSecurity)
+	if err != nil {
+		return err
+	}
+	if err := checkDownloadOwner(want, staged); err != nil {
+		return err
+	}
+	if expected == staged.String() {
 		return nil
 	}
 	acl, _, err := want.DACL()
@@ -258,22 +284,21 @@ func (dst *downloadAccess) finishStage(dir *downloadRoot, out *os.File) error {
 		flags = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
 
-	handle := windows.Handle(out.Fd())
 	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, flags, nil, nil, acl, nil); err != nil {
 		return err
 	}
 
 	// Inheritance can add entries. Verify the DACL and protection flag as
 	// reported by the filesystem before allowing replacement.
-	return checkDownloadDACL(handle, expected)
+	return checkDownloadAccess(handle, expected, downloadSecurity)
 }
 
 func (dst *downloadAccess) verifyDACL() error {
-	return checkDownloadDACL(windows.Handle(dst.file.Fd()), dst.dacl)
+	return checkDownloadAccess(windows.Handle(dst.file.Fd()), dst.dacl, downloadSecurity)
 }
 
-func checkDownloadDACL(handle windows.Handle, expected string) error {
-	got, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+func checkDownloadAccess(handle windows.Handle, expected string, fields windows.SECURITY_INFORMATION) error {
+	got, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, fields)
 	if err != nil {
 		return err
 	}

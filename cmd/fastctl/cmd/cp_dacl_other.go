@@ -46,7 +46,7 @@ func (root *downloadRoot) openTarget(name string) (*os.File, error) {
 }
 
 func (stage *downloadStage) discard() {
-	_ = stage.out.Close()
+	_ = stage.close()
 	staged := filepath.Base(stage.source)
 	if info, err := stage.dir.Lstat(staged); err == nil && os.SameFile(info, stage.info) {
 		_ = stage.dir.Remove(staged)
@@ -54,7 +54,7 @@ func (stage *downloadStage) discard() {
 }
 
 func (dst *downloadAccess) publish(root *downloadRoot, stage *downloadStage, name string, info os.FileInfo) error {
-	if err := stage.out.Close(); err != nil {
+	if err := stage.close(); err != nil {
 		return err
 	}
 	original, err := stage.dir.Stat(".")

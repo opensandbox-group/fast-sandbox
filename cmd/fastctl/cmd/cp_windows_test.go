@@ -17,6 +17,23 @@ func missingSymlinkPrivilege(err error) bool {
 	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)
 }
 
+func TestDownloadOwnerRightsRequireSameOwner(t *testing.T) {
+	const acl = "D:P(A;;FR;;;S-1-3-4)"
+	original, err := windows.SecurityDescriptorFromString("O:SY" + acl)
+	require.NoError(t, err)
+	same, err := windows.SecurityDescriptorFromString("O:SY" + acl)
+	require.NoError(t, err)
+	other, err := windows.SecurityDescriptorFromString("O:BA" + acl)
+	require.NoError(t, err)
+	missing, err := windows.SecurityDescriptorFromString(acl)
+	require.NoError(t, err)
+
+	require.NoError(t, checkDownloadOwner(original, same))
+	require.ErrorContains(t, checkDownloadOwner(original, other), "owner")
+	require.Error(t, checkDownloadOwner(original, missing))
+	require.Error(t, checkDownloadOwner(missing, same))
+}
+
 func TestRejectEncryptedDownload(t *testing.T) {
 	var attributes uint32 = windows.FILE_ATTRIBUTE_NORMAL
 	var failure error

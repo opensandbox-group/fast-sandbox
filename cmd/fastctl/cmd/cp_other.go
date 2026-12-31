@@ -32,6 +32,16 @@ type downloadStage struct {
 	info   os.FileInfo
 }
 
+// The fallback must close before renaming. Windows renames by open handle.
+func (stage *downloadStage) close() error {
+	if stage.out == nil {
+		return nil
+	}
+	out := stage.out
+	stage.out = nil
+	return out.Close()
+}
+
 func writeStagedDownload(download io.Reader, root, dir *downloadRoot, source, name string, info os.FileInfo) error {
 	staged := filepath.Base(source)
 	var dst downloadAccess
@@ -44,8 +54,8 @@ func writeStagedDownload(download io.Reader, root, dir *downloadRoot, source, na
 	defer func() {
 		if !published {
 			stage.discard()
+			_ = stage.close()
 		}
-		_ = out.Close()
 	}()
 	stage.info, err = out.Stat()
 	if err != nil {
@@ -80,7 +90,7 @@ func writeStagedDownload(download io.Reader, root, dir *downloadRoot, source, na
 		return err
 	}
 	published = true
-	return out.Close()
+	return stage.close()
 }
 
 type downloadAccess struct {
