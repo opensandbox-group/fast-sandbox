@@ -424,8 +424,3 @@ func removeSandboxDirs(layout sandboxLayout) error {
 	}
 	return nil
 }
-
-func pathExists(path string) bool {
-	_, err := os.Lstat(path)
-	return err == nil
-}
