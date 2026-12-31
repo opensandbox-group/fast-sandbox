@@ -81,9 +81,12 @@ elif [[ -n "${OCI_TOOLS_IMAGE:-}" ]]; then
     "$REPO_ROOT/build/oci/install-tools.sh" "$(dirname "$sha_sums")" "$OCIToolsDir"
 else
     log "building overlaybd tools from source (first run takes ~10-20 minutes; set OCI_TOOLS_DIR to skip)"
-    mkdir -p "$WORK/overlaybd-src" "$WORK/oci-tools"
-    docker run --rm -v "$REPO_ROOT":/src -v "$WORK/overlaybd-src":/out -w /src \
-        ubuntu:24.04 sh /src/build/oci/build-overlaybd.sh /out
+    mkdir -p "$WORK/build-tools" "$WORK/overlaybd-src" "$WORK/oci-tools"
+    cp -f "$REPO_ROOT/build/oci/build-overlaybd.sh" \
+        "$REPO_ROOT/build/sandboxtemplate-builder/overlaybd-import-raw.cpp" \
+        "$WORK/build-tools/"
+    docker run --rm -v "$WORK/build-tools":/build-tools:ro -v "$WORK/overlaybd-src":/out \
+        ubuntu:22.04 sh /build-tools/build-overlaybd.sh /out
     (cd "$WORK/overlaybd-src" && "$REPO_ROOT/build/oci/package-tools.sh" \
         "$WORK/overlaybd-src" "$BIN_DIR/fsb-vm" "$WORK/oci-tools")
     "$REPO_ROOT/build/oci/install-tools.sh" "$WORK/oci-tools" "$OCIToolsDir"

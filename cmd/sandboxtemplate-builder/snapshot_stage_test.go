@@ -32,7 +32,7 @@ func TestNativeVMMStartsWithSelectedTransport(t *testing.T) {
 			firecrackerBin = stub
 			t.Cleanup(func() { firecrackerBin = original })
 			socket := filepath.Join(dir, "api.sock")
-			vm, err := startNativeVMM(socket, filepath.Join(dir, "console"), dir, tc.pci)
+			vm, err := startNativeVMM(t.Context(), socket, filepath.Join(dir, "console"), dir, tc.pci)
 			require.NoError(t, err)
 			defer vm.stop()
 			args, err := os.ReadFile(filepath.Join(dir, "args"))
@@ -109,7 +109,7 @@ func TestWaitForAnyMarkerReturnsTheMatchedMarker(t *testing.T) {
 			if err := os.WriteFile(logPath, []byte(test.log), 0o644); err != nil {
 				t.Fatalf("stage log: %v", err)
 			}
-			got, err := waitForAnyMarker(logPath, 200*time.Millisecond, "SANDBOX_READY", startupFailedMarker)
+			got, err := waitForAnyMarker(t.Context(), logPath, 200*time.Millisecond, "SANDBOX_READY", startupFailedMarker)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("error = %v, want containing %q", err, test.wantErr)
@@ -143,7 +143,7 @@ func TestWaitForAnyMarkerReadsAppendedBytes(t *testing.T) {
 		_, _ = file.WriteString("SANDBOX_READY\n")
 		_ = file.Close()
 	}()
-	got, err := waitForAnyMarker(logPath, 5*time.Second, "SANDBOX_READY")
+	got, err := waitForAnyMarker(t.Context(), logPath, 5*time.Second, "SANDBOX_READY")
 	if err != nil {
 		t.Fatalf("waitForAnyMarker: %v", err)
 	}
@@ -309,7 +309,7 @@ func testNativeSnapshotStage(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode)
 	raw, err := json.Marshal(spec)
 	require.NoError(t, err)
 	t.Setenv(specEnv, string(raw))
-	require.NoError(t, runSnapshotStage([]string{kernel, rootfs, filepath.Join(work, "vmstate.snap"), filepath.Join(work, "memory.snap")}))
+	require.NoError(t, runSnapshotStage(t.Context(), []string{kernel, rootfs, filepath.Join(work, "vmstate.snap"), filepath.Join(work, "memory.snap")}))
 	raw, err = os.ReadFile(filepath.Join(work, "snapshot-phases.json"))
 	require.NoError(t, err)
 	var phases snapshotPhaseTimings

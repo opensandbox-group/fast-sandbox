@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -166,7 +167,7 @@ func ParseTier(tier string) (int64, error) {
 		return 0, fmt.Errorf("invalid seed tier %q", tier)
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid seed tier %q", tier)
 	}
 	return n * mult, nil

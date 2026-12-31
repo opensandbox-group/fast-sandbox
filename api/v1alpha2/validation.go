@@ -460,7 +460,7 @@ func (s *SandboxPoolSpec) ValidateInfraComponents() error { //nolint:gocognit //
 		if (health.HTTPGet == nil) == (health.TCPConnect == nil) {
 			return fmt.Errorf("%w: component %s requires exactly one health check", ErrInfraComponentsInvalid, component.Name)
 		}
-		if health.HTTPGet != nil && !cleanAbsolutePath(health.HTTPGet.Path) {
+		if health.HTTPGet != nil && health.HTTPGet.Path != "/" && !cleanAbsolutePath(health.HTTPGet.Path) {
 			return fmt.Errorf("%w: component %s health path %q is invalid", ErrInfraComponentsInvalid, component.Name, health.HTTPGet.Path)
 		}
 		if health.TimeoutSeconds < 0 || health.TimeoutSeconds > 300 {

@@ -14,7 +14,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) (VolumeQuiesceResult, error) {
+func (v *volumeState) quiesceVolumesWithFence(
+	action VolumeQuiesceAction,
+	leaseMillis int64,
+	operationID string,
+	freezeFence func() error,
+	onThaw func(string),
+) (VolumeQuiesceResult, error) {
 	v.opMu.Lock()
 	defer v.opMu.Unlock()
 	switch action {
@@ -26,15 +32,27 @@ func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int
 		if leaseMillis > 0 {
 			lease = time.Duration(leaseMillis) * time.Millisecond
 		}
+		if freezeFence != nil {
+			if err := freezeFence(); err != nil {
+				return VolumeQuiesceResult{}, err
+			}
+		}
 		return VolumeQuiesceResult{}, v.freezeVolumes(lease, operationID)
 	case VolumeQuiesceThaw:
 		if leaseMillis != 0 {
 			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
 		}
-		return VolumeQuiesceResult{}, v.thawVolumes(operationID)
+		err := v.thawVolumes(operationID)
+		if err == nil && onThaw != nil {
+			onThaw(operationID)
+		}
+		return VolumeQuiesceResult{}, err
 	case VolumeQuiesceUnmount:
 		if leaseMillis != 0 {
 			return VolumeQuiesceResult{}, errors.New("lease only allowed on freeze")
+		}
+		if onThaw != nil {
+			onThaw("")
 		}
 		return v.unmountVolumes()
 	default:
@@ -280,7 +298,10 @@ func (v *volumeState) sortedKeysLocked() []string {
 
 func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return errors.New("guest control service closed")
 	}
@@ -333,7 +354,10 @@ func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) err
 
 func (v *volumeState) autoThaw(gen uint64) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.freezeGen != gen {
 		return
 	}
@@ -354,7 +378,10 @@ func (v *volumeState) autoThaw(gen uint64) {
 
 func (v *volumeState) thawVolumes(operationID string) error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return errors.New("guest control service closed")
 	}
@@ -391,7 +418,10 @@ func (v *volumeState) thawVolumes(operationID string) error {
 
 func (v *volumeState) unmountVolumes() (VolumeQuiesceResult, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer func() {
+		v.frozen.Store(v.anyFrozenLocked())
+		v.mu.Unlock()
+	}()
 	if v.closed {
 		return VolumeQuiesceResult{}, errors.New("guest control service closed")
 	}

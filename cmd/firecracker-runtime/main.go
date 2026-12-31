@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -194,6 +195,7 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	var backgroundWG sync.WaitGroup
 	if dartManager != nil {
 		dartCtx, stopDart := context.WithCancel(context.Background())
 		dartDone := make(chan struct{})
@@ -209,13 +211,24 @@ func run() error {
 		}()
 	}
 	for _, prober := range gatewayProbers {
-		go prober.Run(ctx)
+		backgroundWG.Add(1)
+		go func(prober *gatewayProber) {
+			defer backgroundWG.Done()
+			prober.Run(ctx)
+		}(prober)
 	}
 	if hostReadyManager != nil {
-		go hostReadyManager.Run(ctx)
+		backgroundWG.Add(1)
+		go func() {
+			defer backgroundWG.Done()
+			hostReadyManager.Run(ctx)
+		}()
 	}
-	if err := server.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		return err
+	serveErr := server.Serve(ctx)
+	stop()
+	backgroundWG.Wait()
+	if serveErr != nil && !errors.Is(serveErr, context.Canceled) {
+		return serveErr
 	}
 	klog.InfoS("firecracker-runtime stopped")
 	return nil
@@ -380,6 +393,7 @@ func (p *gatewayProber) probe() {
 		p.up.Store(false)
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	_ = response.Body.Close()
 	p.up.Store(response.StatusCode < http.StatusInternalServerError)
 }

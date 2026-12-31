@@ -15,14 +15,23 @@
  * Usage: overlaybd-import-raw SOURCE_RAW DATA_FILE INDEX_FILE COMMIT_FILE
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 
 #include <algorithm>
 #include <memory>
@@ -163,6 +172,8 @@ void verify_commit(int source_fd, uint64_t source_size, const char *commit_path)
     }
     std::vector<unsigned char> source(kBufferSize);
     std::vector<unsigned char> restored(kBufferSize);
+    uint64_t cache_drop_offset = 0;
+    constexpr uint64_t kCacheDropInterval = 256ULL * 1024 * 1024;
     for (uint64_t offset = 0; offset < source_size;) {
         size_t count = static_cast<size_t>(
             std::min<uint64_t>(source.size(), source_size - offset));
@@ -191,6 +202,15 @@ void verify_commit(int source_fd, uint64_t source_size, const char *commit_path)
             exit(EXIT_FAILURE);
         }
         offset += count;
+        if ((offset > 0 && offset % kCacheDropInterval == 0) || offset == source_size) {
+            if (posix_fadvise(source_fd, static_cast<off_t>(cache_drop_offset),
+                              static_cast<off_t>(offset - cache_drop_offset),
+                              POSIX_FADV_DONTNEED) != 0) {
+                fprintf(stderr, "warning: failed to drop source page cache: %s\n",
+                        strerror(errno));
+            }
+            cache_drop_offset = offset;
+        }
     }
 }
 
@@ -219,6 +239,14 @@ int main(int argc, char **argv) {
         source_stat.st_size % kSectorSize != 0) {
         fprintf(stderr, "source must be a non-empty, 512-byte-aligned regular file\n");
         return EXIT_FAILURE;
+    }
+    struct stat commit_stat {};
+    if (lstat(commit_path, &commit_stat) == 0) {
+        errno = EEXIST;
+        fail("refusing to overwrite", commit_path);
+    }
+    if (errno != ENOENT) {
+        fail("failed to check output", commit_path);
     }
 
     set_log_output_level(1);
@@ -259,14 +287,10 @@ int main(int argc, char **argv) {
     data.reset();
     index.reset();
 
-    if (access(commit_path, F_OK) == 0) {
-        errno = EEXIST;
-        fail("refusing to overwrite", commit_path);
-    }
-    if (errno != ENOENT) {
-        fail("failed to check output", commit_path);
-    }
-    if (rename(data_path, commit_path) != 0) {
+    if (renameat2(AT_FDCWD, data_path, AT_FDCWD, commit_path, RENAME_NOREPLACE) != 0) {
+        if (errno == EEXIST) {
+            fail("refusing to overwrite", commit_path);
+        }
         fail("failed to publish sealed OverlayBD layer", commit_path);
     }
 

@@ -1267,8 +1267,8 @@ assert_publish_layout() {
 	# per-file sha256/sizeBytes list that must agree with the stored objects.
 	[[ "$(printf '%s' "$manifest_json" | jq -r .guestNetwork.ip)" == "172.30.0.3" ]] \
 		|| fail "manifest.guestNetwork.ip != 172.30.0.3"
-	[[ "$(printf '%s' "$manifest_json" | jq -r .machine.vcpu)" == "1" ]] \
-		|| fail "manifest.machine.vcpu != 1"
+	[[ "$(printf '%s' "$manifest_json" | jq -r .machine.vcpuCount)" == "1" ]] \
+		|| fail "manifest.machine.vcpuCount != 1"
 	local object
 	while IFS= read -r object; do
 		[[ -n "$object" ]] || continue

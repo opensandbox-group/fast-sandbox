@@ -40,6 +40,7 @@ func isFatalVolumeOpenError(err error) bool {
 
 type autoOpenFlight struct {
 	done     chan struct{}
+	probeCtx context.Context
 	timedOut atomic.Bool
 	report   volumecontract.CapabilityReport
 	err      error
@@ -235,7 +236,8 @@ func (b *deferredAutoVolumeBackend) resolveAttempt(ctx context.Context) (*volume
 		return b.waitFlight(ctx, flight)
 	}
 
-	flight := &autoOpenFlight{done: make(chan struct{})}
+	openCtx, openCancel := context.WithTimeout(context.Background(), b.timeout)
+	flight := &autoOpenFlight{done: make(chan struct{}), probeCtx: openCtx}
 	b.inFlight = flight
 	b.mu.Unlock()
 
@@ -245,7 +247,6 @@ func (b *deferredAutoVolumeBackend) resolveAttempt(ctx context.Context) (*volume
 	// detaching untracked goroutines on subsequent retries.
 	openCfg.ProbeTimeout = 0
 	go func() {
-		openCtx, openCancel := context.WithTimeout(context.Background(), b.timeout)
 		defer openCancel()
 		assembled, report, err := b.openFn(openCtx, openCfg)
 		b.finishFlight(flight, assembled, report, err)
@@ -292,8 +293,9 @@ func (b *deferredAutoVolumeBackend) finishFlight(
 	if driverKind == "" && assembled.Driver != nil {
 		driverKind = assembled.Driver.Name()
 	}
-	if assembled.Probe != nil && b.timeout > 0 {
+	if assembled.Probe != nil && b.timeout > 0 && !assembled.ProbeBounded {
 		assembled.Probe = volumefactory.WrapBoundedSingleFlightProbe(driverKind, assembled.Probe, b.timeout)
+		assembled.ProbeBounded = true
 	}
 	pinned := assembled
 	b.completeFlight(flight, &pinned, report, nil)
@@ -333,16 +335,13 @@ func (b *deferredAutoVolumeBackend) waitFlight(
 	ctx context.Context,
 	flight *autoOpenFlight,
 ) (*volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
 	select {
 	case <-flight.done:
 		b.mu.Lock()
 		resolved := b.resolved
 		b.mu.Unlock()
 		return resolved, flight.report, flight.err
-	case <-waitCtx.Done():
+	case <-flight.probeCtx.Done():
 		select {
 		case <-flight.done:
 			b.mu.Lock()
@@ -351,13 +350,31 @@ func (b *deferredAutoVolumeBackend) waitFlight(
 			return resolved, flight.report, flight.err
 		default:
 		}
-		flight.timedOut.Store(true)
+		if errors.Is(flight.probeCtx.Err(), context.DeadlineExceeded) {
+			flight.timedOut.Store(true)
+		}
 		report := volumecontract.CapabilityReport{
 			Driver:  volumecontract.DriverKindAuto,
 			State:   volumecontract.CapabilityDegraded,
 			Reason:  reasonVolumeAutoResolveTimedOut,
-			Message: fmt.Sprintf("volume backend auto-detection timed out after %s: %v", b.timeout, waitCtx.Err()),
+			Message: fmt.Sprintf("volume backend auto-detection timed out after %s: %v", b.timeout, flight.probeCtx.Err()),
 		}
 		return nil, report, fmt.Errorf("%w: %s", volumecontract.ErrVolumeCapabilityUnavailable, report.Message)
+	case <-ctx.Done():
+		select {
+		case <-flight.done:
+			b.mu.Lock()
+			resolved := b.resolved
+			b.mu.Unlock()
+			return resolved, flight.report, flight.err
+		default:
+		}
+		report := volumecontract.CapabilityReport{
+			Driver:  volumecontract.DriverKindAuto,
+			State:   volumecontract.CapabilityDegraded,
+			Reason:  "VolumeProbeCanceled",
+			Message: fmt.Sprintf("volume backend auto-detection wait canceled: %v", ctx.Err()),
+		}
+		return nil, report, fmt.Errorf("%w: %w", volumecontract.ErrVolumeCapabilityUnavailable, ctx.Err())
 	}
 }

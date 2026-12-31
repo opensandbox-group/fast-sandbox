@@ -171,7 +171,22 @@ func mergeConfig(base *Config, override Config) {
 	if base.Environments == nil {
 		base.Environments = make(map[string]NodeRuntimeEnvironment)
 	}
-	for name, incoming := range override.Environments {
+	names := make([]string, 0, len(override.Environments))
+	if _, hasDefault := override.Environments[DefaultEnvironment]; hasDefault {
+		names = append(names, DefaultEnvironment)
+	}
+	otherNames := make([]string, 0, len(override.Environments))
+	for name := range override.Environments {
+		if name == DefaultEnvironment {
+			continue
+		}
+		otherNames = append(otherNames, name)
+	}
+	sort.Strings(otherNames)
+	names = append(names, otherNames...)
+
+	for _, name := range names {
+		incoming := override.Environments[name]
 		current, exists := base.Environments[name]
 		if !exists {
 			current = inheritedEnvironment(base.Environments[DefaultEnvironment])

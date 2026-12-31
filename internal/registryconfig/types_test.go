@@ -187,3 +187,29 @@ registries:
 	require.True(t, ok)
 	require.False(t, cred.PlainHTTP)
 }
+
+func TestParseCompiledNormalizesOrderForDeterministicMatchHost(t *testing.T) {
+	forward, err := ParseCompiled([]byte(`{
+		"credentials": [
+			{"host": "https://127.0.0.1:9000/", "repositoryPrefix": "/team-a/", "username": "scoped", "password": "p1"},
+			{"host": "127.0.0.1:9000", "username": "root-store", "password": "p2"}
+		]
+	}`))
+	require.NoError(t, err)
+
+	reverse, err := ParseCompiled([]byte(`{
+		"credentials": [
+			{"host": "127.0.0.1:9000", "username": "root-store", "password": "p2"},
+			{"host": "https://127.0.0.1:9000/", "repositoryPrefix": "/team-a/", "username": "scoped", "password": "p1"}
+		]
+	}`))
+	require.NoError(t, err)
+
+	require.Equal(t, forward, reverse)
+	gotForward, ok := forward.MatchHost("127.0.0.1:9000")
+	require.True(t, ok)
+	gotReverse, ok := reverse.MatchHost("127.0.0.1:9000")
+	require.True(t, ok)
+	require.Equal(t, "root-store", gotForward.Username)
+	require.Equal(t, gotForward, gotReverse)
+}

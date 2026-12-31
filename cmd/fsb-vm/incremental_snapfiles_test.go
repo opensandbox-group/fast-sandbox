@@ -436,6 +436,7 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			// Simulated mounted parent snapfiles directory backing the hybrid upper.
 			parentBacking := filepath.Join(root, "parent-snapfiles-fs")
 			require.NoError(t, os.MkdirAll(parentBacking, 0o750))
+			stubFakeMountBarriers(t)
 			require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskMemfile), bytes.Repeat([]byte{0xfe}, 1<<20), 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskVMState), []byte("old-vmstate"), 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskManifest), []byte("{}"), 0o600))

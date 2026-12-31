@@ -312,7 +312,7 @@ func TestGuestInfraDelivererSourcePrecedence(t *testing.T) {
 
 func TestGuestInfraDelivererCleanupOnCopyFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	var unmountCtxErr error
+	var unmountCtxErr, waitCtxErr error
 	copyErr := errors.New("cp failed")
 
 	runner := &infraRunner{}
@@ -328,9 +328,15 @@ func TestGuestInfraDelivererCleanupOnCopyFailure(t *testing.T) {
 	}
 
 	deliverer, _, mp := newTestDeliverer(t, runner)
+	origWait := deliverer.waitDeviceReleased
+	deliverer.waitDeviceReleased = func(waitCtx context.Context, device string) error {
+		waitCtxErr = waitCtx.Err()
+		return origWait(waitCtx, device)
+	}
 	err := deliverer.Deliver(ctx, "/rootfs.img", fastletinfra.PreparedInstance{Mounts: infraMounts(t)}, false)
 	require.ErrorIs(t, err, copyErr)
 	require.NoError(t, unmountCtxErr, "cleanup unmount must use an uncanceled context")
+	require.NoError(t, waitCtxErr, "waitDeviceReleased must use uncanceled unmountCtx rather than canceled ctx")
 	require.Contains(t, strings.Join(runner.commands, "\n"), "umount "+mp)
 
 	_, statErr := os.Stat(mp)

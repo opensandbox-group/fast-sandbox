@@ -398,7 +398,11 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	if current == nil || current.Phase != SlotPhaseBound || !current.Owner.Equal(owner) {
 		return ErrSlotNotFound
 	}
+	unchanged := current.GuestIP == applied.GuestIP && current.GuestNATBatch == applied.GuestNATBatch
 	*current = *applied
+	if unchanged {
+		return nil
+	}
 	finishPersist := observeGuestApplyStage("persist")
 	err := m.store.Save(ctx, current)
 	finishPersist(err)

@@ -90,7 +90,7 @@ func TestRootfsColdBootIntegration(t *testing.T) {
 	if bootCount == "" {
 		bootCount = "2"
 	}
-	require.NoError(t, waitSerialFor(filepath.Join(dir, "console.log"), "FSB_ROOT_BOOT "+bootCount, 20*time.Second))
+	require.NoError(t, waitSerialFor(ctx, filepath.Join(dir, "console.log"), "FSB_ROOT_BOOT "+bootCount, 20*time.Second))
 	versionID, err := probeRootfsHelper(ctx, filepath.Join(dir, "guest-control.sock"), 1234)
 	require.NoError(t, err)
 	require.NotEmpty(t, versionID)

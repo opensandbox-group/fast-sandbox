@@ -50,18 +50,23 @@ func ValidateHandlerRelay(method, path string) error {
 	if path[0] != '/' {
 		return fmt.Errorf("relay path must start with '/'")
 	}
+	parsed, parseErr := url.ParseRequestURI(path)
+	if parseErr != nil {
+		return fmt.Errorf("relay path is invalid: %w", parseErr)
+	}
+	if strings.Contains(parsed.Path, "//") {
+		return fmt.Errorf("relay path must not contain empty segments")
+	}
 	// Dot segments have no legitimate use in a relay path; rejecting them
 	// outright means the literal reserved-prefix check below cannot be
 	// escaped via traversal.
-	for _, segment := range strings.Split(path, "/") {
+	for _, segment := range strings.Split(parsed.Path, "/") {
 		if segment == "." || segment == ".." {
 			return fmt.Errorf("relay path must not contain dot segments")
 		}
 	}
-	if _, parseErr := url.ParseRequestURI(path); parseErr != nil {
-		return fmt.Errorf("relay path is invalid: %w", parseErr)
-	}
-	if strings.HasPrefix(path, reservedHandlerPrefix) {
+	reservedRoot := strings.TrimSuffix(reservedHandlerPrefix, "/")
+	if path == reservedRoot || parsed.Path == reservedRoot || strings.HasPrefix(path, reservedHandlerPrefix) || strings.HasPrefix(parsed.Path, reservedHandlerPrefix) {
 		return fmt.Errorf("relay path must not address the reserved %s prefix", reservedHandlerPrefix)
 	}
 	return nil

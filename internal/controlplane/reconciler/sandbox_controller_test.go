@@ -100,8 +100,12 @@ type controllerFastlet struct {
 	ensurePhase           string
 	runtimes              map[string]string
 	ensureCall            int
+	inspectCall           int
 	deleteCall            int
+	deleteAsync           bool
+	deleteRuntimeReleased bool
 	lastCreateRequest     *fastletapi.CreateSandboxRequest
+	lastDeleteRequest     *fastletapi.DeleteSandboxRequest
 	snapshotCreateErr     error
 	snapshotCreateStatus  *fastletapi.SnapshotStatus
 	snapshotInspectErr    error
@@ -138,6 +142,7 @@ func (f *controllerFastlet) CreateSandbox(_ context.Context, _ string, request *
 func (f *controllerFastlet) InspectSandbox(_ context.Context, _ string, request *fastletapi.InspectSandboxRequest) (*fastletapi.InspectSandboxResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inspectCall++
 	if f.inspectErr != nil {
 		return nil, f.inspectErr
 	}
@@ -156,11 +161,23 @@ func (f *controllerFastlet) DeleteSandbox(_ context.Context, _ string, request *
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCall++
+	if request != nil {
+		copied := *request
+		f.lastDeleteRequest = &copied
+	}
 	if f.deleteErr != nil {
 		return nil, f.deleteErr
 	}
+	if f.deleteAsync {
+		if _, exists := f.runtimes[request.Identity.SandboxUID]; exists {
+			f.runtimes[request.Identity.SandboxUID] = "terminating"
+		}
+		return &fastletapi.DeleteSandboxResponse{RuntimeReleased: false}, nil
+	}
 	delete(f.runtimes, request.Identity.SandboxUID)
-	return &fastletapi.DeleteSandboxResponse{}, nil
+	return &fastletapi.DeleteSandboxResponse{
+		RuntimeReleased: f.deleteRuntimeReleased && request != nil && request.WaitMillis > 0,
+	}, nil
 }
 
 func (f *controllerFastlet) ReconcileBindings(_ context.Context, _ string, request *fastletapi.ReconcileBindingsRequest) (*fastletapi.ReconcileBindingsResponse, error) {
@@ -2624,4 +2641,218 @@ func TestNonDeletingAutoRecreatePersistsVolumeReconcilePendingAcrossNewLiveGener
 	meta, err := fsimage.ReadMeta(janitorStore.Layout().ClaimMetaPath("tenant-a", "claim-auto-recreate"))
 	require.NoError(t, err)
 	require.True(t, meta.NeedsRecovery)
+}
+
+func TestSandboxReconcilerScopesSyncDeleteWaitToVolumeSandboxes(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	newAssignedDeletingSandbox := func(name string, uid types.UID, volumes []apiv1alpha2.SandboxVolumeSpec) (*apiv1alpha2.Sandbox, *corev1.Pod, placement.FastletInfo) {
+		env := assignment.AssignmentEnvelope{
+			Version:             assignment.AssignmentEnvelopeVersion,
+			FastletName:         "fastlet-a",
+			FastletPodUID:       "pod-a",
+			NodeName:            "node-a",
+			Attempt:             1,
+			InstanceGeneration:  1,
+			RouteGeneration:     1,
+			RuntimeInstanceID:   "rt-" + string(uid),
+			RuntimeProfileHash:  "fc-profile-v1",
+			ResourceProfileHash: "res-profile-v1",
+			InfraRevision:       "infra-v1",
+		}
+		now := metav1.Now()
+		sb := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         "tenant-a",
+				UID:               uid,
+				Generation:        1,
+				DeletionTimestamp: &now,
+				Finalizers:        []string{FinalizerName},
+			},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image:   "alpine:latest",
+				PoolRef: "pool-a",
+				State:   apiv1alpha2.SandboxStateRunning,
+				Volumes: volumes,
+			},
+			Status: readyControllerStatus(env.StatusPlacement()),
+		}
+		require.NoError(t, assignment.SetAssignmentAnnotation(sb, env))
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "fastlet-a", Namespace: "tenant-a", UID: "pod-a"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		fl := placement.FastletInfo{
+			ID:                  placement.NewFastletID("tenant-a", "fastlet-a"),
+			Namespace:           "tenant-a",
+			PoolName:            "pool-a",
+			PodName:             "fastlet-a",
+			PodUID:              "pod-a",
+			PodIP:               "10.1.0.10",
+			PodReady:            true,
+			RuntimeReady:        true,
+			RuntimeProfileHash:  "fc-profile-v1",
+			ResourceProfileHash: "res-profile-v1",
+			InfraRevision:       "infra-v1",
+		}
+		return sb, pod, fl
+	}
+
+	t.Run("non-volume Sandbox uses non-blocking DeleteRuntime with WaitMillis=0", func(t *testing.T) {
+		sb, pod, fl := newAssignedDeletingSandbox("sb-plain", "uid-plain", nil)
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb, pod).Build()
+		reg := &controllerRegistry{fastlets: map[placement.FastletID]placement.FastletInfo{fl.ID: fl}}
+		flClient := &controllerFastlet{
+			runtimes:    map[string]string{"uid-plain": "running"},
+			deleteAsync: true,
+		}
+		var finalizerRemoved int
+		rec := &SandboxReconciler{
+			Client:       k8sClient,
+			Scheme:       scheme,
+			Orchestrator: &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient},
+			OnSandboxFinalizerRemoved: func(_, _ string, _ types.UID) {
+				finalizerRemoved++
+			},
+		}
+
+		res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+		require.NoError(t, err)
+		require.Equal(t, DeletionPollInterval, res.RequeueAfter)
+		require.NotNil(t, flClient.lastDeleteRequest)
+		require.Zero(t, flClient.lastDeleteRequest.WaitMillis)
+		require.False(t, flClient.lastDeleteRequest.ReleasePaused)
+		require.Equal(t, 1, flClient.inspectCall)
+		require.Zero(t, finalizerRemoved)
+
+		// Once background Fastlet teardown finishes, the follow-up reconcile removes CleanupFinalizer.
+		delete(flClient.runtimes, "uid-plain")
+		res, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+		require.Equal(t, 1, finalizerRemoved)
+		var gone apiv1alpha2.Sandbox
+		require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &gone)))
+	})
+
+	t.Run("volume Sandbox uses DeleteRuntimeAndWait and completes in one pass when released", func(t *testing.T) {
+		vols := []apiv1alpha2.SandboxVolumeSpec{{Name: "work", ClaimName: "claim-a"}}
+		sb, pod, fl := newAssignedDeletingSandbox("sb-vol", "uid-vol", vols)
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb, pod).Build()
+		reg := &controllerRegistry{fastlets: map[placement.FastletID]placement.FastletInfo{fl.ID: fl}}
+		flClient := &controllerFastlet{
+			runtimes:              map[string]string{"uid-vol": "running"},
+			deleteRuntimeReleased: true,
+		}
+		var finalizerRemovedUID types.UID
+		rec := &SandboxReconciler{
+			Client:       k8sClient,
+			Scheme:       scheme,
+			Orchestrator: &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient},
+			OnSandboxFinalizerRemoved: func(_, _ string, uid types.UID) {
+				finalizerRemovedUID = uid
+			},
+		}
+
+		res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+		require.NotNil(t, flClient.lastDeleteRequest)
+		require.Equal(t, orchestration.DefaultDeleteWaitMillis, flClient.lastDeleteRequest.WaitMillis)
+		require.Zero(t, flClient.inspectCall, "RuntimeReleased=true must skip InspectSandbox polling")
+		require.Equal(t, types.UID("uid-vol"), finalizerRemovedUID)
+		var gone apiv1alpha2.Sandbox
+		require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(sb), &gone)))
+	})
+}
+
+type countingDurableGetClient struct {
+	client.Client
+	gets atomic.Int32
+}
+
+func (c *countingDurableGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets.Add(1)
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcileDeletionSkipsUncachedDurableGetWhenStatusMatchesAssignment(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	counting := &countingDurableGetClient{Client: reconciler.Client}
+	reconciler.Orchestrator.Client = counting
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	require.NoError(t, reconciler.Update(t.Context(), current))
+	current = seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), apiv1alpha2.PlacementStatus{
+		FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1,
+	})
+	fastlet.runtimes[string(current.UID)] = "running"
+	require.NoError(t, reconciler.Delete(t.Context(), current))
+
+	counting.gets.Store(0)
+	// Pass 1: runtime delete starts; Pass 2: runtime gone and finalizer removed.
+	_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	require.Zero(t, counting.gets.Load(), "reconcileDeletion must not issue uncached durableClient.Get when cached status matches assignment")
+	var deleted apiv1alpha2.Sandbox
+	err = reconciler.Get(t.Context(), client.ObjectKeyFromObject(current), &deleted)
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestPlacementAffinityReleasesWhenCallerOCIManifestRefIsNonCanonical(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	const digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	nonCanonicalRef := "oci://Registry.Example.COM/ns/snap:v1@" + digest
+	canonicalRef := "oci://registry.example.com/ns/snap@" + digest
+
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-noncanonical",
+			Namespace: "default",
+			UID:       "uid-noncanonical",
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: nonCanonicalRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(sandbox, assignment.PlacementAffinity{
+		Mode:              assignment.PlacementAffinityModeRequired,
+		FastletName:       "fastlet-a",
+		FastletPodUID:     "pod-a",
+		SourceManifestRef: nonCanonicalRef,
+	}))
+	require.Equal(t, []string{canonicalRef}, SandboxPlacementAffinityManifestRefIndexValues(sandbox))
+
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: "oci://REGISTRY.EXAMPLE.COM/ns/snap@" + digest,
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxPlacementAffinityManifestRefIndex, SandboxPlacementAffinityManifestRefIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(sandbox, snapshot).
+		Build()
+
+	reconciler := &SandboxReconciler{Client: k8sClient, Scheme: scheme}
+	reqs := reconciler.mapSnapshotToSandboxes(t.Context(), snapshot)
+	require.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-noncanonical"}}}, reqs)
+
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &current))
+	released, err := reconciler.releaseSatisfiedPlacementAffinity(t.Context(), &current)
+	require.NoError(t, err)
+	require.Empty(t, released.Annotations[assignment.AnnotationPlacementAffinity])
 }
