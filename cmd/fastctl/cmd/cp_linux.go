@@ -53,30 +53,45 @@ func createGroupDownload(parent, dir int) (*os.File, error) {
 	return file, nil
 }
 
-func preserveDownloadAccessACL(staged, destination int) error {
-	const access = "system.posix_acl_access"
-	size, err := unix.Fgetxattr(destination, access, nil)
+const downloadACL = "system.posix_acl_access"
+
+// A nil snapshot means ACLs are unsupported. An absent ACL must instead
+// clear any default entries inherited by the staged file.
+func readDownloadACL(fd int) ([]byte, error) {
+	size, err := unix.Fgetxattr(fd, downloadACL, nil)
 	switch {
 	case errors.Is(err, unix.ENOTSUP):
-		return nil
+		return nil, nil
 	case errors.Is(err, unix.ENODATA):
-		// A default ACL on the parent may have given the staged file
-		// named entries that were absent from the destination.
-		err := unix.Fremovexattr(staged, access)
+		return []byte{}, nil
+	case err != nil:
+		return nil, err
+	case size == 0:
+		return nil, errors.New("empty download ACL")
+	}
+	acl := make([]byte, size)
+	n, err := unix.Fgetxattr(fd, downloadACL, acl)
+	if err != nil {
+		return nil, err
+	}
+	if n != size {
+		return nil, errors.New("download ACL changed while reading")
+	}
+	return acl, nil
+}
+
+func setDownloadACL(staged int, acl []byte) error {
+	if acl == nil {
+		return nil
+	}
+	if len(acl) == 0 {
+		err := unix.Fremovexattr(staged, downloadACL)
 		if errors.Is(err, unix.ENODATA) {
 			return nil
 		}
 		return err
-	case err != nil:
-		return err
 	}
-
-	acl := make([]byte, size)
-	n, err := unix.Fgetxattr(destination, access, acl)
-	if err != nil {
-		return err
-	}
-	return unix.Fsetxattr(staged, access, acl[:n], 0)
+	return unix.Fsetxattr(staged, downloadACL, acl, 0)
 }
 
 const downloadSELinux = "security.selinux"

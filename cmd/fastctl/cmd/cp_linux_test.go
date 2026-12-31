@@ -140,6 +140,14 @@ func TestDownloadAccessACL(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	t.Run("named entry changed with unchanged mode and ctime", func(t *testing.T) {
+		grant := acl(6)
+		grant[14] = 4 // read access for the named user
+		checkDownloadACLChange(t,
+			func(path string) { setACL(t, path, access, grant) },
+			func(path string) { setACL(t, path, access, acl(6)) })
+	})
+
 	t.Run("existing access ACL", func(t *testing.T) {
 		local := filepath.Join(t.TempDir(), "target")
 		require.NoError(t, os.WriteFile(local, []byte("original"), 0o600))

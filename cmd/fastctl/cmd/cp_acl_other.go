@@ -22,6 +22,10 @@ func publishNewDownload(dir, parent int, name string) error {
 	return unix.Renameat(dir, stagedName, parent, name)
 }
 
-func preserveDownloadAccessACL(int, int) error {
+func readDownloadACL(int) ([]byte, error) {
+	return nil, nil
+}
+
+func setDownloadACL(int, []byte) error {
 	return nil
 }

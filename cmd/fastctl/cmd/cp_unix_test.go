@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestDownloadDestinationChanges(t *testing.T) {
@@ -200,4 +201,40 @@ func TestDownloadPreservesOwnership(t *testing.T) {
 		return
 	}
 	t.Skip("no alternate group available for the destination")
+}
+
+func checkDownloadACLChange(t *testing.T, initial, change func(string)) {
+	t.Helper()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o644))
+	initial(target)
+	parent, err := os.Open(dir)
+	require.NoError(t, err)
+	defer parent.Close()
+	fd := int(parent.Fd())
+	dst, err := openDownloadDestination(fd, "target")
+	require.NoError(t, err)
+	defer unix.Close(dst.fd)
+
+	out, err := os.Create(filepath.Join(dir, stagedName))
+	require.NoError(t, err)
+	defer out.Close()
+	var staged unix.Stat_t
+	require.NoError(t, unix.Fstat(int(out.Fd()), &staged))
+	require.NoError(t, dst.applyMetadata(out, &staged))
+	_, err = out.WriteString("replacement")
+	require.NoError(t, err)
+	change(target)
+	require.NoError(t, out.Close())
+
+	// Model a filesystem where both ACL changes fall in the same ctime tick.
+	var current unix.Stat_t
+	require.NoError(t, unix.Fstat(dst.fd, &current))
+	require.Equal(t, dst.stat.Mode, current.Mode)
+	dst.stat.Ctim = current.Ctim
+	require.ErrorContains(t, dst.publish(fd, fd, "target"), "ACL")
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(got))
 }

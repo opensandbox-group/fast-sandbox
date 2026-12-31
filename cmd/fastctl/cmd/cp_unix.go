@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -98,8 +99,14 @@ func (dst *downloadDestination) publish(dfd, pfd int, name string) error {
 	if dst.fd < 0 {
 		return publishNewDownload(dfd, pfd, name)
 	}
-	// Also reject in-place metadata changes: the original ACL or mode may
-	// have become more restrictive since we copied it.
+	// A named ACL entry can change without changing the mode or a coarse ctime.
+	acl, err := readDownloadACL(dst.fd)
+	if err != nil {
+		return fmt.Errorf("recheck download ACL for %q: %w", name, err)
+	}
+	if (acl == nil) != (dst.acl == nil) || !bytes.Equal(acl, dst.acl) {
+		return fmt.Errorf("download destination %q ACL changed", name)
+	}
 	var current unix.Stat_t
 	if err := unix.Fstatat(pfd, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
@@ -144,6 +151,7 @@ func createStagedDownload(parent, dir int, mode uint32) (*os.File, error) {
 type downloadDestination struct {
 	fd          int // -1 if the name was absent before the transfer.
 	stat        unix.Stat_t
+	acl         []byte
 	verifyLabel func() error
 }
 
@@ -172,7 +180,12 @@ func openDownloadDestination(parent int, name string) (downloadDestination, erro
 		_ = unix.Close(fd)
 		return downloadDestination{}, fmt.Errorf("download destination %q changed", name)
 	}
-	return downloadDestination{fd: fd, stat: existing}, nil
+	acl, err := readDownloadACL(fd)
+	if err != nil {
+		_ = unix.Close(fd)
+		return downloadDestination{}, fmt.Errorf("read download ACL for %q: %w", name, err)
+	}
+	return downloadDestination{fd: fd, stat: existing, acl: acl}, nil
 }
 
 func (dst *downloadDestination) applyMetadata(out *os.File, staged *unix.Stat_t) error {
@@ -182,7 +195,7 @@ func (dst *downloadDestination) applyMetadata(out *os.File, staged *unix.Stat_t)
 			return err
 		}
 	}
-	if err := preserveDownloadAccessACL(int(out.Fd()), dst.fd); err != nil {
+	if err := setDownloadACL(int(out.Fd()), dst.acl); err != nil {
 		return err
 	}
 	if err := out.Chmod(os.FileMode(existing.Mode & 0o777)); err != nil {

@@ -117,3 +117,11 @@ func TestDownloadPreservesDarwinACL(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadDarwinACLChangedWithSameCtime(t *testing.T) {
+	checkDownloadACLChange(t,
+		func(path string) { require.NoError(t, exec.Command("/bin/chmod", "-N", path).Run()) },
+		func(path string) {
+			require.NoError(t, exec.Command("/bin/chmod", "+a", "everyone deny append", path).Run())
+		})
+}
