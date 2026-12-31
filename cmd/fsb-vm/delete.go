@@ -43,9 +43,17 @@ func runDelete(ctx context.Context, sandboxID string) error {
 	defer release()
 
 	layout := newSandboxLayout(sandboxID)
-	state, err := readState(layout.home)
+	state, err := readDeleteState(layout.home)
 	if err != nil {
-		if !pathExists(layout.home) && !pathExists(layout.runtime) {
+		homeExists, homeErr := pathState(layout.home)
+		if homeErr != nil {
+			return fmt.Errorf("stat sandbox home %s: %w", layout.home, homeErr)
+		}
+		runtimeExists, runtimeErr := pathState(layout.runtime)
+		if runtimeErr != nil {
+			return fmt.Errorf("stat sandbox runtime %s: %w", layout.runtime, runtimeErr)
+		}
+		if !homeExists && !runtimeExists {
 			return fmt.Errorf("sandbox %q not found", sandboxID)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -133,17 +141,40 @@ func (l *lazyDeviceLister) release(ctx context.Context, token fastReleaseToken, 
 	return nil, relErr
 }
 
-var persistDeleteState = writeStateAtomic
+var (
+	readDeleteState    = readState
+	persistDeleteState = writeStateAtomic
+	lstatDeletePath    = os.Lstat
+)
+
+func pathState(path string) (bool, error) {
+	_, err := lstatDeletePath(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
 
 func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLayout, state *sandboxState) error {
 	var failures []error
 	persistState := func() (bool, error) {
 		// The home may already be gone (a create that crashed before its
-		// first write); there is nothing to record into then. Use atomic
-		// tmp+rename without fsync: process-crash retries see the renamed
-		// state.json in page cache, while a host reboot invalidates ublkd's
-		// socket generation stamp and falls back to /v1/list automatically.
-		if !pathExists(layout.home) {
+		// first write); there is nothing to record into then. Only treat
+		// confirmed ENOENT as absence; any other stat or write error must
+		// fail closed before releasing devices so a stale on-disk fast-release
+		// token can never outlive device ownership. Use atomic tmp+rename
+		// without fsync: process-crash retries see the renamed state.json in
+		// page cache, while a host reboot invalidates ublkd's socket stamp.
+		homeExists, statErr := pathState(layout.home)
+		if statErr != nil {
+			err := fmt.Errorf("stat sandbox home %s: %w", layout.home, statErr)
+			failures = append(failures, err)
+			return false, err
+		}
+		if !homeExists {
 			return false, nil
 		}
 		if err := persistDeleteState(layout.home, state); err != nil {
@@ -185,14 +216,15 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 	// Clear the one-shot fast-release socket tokens on disk before dialing
 	// /v1/release so an interrupted delete retry always falls back to /v1/list
 	// config matching and can never release a pooled dev_id recycled to another VM.
-	// If a valid token could not be cleared on disk, return a retryable error
-	// before either release path runs so ublkd cannot recycle dev_id while the
-	// stale token still sits on disk.
+	// Return any non-ENOENT stat or persistence error before either release path
+	// runs regardless of in-memory token flags: when state.json could not be read
+	// or home could not be stat'd, an on-disk token may still exist and must not
+	// survive past device release.
 	persisted, persistErr := persistState()
+	if persistErr != nil {
+		return errors.Join(failures...)
+	}
 	if !persisted {
-		if persistErr != nil && (rootfsToken.valid || snapToken.valid) {
-			return errors.Join(failures...)
-		}
 		rootfsToken.valid = false
 		snapToken.valid = false
 	}

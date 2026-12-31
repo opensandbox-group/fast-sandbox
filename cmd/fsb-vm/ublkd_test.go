@@ -618,4 +618,154 @@ func TestReleaseSandboxFastPathSkipsListAndFallsBackOnDaemonRebind(t *testing.T)
 		require.Equal(t, []int{7}, released, "retrying A after B owns dev_id 7 must never send a second release")
 		mu.Unlock()
 	})
+
+	t.Run("runDelete fails closed on read+write failure and non-ENOENT home Lstat error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			inject    func(layoutA sandboxLayout) (restore func())
+			wantError string
+		}{
+			{
+				name: "read and write state failure",
+				inject: func(_ sandboxLayout) func() {
+					origRead := readDeleteState
+					origPersist := persistDeleteState
+					readDeleteState = func(string) (sandboxState, error) {
+						return sandboxState{}, errors.New("injected state read failure")
+					}
+					persistDeleteState = func(string, *sandboxState) error {
+						return errors.New("injected state write failure")
+					}
+					return func() {
+						readDeleteState = origRead
+						persistDeleteState = origPersist
+					}
+				},
+				wantError: "injected state write failure",
+			},
+			{
+				name: "non-ENOENT home Lstat error after state read",
+				inject: func(layoutA sandboxLayout) func() {
+					origLstat := lstatDeletePath
+					lstatDeletePath = func(path string) (os.FileInfo, error) {
+						if path == layoutA.home {
+							return nil, &os.PathError{Op: "lstat", Path: path, Err: errors.New("injected home lstat I/O error")}
+						}
+						return origLstat(path)
+					}
+					return func() {
+						lstatDeletePath = origLstat
+					}
+				},
+				wantError: "injected home lstat I/O error",
+			},
+			{
+				name: "non-ENOENT home Lstat error with unreadable state",
+				inject: func(layoutA sandboxLayout) func() {
+					origRead := readDeleteState
+					origLstat := lstatDeletePath
+					readDeleteState = func(string) (sandboxState, error) {
+						return sandboxState{}, errors.New("injected state read failure")
+					}
+					lstatDeletePath = func(path string) (os.FileInfo, error) {
+						if path == layoutA.home {
+							return nil, &os.PathError{Op: "lstat", Path: path, Err: errors.New("injected home lstat I/O error")}
+						}
+						return origLstat(path)
+					}
+					return func() {
+						readDeleteState = origRead
+						lstatDeletePath = origLstat
+					}
+				},
+				wantError: "injected home lstat I/O error",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				withSandboxRoots(t)
+				layoutA := newSandboxLayout("sb-a")
+				require.NoError(t, claimSandbox(layoutA, "sb-a"))
+				layoutB := newSandboxLayout("sb-b")
+
+				sockDir, err := os.MkdirTemp("", "u")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+				sockPath := filepath.Join(sockDir, "ublkd.sock")
+
+				origSocket := global.ublkdSocket
+				global.ublkdSocket = sockPath
+				t.Cleanup(func() { global.ublkdSocket = origSocket })
+
+				stateA := &sandboxState{
+					SandboxID:            "sb-a",
+					Phase:                phaseRunning,
+					RootfsMetadataSHA256: "inline-meta-sha",
+					APISocket:            layoutA.apiSocket,
+				}
+				persistA := func() error { return writeState(layoutA.home, stateA) }
+
+				var (
+					mu       sync.Mutex
+					ownerOf7 = layoutA.rootfsConfig
+					released []int
+				)
+				ln, err := net.Listen("unix", sockPath)
+				require.NoError(t, err)
+				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch r.URL.Path {
+					case "/v1/acquire":
+						_, _ = w.Write([]byte(`{"ok":true,"dev_id":7,"dev":"/dev/ublkb7","mode":"exclusive","refcount":1}`))
+					case "/v1/list":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"ok": true,
+							"devices": []map[string]any{
+								{"dev_id": 7, "dev": "/dev/ublkb7", "config": ownerOf7},
+							},
+						})
+					case "/v1/release":
+						var body map[string]int
+						require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+						released = append(released, body["dev_id"])
+						if body["dev_id"] == 7 {
+							ownerOf7 = layoutB.rootfsConfig
+						}
+						_, _ = w.Write([]byte(`{"ok":true,"refcount":0}`))
+					}
+				})}
+				go func() { _ = srv.Serve(ln) }()
+				t.Cleanup(func() { _ = srv.Close() })
+
+				client := newUblkdClient(sockPath)
+				client.dialRetryBudget = time.Second
+				_, err = acquireSandboxDevice(context.Background(), client, layoutA.rootfsConfig, &stateA.Rootfs, persistA, persistA)
+				require.NoError(t, err)
+				require.NotNil(t, stateA.Rootfs.Socket)
+
+				restore := tc.inject(layoutA)
+				t.Cleanup(restore)
+
+				err = runDelete(context.Background(), "sb-a")
+				require.ErrorContains(t, err, tc.wantError)
+				mu.Lock()
+				require.Empty(t, released, "must not release dev_id 7 when on-disk token status is unknown or uncleared")
+				require.Equal(t, layoutA.rootfsConfig, ownerOf7)
+				mu.Unlock()
+
+				restore()
+				require.NoError(t, runDelete(context.Background(), "sb-a"))
+				mu.Lock()
+				require.Equal(t, []int{7}, released)
+				require.Equal(t, layoutB.rootfsConfig, ownerOf7)
+				mu.Unlock()
+
+				err = runDelete(context.Background(), "sb-a")
+				require.ErrorContains(t, err, "not found")
+				mu.Lock()
+				require.Equal(t, []int{7}, released, "retrying runDelete after B owns dev_id 7 must never send a second release")
+				mu.Unlock()
+			})
+		}
+	})
 }
