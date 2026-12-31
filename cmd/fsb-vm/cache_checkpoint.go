@@ -113,22 +113,34 @@ func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.Pu
 			return err
 		}
 	}
-	createdPins, err := cacheCheckpointMetadata(ref, pair, result, config, artifacts, pinDir, namespace)
+	createdPins, err := cacheCheckpointMetadata(ref, pair, result, config, artifacts, pinDir)
 	defer func() {
 		if retErr == nil {
 			return
 		}
 		for _, pin := range createdPins {
-			_ = os.Remove(pin)
+			_ = os.Remove(pin.path)
 		}
 	}()
 	if err != nil {
 		return err
 	}
+	// A failed trim must leave any earlier publication's index entry intact.
+	for _, pin := range createdPins {
+		if err := registerPinnedPublication(namespace, pin.ref, pin.suffix, pin.path); err != nil {
+			return err
+		}
+	}
 	return retainCheckpointLayersMode(ctx, layers, artifacts, pinDir, requiredLocal)
 }
 
-func cacheCheckpointMetadata(ref registry.Reference, pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir, namespace string) (createdPins []string, retErr error) {
+type checkpointManifestPin struct {
+	ref    registry.Reference
+	suffix string
+	path   string
+}
+
+func cacheCheckpointMetadata(ref registry.Reference, pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) (createdPins []checkpointManifestPin, retErr error) {
 	wroteMetadata := false
 	defer func() {
 		if wroteMetadata {
@@ -160,11 +172,10 @@ func cacheCheckpointMetadata(ref registry.Reference, pair *ocitemplate.Pair, res
 			return err
 		}
 		wroteMetadata = true
-		if pinPath == "" {
-			return nil
+		if pinPath != "" {
+			createdPins = append(createdPins, checkpointManifestPin{ref: ref, suffix: suffix, path: pinPath})
 		}
-		createdPins = append(createdPins, pinPath)
-		return registerPinnedPublication(namespace, ref, suffix, pinPath)
+		return nil
 	}
 	for _, reference := range pair.ImageRefs() {
 		imageRef, _ := parseRegistryReference(reference)
