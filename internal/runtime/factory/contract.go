@@ -7,12 +7,14 @@ import (
 	"fast-sandbox/internal/fastlet/podcgroup"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/registryconfig"
+	"fast-sandbox/internal/runtime/containerd"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type CapabilityReport = runtimecontract.CapabilityReport
 type CapabilityProber = runtimecontract.CapabilityProber
+type GPUConfig = containerd.GPUConfig
 
 // BackendConfig carries every runtime-backend dependency at construction time
 // so OpenBackend can assemble containerd or Firecracker DirectVM without
@@ -33,6 +35,7 @@ type BackendConfig struct {
 	AgentSocket       string
 	BoundedRootfsBoot bool
 	OwnerAnchorRoot   string
+	GPU               *GPUConfig
 	VolumeDriver      volumecontract.VolumeDriver
 }
 

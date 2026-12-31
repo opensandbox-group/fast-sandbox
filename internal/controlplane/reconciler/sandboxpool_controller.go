@@ -197,6 +197,11 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if prerequisites.infraInvalid {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
+	if err := validateActiveGPUAllocation(&pool, fastlets.active); err != nil {
+		logger.V(1).Info("pool GPU allocation change blocked while Fastlets are active", "reason", err.Error())
+		r.recordBlockedCondition(ctx, &pool, apiv1alpha2.PoolConditionRuntimeReady, apiv1alpha2.ReasonResourceProfileInvalid, err.Error())
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
 	settings, proxyResources, err := r.ensureFastletDependencies(ctx, &pool, prerequisites)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -249,7 +254,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedPool(
 	if pool.Generation != generation {
 		return ctrl.Result{RequeueAfter: drainRequeue}, nil
 	}
-	upgrade := r.planSlotBasedUpgrade(pool, pods, desiredPodHash, capacity.cappedTarget, demand.sandboxes, fastlets.upgradeDraining)
+	upgrade := r.planSlotBasedUpgrade(pool, pods, desiredPodHash, capacity.cappedTarget, demand, fastlets.upgradeDraining)
 	ordinaryDrains := ordinaryScaleDownDrains(pods, pool.Status.FastletRevision)
 	activePods := int32(len(pods) - countDrainingPods(pods))
 	desiredPods := capacity.cappedTarget
@@ -999,6 +1004,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		return ctrl.Result{RequeueAfter: drainRequeue}, handled, nil
 	}
 
+	isGPUPool := pool.Spec.SandboxResources.GPUs > 0
 	now := r.now()
 	awaitingAdmission := awaitingAdmissionByFastlet(demand.sandboxes, demand.observedFastlets, now)
 	timeout := r.DrainTimeout
@@ -1006,9 +1012,10 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		timeout = defaultDrainTimeout
 	}
 	for _, pod := range draining {
-		protectedUpgrade := pool.Spec.Runtime == apiv1alpha2.RuntimeFirecracker &&
-			pool.Spec.SandboxResources.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware &&
-			pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
+		plannedUpgrade := pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
+		protectedVMUpgrade := plannedUpgrade && pool.Spec.Runtime == apiv1alpha2.RuntimeFirecracker &&
+			pool.Spec.SandboxResources.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware
+		protectedUpgrade := protectedVMUpgrade || (plannedUpgrade && isGPUPool)
 		response, err := r.requestDrain(ctx, pod, true, pod.Annotations[placement.AnnotationDrainReason])
 		if err != nil {
 			// Re-fires every drain requeue until acked; the attempt counter
@@ -1029,12 +1036,12 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		legacy := legacyDrainResponse(response)
 		if err == nil {
 			if legacy {
-				empty, err = r.legacyDrainObservationEmpty(ctx, pod, protectedUpgrade)
+				empty, err = r.legacyDrainObservationEmpty(ctx, pod, protectedVMUpgrade)
 				if err != nil {
 					klog.FromContext(ctx).V(1).Error(err, "Fresh heartbeat after legacy drain ACK failed", "pod", pod.Name)
 				}
 			} else {
-				empty = drainResponseEmpty(response, protectedUpgrade)
+				empty = drainResponseEmpty(response, protectedVMUpgrade)
 			}
 			if observed && info.InFlightSlots != 0 {
 				empty = false
@@ -1069,7 +1076,6 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 	}
 	return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
 }
-
 func (r *SandboxPoolReconciler) startDrain(ctx context.Context, pod *corev1.Pod, reason string) error {
 	drainID, err := idgen.GenerateRequestID()
 	if err != nil {
@@ -1505,7 +1511,7 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 			return nil, fmt.Errorf("%s is a platform-owned sidecar name", container.Name)
 		}
 	}
-	if err := validatePlatformOwnedStorage(podSpec); err != nil {
+	if err := validatePlatformOwnedStorage(podSpec, pool.Spec.SandboxResources.GPUs > 0); err != nil {
 		return nil, err
 	}
 	if err := mergeNodeSelector(podSpec, profile.Deployment.NodeSelector); err != nil {
@@ -1745,6 +1751,10 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 		return nil, err
 	}
 
+	if err := applyGPUResources(pool, runtimePlan, podSpec); err != nil {
+		return nil, err
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: pool.Name + "-fastlet-",
@@ -1834,7 +1844,7 @@ type slotBasedUpgradePlan struct {
 
 func (r *SandboxPoolReconciler) planSlotBasedUpgrade(
 	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, desiredHash string, target int32,
-	sandboxes []apiv1alpha2.Sandbox, upgradeDraining bool,
+	demand poolDemand, upgradeDraining bool,
 ) slotBasedUpgradePlan {
 	var oldPods []*corev1.Pod
 	var currentPods []corev1.Pod
@@ -1859,13 +1869,19 @@ func (r *SandboxPoolReconciler) planSlotBasedUpgrade(
 	if len(currentPods) == 0 {
 		return plan
 	}
-	if !currentTemplatePodsReady(currentPods, desiredHash, r.Registry) {
+	var currentReady bool
+	if pool.Spec.SandboxResources.GPUs > 0 {
+		currentReady = gpuCurrentTemplatePodsReady(currentPods, desiredHash, demand.observedFastlets, demand.observedAt)
+	} else {
+		currentReady = currentTemplatePodsReady(currentPods, desiredHash, r.Registry)
+	}
+	if !currentReady {
 		return slotBasedUpgradePlan{waiting: true}
 	}
 	// After cutover, old-template Fastlets cannot satisfy new placement even
 	// when their remaining capacity counts towards the Pool replica floor.
 	if int32(len(oldPods)+len(currentPods)-1) >= target {
-		active := activeAssignmentsByPod(sandboxes, pool.Name)
+		active := activeAssignmentsByPod(demand.sandboxes, pool.Name)
 		sort.Slice(oldPods, func(i, j int) bool {
 			left, right := active[podIdentity(oldPods[i])], active[podIdentity(oldPods[j])]
 			if left != right {
@@ -1941,7 +1957,8 @@ func componentLogVolumes() []corev1.Volume {
 	}
 }
 
-func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
+func validatePlatformOwnedStorage(podSpec *corev1.PodSpec, hasGPU bool) error {
+	var gpuPaths map[string]string
 	reservedVolumes := map[string]string{
 		tmpVolumeName:                 tmpDir,
 		infraToolsVolumeName:          infraHostPath,
@@ -1956,6 +1973,12 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 		componentlog.LogVolumeName:    componentlog.LogDirectory,
 		fastletAuthTokenVolumeName:    fastletAuthTokenMountPath,
 	}
+	if hasGPU {
+		gpuPaths = reservedGPUStoragePaths()
+		for name, path := range gpuPaths {
+			reservedVolumes[name] = path
+		}
+	}
 	for _, volume := range podSpec.Volumes {
 		if _, reserved := reservedVolumes[volume.Name]; reserved {
 			return fmt.Errorf("%s is a platform-owned volume name", volume.Name)
@@ -1963,8 +1986,9 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 	}
 	for _, container := range append(append([]corev1.Container(nil), podSpec.InitContainers...), podSpec.Containers...) {
 		for _, mount := range container.VolumeMounts {
+			cleanMountPath := filepath.Clean(mount.MountPath)
 			for name, path := range reservedVolumes {
-				if mount.Name == name || mount.MountPath == path {
+				if mount.Name == name || cleanMountPath == filepath.Clean(path) {
 					return fmt.Errorf("container %q uses volume name %s or mount path %s reserved by the platform", container.Name, name, path)
 				}
 			}
@@ -1972,8 +1996,14 @@ func validatePlatformOwnedStorage(podSpec *corev1.PodSpec) error {
 			// subPath mount of any template volume can shadow an individual file
 			// inside it, and containerd applies the parent directory before the
 			// subpath. Reject everything at or under the directory.
-			if strings.HasPrefix(filepath.Clean(mount.MountPath)+"/", fastletAuthTokenMountPath+"/") {
+			if strings.HasPrefix(cleanMountPath+"/", fastletAuthTokenMountPath+"/") {
 				return fmt.Errorf("container %q mounts %q inside the projected credential directory %s", container.Name, mount.MountPath, fastletAuthTokenMountPath)
+			}
+			for _, gpuPath := range gpuPaths {
+				cleanGPUPath := filepath.Clean(gpuPath)
+				if strings.HasPrefix(cleanMountPath+"/", cleanGPUPath+"/") {
+					return fmt.Errorf("container %q mounts %q inside platform-owned GPU directory %s", container.Name, mount.MountPath, cleanGPUPath)
+				}
 			}
 		}
 	}
@@ -2582,7 +2612,7 @@ func appendControllerNetworkCIDREnv(env []corev1.EnvVar) []corev1.EnvVar {
 func removeRuntimeOwnedEnv(env []corev1.EnvVar) []corev1.EnvVar {
 	result := env[:0]
 	for _, item := range env {
-		if _, owned := runtimeOwnedEnv[item.Name]; owned {
+		if _, owned := runtimeOwnedEnv[item.Name]; owned || strings.HasPrefix(item.Name, "FAST_SANDBOX_GPU_") {
 			continue
 		}
 		result = append(result, item)
@@ -2737,7 +2767,8 @@ func mergeRuntimeHostPaths(podSpec *corev1.PodSpec, container *corev1.Container,
 				continue
 			}
 			volumeFound = true
-			if volume.HostPath == nil || volume.HostPath.Path != requirement.HostPath {
+			if volume.HostPath == nil || volume.HostPath.Path != requirement.HostPath ||
+				hostPathType(volume.HostPath.Type) != requirement.Type {
 				return fmt.Errorf("fastletTemplate volume %q conflicts with runtime host path %q", requirement.Name, requirement.HostPath)
 			}
 		}
@@ -2753,13 +2784,18 @@ func mergeRuntimeHostPaths(podSpec *corev1.PodSpec, container *corev1.Container,
 
 		mountFound := false
 		for _, mount := range container.VolumeMounts {
+			cleanMountPath := filepath.Clean(mount.MountPath)
+			cleanReqPath := filepath.Clean(requirement.MountPath)
 			if mount.Name == requirement.Name {
 				mountFound = true
-				if mount.MountPath != requirement.MountPath || mount.ReadOnly != requirement.ReadOnly ||
+				// Reject subPath/subPathExpr so a template cannot redirect a shared
+				// node hostPath (such as runtime sockets or GPU lease state) into an isolated subdirectory.
+				if cleanMountPath != cleanReqPath || mount.ReadOnly != requirement.ReadOnly ||
+					mount.SubPath != "" || mount.SubPathExpr != "" ||
 					mountPropagation(mount.MountPropagation) != requirement.MountPropagation {
 					return fmt.Errorf("fastletTemplate mount %q conflicts with runtime mount %q", requirement.Name, requirement.MountPath)
 				}
-			} else if mount.MountPath == requirement.MountPath {
+			} else if cleanMountPath == cleanReqPath {
 				return fmt.Errorf("fastletTemplate mount path %q is reserved by runtime volume %q", requirement.MountPath, requirement.Name)
 			}
 		}
@@ -2776,6 +2812,13 @@ func mergeRuntimeHostPaths(podSpec *corev1.PodSpec, container *corev1.Container,
 }
 
 func mountPropagation(value *corev1.MountPropagationMode) corev1.MountPropagationMode {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func hostPathType(value *corev1.HostPathType) corev1.HostPathType {
 	if value == nil {
 		return ""
 	}

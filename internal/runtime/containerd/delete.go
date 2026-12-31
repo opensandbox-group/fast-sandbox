@@ -8,12 +8,14 @@ import (
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/errdefs"
 	"k8s.io/klog/v2"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // sandboxTeardown is the ownership scope of one UID-level teardown. The
@@ -24,7 +26,15 @@ import (
 type sandboxTeardown struct {
 	sandboxID string
 	anchor    *ownerAnchor
+	identity  *fastletapi.SandboxIdentity
 	owner     fastletnetwork.Owner
+}
+
+func (s *sandboxTeardown) localIdentity() *fastletapi.SandboxIdentity {
+	if s.anchor != nil {
+		return &s.anchor.Identity
+	}
+	return s.identity
 }
 
 // deleteSandboxLocked performs the teardown with the UID lifecycle lock held.
@@ -57,6 +67,15 @@ func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID s
 	if err != nil {
 		return nil, err
 	}
+	var localIdentity fastletapi.SandboxIdentity
+	if anchor != nil {
+		localIdentity = anchor.Identity
+	} else if hasSlot {
+		localIdentity = identityFromOwner(slot.Owner, r.fastletPodUID)
+	}
+	if localIdentity.SandboxUID != "" && r.isNewerForeignGPUContainer(live, localIdentity) {
+		live = nil
+	}
 	switch {
 	case live != nil:
 		if anchor == nil || !sameAnchorAttempt(anchor.Identity, live.Config.Identity) {
@@ -75,6 +94,16 @@ func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID s
 			}
 		}
 	case anchor == nil:
+		if r.gpuManager != nil {
+			lease, hasLease, leaseErr := r.lookupGPULease(sandboxID)
+			if leaseErr != nil {
+				return nil, fmt.Errorf("lookup GPU lease: %w", leaseErr)
+			}
+			if hasLease && lease.Owner.FastletPodUID == r.fastletPodUID {
+				owner := lease.Owner
+				scope.identity = &owner
+			}
+		}
 		// Nothing is owned at UID level beyond what the containerd teardown
 		// verifies itself; there is no ownership to persist.
 		return scope, nil
@@ -100,12 +129,19 @@ func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID s
 // failing step does not hide another; the anchor, when present, is removed
 // only when every step is confirmed, keeping the teardown retryable.
 func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardown) error {
-	if err := r.deleteContainerdSandbox(ctx, scope.sandboxID); err != nil {
+	if err := r.deleteContainerdSandbox(ctx, scope.sandboxID, scope.localIdentity()); err != nil {
 		return err
 	}
 	var cleanupErrs []error
+	if err := r.reconcileGPULeaseForTeardown(ctx, scope); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
 	if r.infraMgr != nil {
-		if err := r.infraMgr.RemoveSandboxInstances(scope.sandboxID); err != nil {
+		if scope.anchor != nil {
+			if err := r.infraMgr.RemoveInstance(&fastletapi.RuntimeSandboxConfig{Identity: scope.anchor.Identity}); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("remove Infra instance state: %w", err))
+			}
+		} else if err := r.infraMgr.RemoveSandboxInstances(scope.sandboxID); err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove Infra instance state: %w", err))
 		}
 	}
@@ -130,13 +166,57 @@ func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandb
 	return nil
 }
 
-func (r *BackendRuntime) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
+var errOwnedByNewerForeignGPU = errors.New("sandbox UID is now owned by a newer foreign GPU attempt")
+
+func (r *BackendRuntime) reconcileGPULeaseForTeardown(ctx context.Context, scope *sandboxTeardown) error {
+	lease, hasGPULease, err := r.lookupGPULease(scope.sandboxID)
+	if err != nil {
+		return fmt.Errorf("lookup GPU lease: %w", err)
+	}
+	if !hasGPULease {
+		return nil
+	}
+	if lease.Owner.FastletPodUID != r.fastletPodUID {
+		var local *fastletapi.SandboxIdentity
+		if scope.anchor != nil {
+			local = &scope.anchor.Identity
+		}
+		return r.reconcileForeignGPULease(ctx, lease, local)
+	}
+	if scope.anchor != nil && !lease.MatchesOwner(scope.anchor.Identity) {
+		return errors.New("GPU lease belongs to a different runtime instance")
+	}
+	if err := r.releaseGPULease(ctx, lease); err != nil {
+		return fmt.Errorf("release GPU lease: %w", err)
+	}
+	return nil
+}
+
+func (r *BackendRuntime) deleteContainerdSandbox(ctx context.Context, sandboxID string, localIdentity *fastletapi.SandboxIdentity) error {
 	ctx = r.withNamespace(ctx)
+	var validate func(containers.Container) error
+	if r.gpuManager != nil {
+		validate = func(info containers.Container) error {
+			if info.Labels["fast-sandbox.io/gpu-devices"] != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID {
+				if localIdentity != nil {
+					if meta, metaErr := sandboxMetadataFromInfo(sandboxID, info); metaErr == nil && r.isNewerForeignGPUContainer(meta, *localIdentity) {
+						return errOwnedByNewerForeignGPU
+					}
+				}
+				return errors.New("cannot delete a GPU runtime owned by another Fastlet")
+			}
+			return nil
+		}
+	}
 	if err := ensureContainerdSandboxAbsent(
 		ctx,
-		containerdDeleteClient{client: r.client, snapshotter: r.snapshotter()},
+		containerdDeleteClient{
+			client:      r.client,
+			snapshotter: r.snapshotter(),
+			validate:    validate,
+		},
 		sandboxID,
-		snapShotName(sandboxID),
+		sandboxSnapshotName(sandboxID, localIdentity, r.gpuManager != nil),
 		waitStopTimeout,
 	); err != nil {
 		return err
@@ -161,6 +241,7 @@ type containerdDeleteBackend interface {
 }
 
 type containerdDeleteContainer interface {
+	SnapshotKey() string
 	Task(context.Context) (containerdDeleteTask, error)
 	Delete(context.Context) error
 }
@@ -175,6 +256,7 @@ type containerdDeleteTask interface {
 type containerdDeleteClient struct {
 	client      *containerd.Client
 	snapshotter string
+	validate    func(containers.Container) error
 }
 
 func (b containerdDeleteClient) LoadContainer(ctx context.Context, id string) (containerdDeleteContainer, error) {
@@ -182,7 +264,16 @@ func (b containerdDeleteClient) LoadContainer(ctx context.Context, id string) (c
 	if err != nil {
 		return nil, err
 	}
-	return containerdDeleteContainerAdapter{container: c}, nil
+	info, err := c.Info(ctx, containerd.WithoutRefreshedMetadata)
+	if err != nil {
+		return nil, err
+	}
+	if b.validate != nil {
+		if err := b.validate(info); err != nil {
+			return nil, err
+		}
+	}
+	return containerdDeleteContainerAdapter{container: c, snapshotKey: info.SnapshotKey}, nil
 }
 
 func (b containerdDeleteClient) RemoveSnapshot(ctx context.Context, name string) error {
@@ -195,7 +286,12 @@ func (b containerdDeleteClient) StatSnapshot(ctx context.Context, name string) e
 }
 
 type containerdDeleteContainerAdapter struct {
-	container containerd.Container
+	container   containerd.Container
+	snapshotKey string
+}
+
+func (c containerdDeleteContainerAdapter) SnapshotKey() string {
+	return c.snapshotKey
 }
 
 func (c containerdDeleteContainerAdapter) Task(ctx context.Context) (containerdDeleteTask, error) {
@@ -242,25 +338,33 @@ func ensureContainerdSandboxAbsent(
 	gracePeriod time.Duration,
 ) error {
 	container, err := backend.LoadContainer(ctx, sandboxID)
-	if err != nil && !errdefs.IsNotFound(err) {
+	foreignTakeover := errors.Is(err, errOwnedByNewerForeignGPU)
+	if err != nil && !errdefs.IsNotFound(err) && !foreignTakeover {
 		// An unknown load failure does not prove absence. Removing the snapshot in
 		// this state could damage a container which is still live but unreadable.
 		return fmt.Errorf("load container %q before deletion: %w", sandboxID, err)
 	}
+	if foreignTakeover && snapshotName == snapShotName(sandboxID) {
+		return nil
+	}
 
 	var cleanupErrs []error
+	targetSnapshot := snapshotName
 	if err == nil {
+		if key := container.SnapshotKey(); key != "" {
+			targetSnapshot = key
+		}
 		cleanupErrs = append(cleanupErrs, deleteContainerdTask(ctx, container, sandboxID, gracePeriod)...)
 		if deleteErr := container.Delete(ctx); deleteErr != nil && !errdefs.IsNotFound(deleteErr) {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("delete container %q: %w", sandboxID, deleteErr))
 		}
 	}
 
-	if snapshotErr := backend.RemoveSnapshot(ctx, snapshotName); snapshotErr != nil && !errdefs.IsNotFound(snapshotErr) {
-		cleanupErrs = append(cleanupErrs, fmt.Errorf("remove snapshot %q: %w", snapshotName, snapshotErr))
+	if snapshotErr := backend.RemoveSnapshot(ctx, targetSnapshot); snapshotErr != nil && !errdefs.IsNotFound(snapshotErr) {
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("remove snapshot %q: %w", targetSnapshot, snapshotErr))
 	}
 
-	verificationErr := verifyContainerdSandboxAbsent(ctx, backend, sandboxID, snapshotName)
+	verificationErr := verifyContainerdSandboxAbsent(ctx, backend, sandboxID, targetSnapshot)
 	if verificationErr == nil {
 		if len(cleanupErrs) > 0 {
 			klog.InfoS("containerd deletion converged after cleanup errors", "sandbox", sandboxID, "errors", errors.Join(cleanupErrs...))
@@ -336,7 +440,7 @@ func verifyContainerdSandboxAbsent(ctx context.Context, backend containerdDelete
 	var verificationErrs []error
 	if _, err := backend.LoadContainer(ctx, sandboxID); err == nil {
 		verificationErrs = append(verificationErrs, fmt.Errorf("container %q still exists after deletion", sandboxID))
-	} else if !errdefs.IsNotFound(err) {
+	} else if !errdefs.IsNotFound(err) && !errors.Is(err, errOwnedByNewerForeignGPU) {
 		verificationErrs = append(verificationErrs, fmt.Errorf("verify container %q deletion: %w", sandboxID, err))
 	}
 	if err := backend.StatSnapshot(ctx, snapshotName); err == nil {

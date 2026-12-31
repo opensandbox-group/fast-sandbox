@@ -2,6 +2,7 @@ package containerd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -10,6 +11,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	"fast-sandbox/internal/fastlet/gpu"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
@@ -19,6 +21,14 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+// GPUConfig enables exclusive NVIDIA GPU discovery, CDI validation, and
+// durable device leases for the containerd container runtime.
+type GPUConfig struct {
+	Profile         apiv1alpha2.SandboxResourceProfile
+	ContainerName   string
+	ExpectedDevices int
+}
 
 // BackendConfig carries every dependency of the containerd backend at
 // construction time: there are no setters and no environment lookups on the
@@ -52,6 +62,8 @@ type BackendConfig struct {
 	NodeCleanup      nodecleanup.RuntimeProcessCleaner
 	// OwnerAnchorRoot overrides defaultOwnerAnchorRoot when set.
 	OwnerAnchorRoot string
+	// GPU enables exclusive NVIDIA GPU allocation when non-nil with GPUs > 0.
+	GPU *GPUConfig
 }
 
 // AssembledBackend carries the configured backend plus its independently
@@ -109,27 +121,44 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		ownsClient = true
 	}
 
+	if cfg.GPU != nil && cfg.GPU.Profile.GPUs > 0 {
+		if err := runtime.ConfigureGPU(ctx, cfg.GPU.Profile, cfg.GPU.ContainerName, cfg.GPU.ExpectedDevices); err != nil {
+			if ownsClient && runtime.client != nil {
+				err = errors.Join(err, runtime.client.Close())
+			}
+			return AssembledBackend{}, err
+		}
+	}
+
 	runtime.probe = runtime.probeCapabilities
+	capabilities := runtimecontract.Capabilities{
+		// Containerd cannot snapshot a running Sandbox or create from a
+		// RootfsOnly artifact, so Node stays empty and every capability
+		// the profile does not serve stays nil: Fastlet then rejects the
+		// corresponding requests instead of falling back partially.
+		Node:              runtimecontract.NodeCapabilities{},
+		Cache:             runtime,
+		Access:            runtime,
+		ResourceAdmission: runtime,
+	}
+	if runtime.gpuManager != nil {
+		capabilities.TerminalFailure = runtime
+	}
 	return AssembledBackend{
 		Backend: runtimecontract.Backend{
-			Runtime: runtime,
-			Capabilities: runtimecontract.Capabilities{
-				// Containerd cannot snapshot a running Sandbox or create from a
-				// RootfsOnly artifact, so Node stays empty and every capability
-				// the profile does not serve stays nil: Fastlet then rejects the
-				// corresponding requests instead of falling back partially.
-				Node:              runtimecontract.NodeCapabilities{},
-				Cache:             runtime,
-				Access:            runtime,
-				ResourceAdmission: runtime,
-			},
+			Runtime:      runtime,
+			Capabilities: capabilities,
 		},
 		Probe: runtime.probe,
 		Close: func() error {
-			if !ownsClient || runtime.client == nil {
-				return nil
+			var closeErr error
+			if ownsClient && runtime.client != nil {
+				closeErr = runtime.client.Close()
 			}
-			return runtime.client.Close()
+			if runtime.gpuManager != nil {
+				closeErr = errors.Join(closeErr, runtime.gpuManager.Close())
+			}
+			return closeErr
 		},
 	}, nil
 }
@@ -140,6 +169,8 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 // probe is the health check Recover gates on; OpenBackend binds it to the
 // same probe it exposes on AssembledBackend.
 type BackendRuntime struct {
+	gpuManager         *gpu.Manager
+	gpuCgroupRoot      string
 	socketPath         string
 	client             *containerd.Client
 	fastletPodName     string
@@ -243,18 +274,27 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 	}
 	defer release()
 
-	current, err := r.lookupOwnedIdentity(ctx, identity.SandboxUID)
+	hasGPULease, err := r.reconcileGPULeaseForDelete(ctx, identity)
+	if err != nil {
+		return err
+	}
+
+	current, currentIsGPU, err := r.lookupOwnedIdentity(ctx, identity)
 	if err != nil {
 		return err
 	}
 	slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID)
-	if current == nil && !hasSlot {
+	if current == nil && !hasSlot && !hasGPULease {
 		return nil
 	}
 	if current != nil {
 		ownedIdentity := *current
-		runtimecontract.NormalizeLegacyIdentity(&ownedIdentity)
-		if !runtimecontract.SameRuntimeIdentity(ownedIdentity, identity) {
+		isGPU := hasGPULease || currentIsGPU
+		if !isGPU {
+			runtimecontract.NormalizeLegacyIdentity(&ownedIdentity)
+		}
+		podMismatch := isGPU && (ownedIdentity.FastletPodUID == "" || ownedIdentity.FastletPodUID != r.fastletPodUID)
+		if podMismatch || !runtimecontract.SameRuntimeIdentity(ownedIdentity, identity) {
 			err := fmt.Errorf("%w: delete target %s does not match durable attempt", ErrIdentityMismatch, identity.SandboxUID)
 			logIdentityRejection(ctx, err, "rejected expired Sandbox delete: durable attempt does not match the requested identity",
 				identity, ownedIdentity)
@@ -406,27 +446,27 @@ func (r *BackendRuntime) validatePodScope(identity fastletapi.SandboxIdentity) e
 // anchor. A nil identity with a nil error means nothing is owned under this
 // UID and the delete is idempotent. Any unreadable evidence fails closed.
 // The caller holds the Sandbox UID lifecycle lock.
-func (r *BackendRuntime) lookupOwnedIdentity(ctx context.Context, sandboxUID string) (*fastletapi.SandboxIdentity, error) {
+func (r *BackendRuntime) lookupOwnedIdentity(ctx context.Context, requested fastletapi.SandboxIdentity) (owned *fastletapi.SandboxIdentity, isGPU bool, err error) {
 	if r.client == nil {
-		return nil, ErrRuntimeNotInitialized
+		return nil, false, ErrRuntimeNotInitialized
 	}
-	live, err := r.loadSandboxMetadata(ctx, sandboxUID)
+	live, err := r.loadSandboxMetadata(ctx, requested.SandboxUID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if live != nil {
+	if live != nil && !r.isNewerForeignGPUContainer(live, requested) {
 		identity := live.Config.Identity
-		return &identity, nil
+		return &identity, live.Allocation.GPU != nil, nil
 	}
-	anchor, err := r.anchorStore().load(sandboxUID)
+	anchor, err := r.anchorStore().load(requested.SandboxUID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if anchor != nil {
 		identity := anchor.Identity
-		return &identity, nil
+		return &identity, anchor.Allocation.GPU != nil, nil
 	}
-	return nil, nil //nolint:nilnil // a UID with no surviving ownership evidence is idempotently absent
+	return nil, false, nil
 }
 
 // logIdentityRejection emits the single structured record for a fencing
@@ -456,7 +496,7 @@ func (r *BackendRuntime) projectSandbox(metadata *SandboxMetadata, taskAbsent bo
 	sandbox := &runtimecontract.Sandbox{
 		Config:                 config,
 		Allocation:             metadata.Allocation,
-		Observation:            r.observationFromPhase(metadata.Phase, taskAbsent),
+		Observation:            r.observationFromPhase(metadata.Phase, metadata.RuntimeMessage, taskAbsent),
 		RecoveryRequired:       metadata.RecoveryRequired,
 		BootRecoveryPending:    metadata.BootRecoveryPending,
 		Recovered:              metadata.Recovered,
@@ -484,7 +524,13 @@ func (r *BackendRuntime) projectSandbox(metadata *SandboxMetadata, taskAbsent bo
 // states map to ObservationUnknown with a diagnostic message: they must never
 // be reported as verified running, because route publication and cleanup
 // decisions hang off this verdict.
-func (r *BackendRuntime) observationFromPhase(phase string, taskAbsent bool) runtimecontract.RuntimeObservation {
+func (r *BackendRuntime) observationFromPhase(phase, message string, taskAbsent bool) runtimecontract.RuntimeObservation {
+	if phase == gpuFailedPhase {
+		return runtimecontract.RuntimeObservation{
+			State:   runtimecontract.ObservationTerminalFailed,
+			Message: message,
+		}
+	}
 	if taskAbsent && r.residualProcess != runtimecatalog.ResidualProcessNone {
 		return runtimecontract.RuntimeObservation{
 			State: runtimecontract.ObservationUnknown,
