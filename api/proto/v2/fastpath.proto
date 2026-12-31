@@ -392,6 +392,9 @@ message UpdateSandboxRequest {
     FailurePolicy failure_policy = 5;
     int32 recovery_timeout_seconds = 6;
     ReplaceActionBindings action_bindings = 7;
+    // Updates the paused checkpoint retention policy. While paused, recomputes
+    // paused_expires_at_unix_seconds from pause acceptance if not yet expired.
+    PausedRetentionPolicy paused_retention = 10;
   }
 
   map<string, string> metadata_upsert = 8;

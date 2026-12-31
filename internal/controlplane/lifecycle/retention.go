@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	ErrExpired               = errors.New("Sandbox lifetime has expired")
-	ErrInvalidResumeDeadline = errors.New("expires_at_unix_seconds must be in the future")
+	ErrExpired                = errors.New("Sandbox lifetime has expired")
+	ErrInvalidResumeDeadline  = errors.New("expires_at_unix_seconds must be in the future")
+	ErrPausedRetentionElapsed = errors.New("paused_retention duration has already elapsed since pause acceptance; delete the sandbox explicitly instead")
 )
 
 // RetentionConfig holds control-plane lifecycle retention and pause-recovery
@@ -328,6 +329,25 @@ func boundPausedDeadline(anchor time.Time, persisted *metav1.Time, cfg Retention
 	return persisted.DeepCopy()
 }
 
+func computePausedDeadline(anchor time.Time, policy *apiv1alpha2.PausedRetentionPolicy, cfg RetentionConfig) *metav1.Time {
+	if anchor.IsZero() {
+		return nil
+	}
+	clamped := clampPausedRetention(policy, cfg)
+	if clamped == nil || clamped.Mode != apiv1alpha2.PausedRetentionModeDuration || clamped.Duration == nil {
+		return nil
+	}
+	deadline := ceilSecond(anchor.UTC().Add(clamped.Duration.Duration))
+	return &deadline
+}
+
+func equalTimePtr(a, b *metav1.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Time.Equal(b.Time)
+}
+
 func legacyPausedDeadline(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *metav1.Time {
 	anchor := pausedAnchor(sandbox)
 	if sandbox.Status.Runtime.PausedExpireTime != nil {
@@ -447,11 +467,7 @@ func AcceptPauseWithOptions(sandbox *apiv1alpha2.Sandbox, requestID string, now 
 		anchor = sandbox.Status.Runtime.Checkpoint.PausedAt.UTC()
 	}
 	policy := EffectivePausedRetention(sandbox, cfg)
-	var pausedDeadline *metav1.Time
-	if policy.Mode == apiv1alpha2.PausedRetentionModeDuration && policy.Duration != nil {
-		value := ceilSecond(anchor.Add(policy.Duration.Duration))
-		pausedDeadline = &value
-	}
+	pausedDeadline := computePausedDeadline(anchor, policy, cfg)
 	record := &PauseRecord{
 		ID:                 fmt.Sprintf("%s/%s/%d", sandbox.UID, sandbox.ResourceVersion, sandbox.Generation),
 		RequestID:          requestID,
@@ -467,6 +483,116 @@ func AcceptPauseWithOptions(sandbox *apiv1alpha2.Sandbox, requestID string, now 
 	}
 	sandbox.Spec.State = apiv1alpha2.SandboxStatePaused
 	return record, nil
+}
+
+// ApplyPausedRetentionUpdate updates spec.pausedRetention and, when an active
+// pause is in effect, atomically recomputes PauseRecord.PausedExpireTime from
+// pause acceptance. It rejects resurrecting an already-expired pause and
+// rejects shortening an active pause below now so callers delete explicitly.
+func ApplyPausedRetentionUpdate(sandbox *apiv1alpha2.Sandbox, requested *apiv1alpha2.PausedRetentionPolicy, now time.Time, cfg RetentionConfig) error {
+	if requested == nil {
+		return errors.New("paused_retention is required")
+	}
+	if err := ValidatePausedRetention(requested, cfg); err != nil {
+		return err
+	}
+	if sandbox.Annotations[AnnotationExpiration] != "" || PausedExpired(sandbox) {
+		return ErrExpired
+	}
+	pause, err := ReadPause(sandbox)
+	if err != nil {
+		return err
+	}
+	if pause != nil {
+		if Expired(sandbox, now, cfg) {
+			return ErrExpired
+		}
+		newDeadline := computePausedDeadline(pause.AcceptedAt.Time, requested, cfg)
+		if newDeadline != nil && !newDeadline.Time.After(now) {
+			return ErrPausedRetentionElapsed
+		}
+		pause.PausedExpireTime = newDeadline.DeepCopy()
+		if err := setRecord(sandbox, AnnotationPause, pause); err != nil {
+			return err
+		}
+		sandbox.Spec.PausedRetention = requested.DeepCopy()
+		return nil
+	}
+	if LegacyPausedCheckpoint(sandbox) {
+		if Expired(sandbox, now, cfg) {
+			return ErrExpired
+		}
+		if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
+			anchorTime := now.UTC()
+			if anchor := pausedAnchor(sandbox); anchor != nil && !anchor.IsZero() {
+				anchorTime = anchor.UTC()
+			}
+			newDeadline := computePausedDeadline(anchorTime, requested, cfg)
+			if newDeadline != nil && !newDeadline.Time.After(now) {
+				return ErrPausedRetentionElapsed
+			}
+			record := &PauseRecord{
+				ID:                 fmt.Sprintf("%s/%s/%d", sandbox.UID, sandbox.ResourceVersion, sandbox.Generation),
+				PreGeneration:      sandbox.Generation,
+				AcceptedAt:         metav1.NewMicroTime(anchorTime),
+				OriginalExpireTime: RuntimeExpiration(sandbox).DeepCopy(),
+				SpecExpireTime:     sandbox.Spec.ExpireTime.DeepCopy(),
+				PausedExpireTime:   newDeadline,
+			}
+			if err := setRecord(sandbox, AnnotationPause, record); err != nil {
+				return err
+			}
+		}
+		sandbox.Spec.PausedRetention = requested.DeepCopy()
+		return nil
+	}
+	sandbox.Spec.PausedRetention = requested.DeepCopy()
+	return nil
+}
+
+// PausedRetentionNeedsSync reports whether a paused Sandbox's spec.pausedRetention
+// diverges from the active PauseRecord deadline and the pause has not yet
+// expired under its existing deadline.
+func PausedRetentionNeedsSync(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg RetentionConfig) bool {
+	if sandbox == nil || sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || sandbox.Annotations[AnnotationExpiration] != "" {
+		return false
+	}
+	pause, err := ReadPause(sandbox)
+	if err != nil || pause == nil {
+		return false
+	}
+	currentDeadline := boundPausedDeadline(pause.AcceptedAt.Time, pause.PausedExpireTime, cfg)
+	if currentDeadline != nil && !now.Before(currentDeadline.Time) {
+		return false
+	}
+	wantDeadline := computePausedDeadline(pause.AcceptedAt.Time, EffectivePausedRetention(sandbox, cfg), cfg)
+	return !equalTimePtr(currentDeadline, wantDeadline)
+}
+
+// SyncPausedRetentionDeadline reconciles a declarative spec.pausedRetention
+// update into the active PauseRecord. It never extends a pause that has already
+// elapsed under its previous deadline.
+func SyncPausedRetentionDeadline(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg RetentionConfig) (bool, error) {
+	if sandbox == nil || sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || sandbox.Annotations[AnnotationExpiration] != "" {
+		return false, nil
+	}
+	pause, err := ReadPause(sandbox)
+	if err != nil || pause == nil {
+		return false, err
+	}
+	currentDeadline := boundPausedDeadline(pause.AcceptedAt.Time, pause.PausedExpireTime, cfg)
+	wantDeadline := computePausedDeadline(pause.AcceptedAt.Time, EffectivePausedRetention(sandbox, cfg), cfg)
+	if equalTimePtr(currentDeadline, wantDeadline) {
+		return false, nil
+	}
+	if currentDeadline != nil && !now.Before(currentDeadline.Time) {
+		return false, nil
+	}
+	pause.PausedExpireTime = wantDeadline.DeepCopy()
+	if err := setRecord(sandbox, AnnotationPause, pause); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // PauseTimedOut reports whether a pre-release pause (no committed checkpoint)

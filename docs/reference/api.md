@@ -49,7 +49,7 @@ spec:
 | `envs` | No | Kubernetes `EnvVar` array |
 | `workingDir` | No | User process working directory |
 | `expireTime` | No | Active runtime deadline while `Running`/`Resuming`; suspended on pause and replaced atomically on resume |
-| `pausedRetention` | No | Immutable paused-checkpoint retention policy (`mode: Duration\|Unlimited`, `duration`); omission materializes `--default-paused-retention` (default 90 days) |
+| `pausedRetention` | No | Mutable paused-checkpoint retention policy (`mode: Duration\|Unlimited`, `duration`); omission materializes `--default-paused-retention` (default 90 days); updates while paused recompute `status.runtime.pausedExpireTime` from pause acceptance when not yet expired |
 | `failurePolicy` | No | `Manual` or `AutoRecreate`; default `Manual` |
 | `recoveryTimeoutSeconds` | No | Durable delay before recovery action; default 60 |
 | `resetRevision` | No | Opaque monotonic reset trigger |
@@ -371,7 +371,7 @@ The protobuf contract is
 | `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`snapshot_name`, or CR-independent `artifact` + `source_limits`; `Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
 | `GetSandbox` | Fenced point-in-time live view from the assigned Fastlet |
 | `ListSandboxes` | Lightweight CRD-backed identity/generation summaries with metadata filtering |
-| `UpdateSandbox` | Asynchronously commit a typed desired-state mutation, complete ordered Binding replacement, or metadata upsert/delete; the returned generation is not an applied/Ready acknowledgement |
+| `UpdateSandbox` | Asynchronously commit a typed desired-state mutation (`expires_at_unix_seconds`, `paused_retention`, `reset_revision`, `failure_policy`, `recovery_timeout_seconds`), complete ordered Binding replacement, or metadata upsert/delete; the returned generation is not an applied/Ready acknowledgement |
 | `DeleteSandbox` | Submit declarative deletion |
 | `GetSandboxDiagnostics` | Lifecycle and Fastlet diagnostics, not process stdout |
 | `ResolveEndpoint` | Non-blocking resolution of a named component or raw user port in central/direct mode; requires live aggregate Ready |

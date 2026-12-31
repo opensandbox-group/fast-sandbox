@@ -60,7 +60,7 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 | `--kube-client-qps` | *(client-go default)* | API-server client rate limit in queries per second |
 | `--kube-client-burst` | *(client-go default)* | API-server client burst budget for the rate limiter |
 | `--default-paused-retention` | `2160h` (90 days) | Default paused checkpoint retention materialized on `CreateSandbox` when `paused_retention` is omitted (`0` selects `Unlimited`) |
-| `--max-paused-retention` | `0` (uncapped) | Cluster maximum paused retention; when `> 0`, rejects `Unlimited` and oversized `Duration` on FastPath `CreateSandbox` and clamps direct-CRD policies to the cap (keep strictly below artifact-store GC TTL) |
+| `--max-paused-retention` | `0` (uncapped) | Cluster maximum paused retention; when `> 0`, rejects `Unlimited` and oversized `Duration` on FastPath `CreateSandbox` and `UpdateSandbox` and clamps direct-CRD policies to the cap (keep strictly below artifact-store GC TTL) |
 | `--default-resume-timeout` | `30m` | Fresh runtime window granted when `ResumeSandbox` omits `expires_at_unix_seconds` on a Sandbox with a prior runtime deadline |
 | `--pause-timeout` | `5m` | Maximum time a pre-release `PAUSING` Sandbox may retry before rolling back `spec.state` to `Running` |
 | `--pause-rollback-grace` | `2m` | One-shot recovery grace window applied when a `PAUSING` failure or timeout rolls back past or near the original runtime `expireTime` (`0` disables grace) |

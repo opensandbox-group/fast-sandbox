@@ -166,6 +166,57 @@ func (s *Server) resolveCreatePausedRetention(request *fastpathv2.CreateSandboxR
 	return resolved, nil
 }
 
+func checkUpdatablePausedRetentionRuntimeState(state apiv1alpha2.RuntimeState) error {
+	switch state {
+	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and paused_retention cannot be updated; use resetRevision to start a fresh instance", state)
+	default:
+		return nil
+	}
+}
+
+func (s *Server) applyPausedRetentionUpdate(sandbox *apiv1alpha2.Sandbox, update *fastpathv2.PausedRetentionPolicy) error {
+	if update == nil || update.Mode == fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNSPECIFIED {
+		return status.Error(codes.InvalidArgument, "paused_retention mode is required (DURATION or UNLIMITED)")
+	}
+	requested, err := apiPausedRetentionFromProto(update)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	cfg := s.retentionConfig()
+	if err := lifecycle.ValidatePausedRetention(requested, cfg); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if sandbox.DeletionTimestamp != nil {
+		return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
+	}
+	if lifecycle.PausedExpired(sandbox) {
+		return status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired; use resetRevision to start a fresh instance")
+	}
+	if sandbox.Annotations[lifecycle.AnnotationExpiration] != "" {
+		return status.Error(codes.FailedPrecondition, "Sandbox lifetime has expired; use resetRevision to start a fresh instance")
+	}
+	if err := checkUpdatablePausedRetentionRuntimeState(sandbox.Status.Runtime.State); err != nil {
+		return err
+	}
+	// Reject updates during pre-release pause capture so metadata.generation stays
+	// stable for FastPath's generation-fenced rollbackPauseState.
+	if (sandbox.Spec.State == apiv1alpha2.SandboxStatePaused || sandbox.Annotations[lifecycle.AnnotationPause] != "") &&
+		sandbox.Status.Runtime.Checkpoint == nil {
+		return status.Error(codes.FailedPrecondition, "Sandbox pause is in progress; retry updating paused_retention after pause completes")
+	}
+	if err := lifecycle.ApplyPausedRetentionUpdate(sandbox, requested, s.clockNow(), cfg); err != nil {
+		if errors.Is(err, lifecycle.ErrExpired) {
+			return status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
+		}
+		if errors.Is(err, lifecycle.ErrPausedRetentionElapsed) {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		return status.Errorf(codes.Internal, "apply paused_retention update: %v", err)
+	}
+	return nil
+}
+
 func (s *Server) commitResumeSandbox(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (*apiv1alpha2.Sandbox, error) {
 	key := client.ObjectKeyFromObject(sandbox)
 	var updated apiv1alpha2.Sandbox

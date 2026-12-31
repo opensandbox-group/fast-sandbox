@@ -5908,6 +5908,17 @@ pause_retention_cross_expiry_and_new_ttl() {
 	rc=0; out="$(fastctl update e2e-ret-cross --expire-time $(( $(date +%s) + 600 )) 2>&1)" || rc=$?
 	[[ "$rc" -ne 0 ]] || fail "UpdateSandbox(expire-time) succeeded while Paused"
 
+	# Mutable pausedRetention: extending from 10m to 20m while Paused recomputes pausedExpireTime from pause acceptance.
+	local old_pet_unix new_pet_unix updated_json
+	old_pet_unix="$(jq -r '.sandbox.paused_expires_at_unix_seconds | tonumber' <<<"$paused_json")"
+	fastctl update e2e-ret-cross --paused-retention 20m >/dev/null
+	updated_json="$(fastctl get e2e-ret-cross -o json)"
+	new_pet_unix="$(jq -r '.sandbox.paused_expires_at_unix_seconds | tonumber' <<<"$updated_json")"
+	[[ "$new_pet_unix" -eq $(( old_pet_unix + 600 )) ]] \
+		|| fail "UpdateSandbox(paused-retention 20m) expected paused_expires_at=$(( old_pet_unix + 600 )), got $new_pet_unix"
+	jq -e '.sandbox.paused_retention.mode == 1 and (.sandbox.paused_retention.duration_seconds | tonumber) == 1200' <<<"$updated_json" >/dev/null \
+		|| fail "updated paused_retention policy mismatch: $updated_json"
+
 	# Wait past original runtime TTL AND restart controller to prove old TTL does not fire.
 	local wait_past=$(( orig_expire + 6 - $(date +%s) ))
 	if [[ "$wait_past" -gt 0 ]]; then
@@ -6030,6 +6041,11 @@ pause_retention_expiry_blocks_resume() {
 	[[ "$rc" -ne 0 ]] || fail "ResumeSandbox succeeded after paused retention expiry"
 	grep -qi "expired\|stopped\|FailedPrecondition" <<<"$out" \
 		|| fail "unexpected ResumeSandbox error after paused retention expiry: $out"
+
+	rc=0; out="$(fastctl update e2e-ret-expire --paused-retention 24h 2>&1)" || rc=$?
+	[[ "$rc" -ne 0 ]] || fail "UpdateSandbox(paused-retention) succeeded after paused retention expiry"
+	grep -qi "expired\|stopped\|FailedPrecondition" <<<"$out" \
+		|| fail "unexpected UpdateSandbox(paused-retention) error after paused retention expiry: $out"
 	pause_retention_cleanup_sandbox e2e-ret-expire
 	pass "paused retention expiry -> Stopped (Ready=False, Reason=Expired), checkpoint cleared, Resume rejected"
 }

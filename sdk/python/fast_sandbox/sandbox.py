@@ -71,3 +71,12 @@ class Sandbox:
         )
         self.generation = response.committed_generation
         return response
+
+    def set_paused_retention(self, paused_retention: int | str):
+        response = self._client.set_paused_retention(
+            self.name, paused_retention, self.namespace,
+            expected_generation=self.generation,
+            expected_uid=self.sandbox_uid,
+        )
+        self.generation = response.committed_generation
+        return response

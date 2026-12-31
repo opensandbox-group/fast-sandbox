@@ -1721,7 +1721,7 @@ func (s *Server) UpdateSandbox(ctx context.Context, request *fastpathv2.UpdateSa
 			return nil, status.Errorf(codes.InvalidArgument, "metadata delete key %q is invalid: %s", name, problems[0])
 		}
 	}
-	initial, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
+	initial, err := s.initialSandboxForUpdate(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -1776,6 +1776,16 @@ func (s *Server) UpdateSandbox(ctx context.Context, request *fastpathv2.UpdateSa
 	return &fastpathv2.UpdateSandboxResponse{Sandbox: protoIdentity(&updated), CommittedGeneration: updated.Generation}, nil
 }
 
+func (s *Server) initialSandboxForUpdate(ctx context.Context, request *fastpathv2.UpdateSandboxRequest) (*apiv1alpha2.Sandbox, error) {
+	if _, ok := request.Update.(*fastpathv2.UpdateSandboxRequest_PausedRetention); ok {
+		// paused_retention preconditions inspect Status.Runtime.State and
+		// Status.Runtime.Checkpoint, which advance via Status().Update without
+		// bumping metadata.generation; read durable state directly like ResumeSandbox.
+		return s.durableSandboxFromReference(ctx, request.Sandbox, request.ExpectedGeneration)
+	}
+	return s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
+}
+
 func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.UpdateSandboxRequest) error {
 	switch value := request.Update.(type) {
 	case nil:
@@ -1817,6 +1827,8 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		sandbox.Spec.RecoveryTimeoutSeconds = value.RecoveryTimeoutSeconds
 	case *fastpathv2.UpdateSandboxRequest_ActionBindings:
 		return s.applyActionBindingsUpdate(ctx, sandbox, value.ActionBindings)
+	case *fastpathv2.UpdateSandboxRequest_PausedRetention:
+		return s.applyPausedRetentionUpdate(sandbox, value.PausedRetention)
 	default:
 		return status.Error(codes.InvalidArgument, "unknown Sandbox update")
 	}
