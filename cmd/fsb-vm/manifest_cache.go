@@ -158,25 +158,8 @@ func readCachedManifest(path string, maxBytes int64) ([]byte, bool) {
 	return raw, true
 }
 
-func cacheImageManifest(path, reference string, raw []byte) error {
-	// fetchManifestJSON may have selected a platform manifest from an index.
-	// Never install that child's bytes under its parent's digest.
-	if !isCacheableImageManifest(path, reference, raw) {
-		return nil
-	}
-	return cacheManifestFile(path, raw)
-}
-
-func cacheImageManifestPinned(path, reference string, raw []byte, pinPath string) error {
-	if pinPath == "" {
-		return cacheImageManifest(path, reference, raw)
-	}
-	if !isCacheableImageManifest(path, reference, raw) {
-		return fmt.Errorf("cannot pin manifest: digest mismatch for %s", reference)
-	}
-	return cacheManifestFilePinned(path, raw, pinPath)
-}
-
+// fetchManifestJSON may select a platform manifest from an index. Never
+// install that child's bytes under its parent's digest.
 func isCacheableImageManifest(path, reference string, raw []byte) bool {
 	return path != "" && digest.FromBytes(raw).String() == reference
 }
@@ -310,19 +293,7 @@ func writeUnpinnedManifestFile(path string, raw []byte) error {
 	return writeFileAtomic(path, raw, 0o600)
 }
 
-// cacheManifestFilePinned writes raw into path and pins it via hardlink at
-// pinPath under the manifest cache lock before LRU eviction runs, so Nlink >= 2
-// holds without an eviction race against concurrent trimmers.
-func cacheManifestFilePinned(path string, raw []byte, pinPath string) error {
-	if pinPath == "" {
-		return cacheManifestFile(path, raw)
-	}
-	if err := writePinnedManifestFile(path, raw, pinPath); err != nil {
-		return err
-	}
-	return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
-}
-
+// Write and pin under the same lock so concurrent eviction sees Nlink >= 2.
 func writePinnedManifestFile(path string, raw []byte, pinPath string) error {
 	unlock, err := lockManifestCache(manifestCacheRoot())
 	if err != nil {
