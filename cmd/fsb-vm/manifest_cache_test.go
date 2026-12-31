@@ -96,6 +96,7 @@ func setupManifestCache(t *testing.T) {
 	t.Helper()
 	previous := global
 	global.stateDir, global.plainHTTP = t.TempDir(), true
+	global.credFile = filepath.Join(global.stateDir, "cred.json")
 	t.Cleanup(func() { global = previous })
 }
 

@@ -2,10 +2,9 @@ package sandboxproxy
 
 import (
 	"errors"
-	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +40,9 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		observability.End(span, requestErr)
 		observeSandboxProxy(metricResult, started)
 	}()
-	sandboxUID, targetPort, componentName, err := parseSandboxTarget(request.URL.Path)
+	// Parse the escaped path so percent-encoded characters in segments or the
+	// upstream suffix are not decoded into path separators before forwarding.
+	sandboxUID, targetPort, componentName, err := parseSandboxTarget(request.URL.EscapedPath())
 	if err != nil {
 		metricResult = "invalid_route"
 		requestErr = err
@@ -61,11 +62,15 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeProxyError(writer, http.StatusUnauthorized, dataplane.ProxyErrorCredentialRejected, err.Error())
 		return
 	}
+	const metricResultCredentialRejected = "credential_rejected"
+
+	var claims routeauth.Claims
 	if componentName != "" {
-		claims, verifyErr := p.Verifier.Verify(token)
+		var verifyErr error
+		claims, verifyErr = p.Verifier.Verify(token)
 		if verifyErr != nil || claims.SandboxUID != sandboxUID ||
 			claims.TargetKind != routeauth.TargetKindComponent || claims.ComponentName != componentName {
-			metricResult = "credential_rejected"
+			metricResult = metricResultCredentialRejected
 			requestErr = errors.New("route credential rejected")
 			writeProxyError(writer, http.StatusForbidden, dataplane.ProxyErrorCredentialRejected, "route credential rejected")
 			return
@@ -83,7 +88,16 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
 		AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
 	}))
-	if _, err = p.verify(token, targetPort, componentName, route); err != nil {
+	if componentName == "" {
+		claims, err = p.Verifier.Verify(token)
+		if err != nil {
+			metricResult = metricResultCredentialRejected
+			requestErr = errors.New("route credential rejected")
+			writeProxyError(writer, http.StatusForbidden, dataplane.ProxyErrorCredentialRejected, "route credential rejected")
+			return
+		}
+	}
+	if !claimsMatchRoute(claims, targetPort, componentName, route) {
 		// Watch delivery may lag behind a freshly issued credential. One direct
 		// API-server read distinguishes temporary cache lag from a stale token.
 		route, err = p.Resolver.ResolveFresh(request.Context(), sandboxUID)
@@ -97,8 +111,8 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
 			AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
 		}))
-		if _, err = p.verify(token, targetPort, componentName, route); err != nil {
-			metricResult = "credential_rejected"
+		if !claimsMatchRoute(claims, targetPort, componentName, route) {
+			metricResult = metricResultCredentialRejected
 			requestErr = errors.New("route credential rejected")
 			writeProxyError(writer, http.StatusForbidden, dataplane.ProxyErrorCredentialRejected, "route credential rejected")
 			return
@@ -108,7 +122,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if port <= 0 {
 		port = 5780
 	}
-	upstream := "http://" + route.FastletPodIP + ":" + strconv.Itoa(port)
+	upstream := net.JoinHostPort(route.FastletPodIP, strconv.Itoa(port))
 	transport := p.Transport
 	if transport == nil {
 		transport = defaultTransport
@@ -116,7 +130,8 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	proxy := &httputil.ReverseProxy{
 		Transport: transport, FlushInterval: -1,
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
-			proxyRequest.SetURL(mustParseURL(upstream))
+			proxyRequest.Out.URL.Scheme = "http"
+			proxyRequest.Out.URL.Host = upstream
 			// ReverseProxy drops query parameters it cannot parse before
 			// Rewrite runs; the proxy does not read them, so forward the
 			// query as received.
@@ -144,16 +159,19 @@ func parseSandboxTarget(path string) (sandboxUID string, port uint32, component 
 	return
 }
 
-func (p *Proxy) verify(token string, targetPort uint32, componentName string, route Route) (routeauth.Claims, error) {
+func claimsMatchRoute(claims routeauth.Claims, targetPort uint32, componentName string, route Route) bool {
 	targetKind := routeauth.TargetKindPort
 	if componentName != "" {
 		targetKind = routeauth.TargetKindComponent
 	}
-	return p.Verifier.VerifyProxyRoute(token, routeauth.Claims{
-		Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetPort: targetPort,
-		TargetKind: targetKind, ComponentName: componentName,
-		FastletPodUID: route.FastletPodUID, AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
-	})
+	return claims.Namespace == route.Namespace &&
+		claims.SandboxUID == route.SandboxUID &&
+		claims.TargetPort == targetPort &&
+		claims.TargetKind == targetKind &&
+		claims.ComponentName == componentName &&
+		claims.FastletPodUID == route.FastletPodUID &&
+		claims.AssignmentAttempt == route.AssignmentAttempt &&
+		claims.RouteGeneration == route.RouteGeneration
 }
 
 func routeCredential(value string) (string, error) {
@@ -186,12 +204,4 @@ func writeResolveError(writer http.ResponseWriter, err error) {
 func writeProxyError(writer http.ResponseWriter, status int, code, message string) {
 	writer.Header().Set(dataplane.HeaderProxyError, code)
 	http.Error(writer, message, status)
-}
-
-func mustParseURL(value string) *url.URL {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		panic(fmt.Sprintf("invalid internal proxy URL %q: %v", value, err))
-	}
-	return parsed
 }

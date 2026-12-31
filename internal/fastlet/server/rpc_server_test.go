@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -753,4 +754,13 @@ func TestFastletServerReconcileVolumeAndCapability(t *testing.T) {
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, failure.Code)
 	})
+}
+
+func TestDecodePostRejectsOversizedRequestBody(t *testing.T) {
+	manager := newServerManager(t, newServerRuntime(), false)
+	handler := NewFastletServer(":0", manager).Handler()
+	oversized := `{"requestId":"` + strings.Repeat("x", (4<<20)+1024) + `"}`
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v2/fastlet/create", strings.NewReader(oversized)))
+	require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
 }

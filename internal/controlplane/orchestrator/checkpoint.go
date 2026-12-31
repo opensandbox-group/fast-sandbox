@@ -213,29 +213,3 @@ func ResumeCheckpoint(sandbox *apiv1alpha2.Sandbox) *apiv1alpha2.CheckpointStatu
 	}
 	return sandbox.Status.Runtime.Checkpoint
 }
-
-// CheckResumeAffinity validates that a Publishing checkpoint's producing
-// Fastlet can satisfy hard-affinity placement before ResumeSandbox commits
-// spec.state=Running. It performs no assignment write and leaves no side
-// effects. Published checkpoints (and Sandboxes without a checkpoint) are not
-// hard-pinned and pass immediately.
-func (o *Orchestrator) CheckResumeAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
-	if sandbox == nil {
-		return nil
-	}
-	// Evaluate against the prospective Running intent so ResumeCheckpoint and
-	// requiredCreateCapability match post-patch scheduling semantics even while
-	// spec.state is still Paused.
-	resuming := sandbox.DeepCopy()
-	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
-	checkpoint := ResumeCheckpoint(resuming)
-	if checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
-		return nil
-	}
-	_, _, err := o.CandidatesWithAffinity(ctx, resuming, string(resuming.UID), placement.FastletAffinity{
-		Mode:        placement.AffinityRequired,
-		FastletName: checkpoint.FastletName,
-		PodUID:      string(checkpoint.FastletPodUID),
-	})
-	return err
-}

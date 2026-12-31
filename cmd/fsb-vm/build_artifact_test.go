@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -210,10 +211,15 @@ func TestInstallFileWithDigestSkipsRehashOnSameFilesystem(t *testing.T) {
 }
 
 func TestImportVerifiedFile(t *testing.T) {
-	layout := artifactLayout{root: t.TempDir()}
-	source := filepath.Join(t.TempDir(), "overlaybd.commit")
+	parent := t.TempDir()
+	layout := artifactLayout{root: filepath.Join(parent, "artifacts")}
+	source := filepath.Join(parent, "overlaybd.commit")
 	payload := []byte("converted native layer")
 	if err := os.WriteFile(source, payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	srcInfo, err := os.Stat(source)
+	if err != nil {
 		t.Fatal(err)
 	}
 	desc := ocispec.Descriptor{
@@ -227,11 +233,67 @@ func TestImportVerifiedFile(t *testing.T) {
 	if err := layout.checkBlob(desc); err != nil {
 		t.Fatalf("imported blob: %v", err)
 	}
+	blobInfo, err := os.Stat(layout.blobPath(desc.Digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, blobInfo) {
+		t.Fatalf("same-filesystem importVerifiedFile should hardlink source inode")
+	}
 
 	bad := desc
 	bad.Size++
 	if err := layout.importVerifiedFile(source, bad); err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("size mismatch error = %v", err)
+	}
+
+	// Cross-filesystem fallback copies and hashes in a single pass.
+	copyLayout := artifactLayout{root: t.TempDir()}
+	copyPayload := bytes.Repeat([]byte("cross-fs-converted-layer"), 128)
+	copySource := filepath.Join(t.TempDir(), "crossfs.commit")
+	if err := os.WriteFile(copySource, copyPayload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	copyDesc := ocispec.Descriptor{
+		MediaType: overlaybdPlainLayerMediaType,
+		Digest:    sha256Digest(copyPayload),
+		Size:      int64(len(copyPayload)),
+	}
+	failLink := func(string, string) error { return syscall.EXDEV }
+	if err := copyLayout.importVerifiedFileWithLink(copySource, copyDesc, failLink); err != nil {
+		t.Fatalf("importVerifiedFile cross-FS fallback: %v", err)
+	}
+	if err := copyLayout.checkBlob(copyDesc); err != nil {
+		t.Fatalf("cross-FS imported blob: %v", err)
+	}
+	copySrcInfo, err := os.Stat(copySource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyBlobInfo, err := os.Stat(copyLayout.blobPath(copyDesc.Digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(copySrcInfo, copyBlobInfo) {
+		t.Fatalf("cross-FS fallback must create an independent file")
+	}
+
+	// Corrupt payload on cross-FS fallback must fail without committing a blob or leaking temp files.
+	corruptLayout := artifactLayout{root: t.TempDir()}
+	wrongDesc := ocispec.Descriptor{
+		MediaType: overlaybdPlainLayerMediaType,
+		Digest:    sha256Digest(bytes.Repeat([]byte("x"), len(copyPayload))),
+		Size:      int64(len(copyPayload)),
+	}
+	if err := corruptLayout.importVerifiedFileWithLink(copySource, wrongDesc, failLink); err == nil || !strings.Contains(err.Error(), "digest") {
+		t.Fatalf("corrupt cross-FS fallback error = %v, want digest mismatch", err)
+	}
+	entries, err := os.ReadDir(corruptLayout.blobDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("corrupt cross-FS import left files in blobDir: %v", entries)
 	}
 }
 

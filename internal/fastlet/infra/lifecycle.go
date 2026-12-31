@@ -23,6 +23,21 @@ const (
 	maxReadinessRetry     = 10 * time.Millisecond
 )
 
+var (
+	steadyProbeDialer = &net.Dialer{}
+	steadyProbeClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         steadyProbeDialer.DialContext,
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   false,
+			MaxIdleConns:        256,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     5 * time.Second,
+		},
+	}
+)
+
 // InitializeInstance executes per-instance initialization and local probes.
 // It dials the Sandbox private IP directly and never traverses Sandbox Proxy.
 func (m *Manager) InitializeInstance(ctx context.Context, config *fastletapi.RuntimeSandboxConfig, privateIP string) (PreparedInstance, error) {
@@ -90,21 +105,90 @@ func (m *Manager) initializeServiceWithDialer(ctx context.Context, dial TargetDi
 	return probeServiceWithDialer(ctx, service.Port, service.Readiness, dial, client)
 }
 
-func probeService(ctx context.Context, address string, probe infracatalog.ReadinessProbe) error { //nolint:unused // used by lifecycle tests
-	_, portText, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
+// ProbeServices runs steady-state health checks against in-memory service
+// endpoints using a shared HTTP client and TCP dialer without re-reading
+// persisted instance files or recording into the startup readiness histogram.
+func (m *Manager) ProbeServices(ctx context.Context, services []ServiceEndpoint, privateIP string) ([]ComponentDiagnostic, error) {
+	if len(services) == 0 {
+		return nil, nil
 	}
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil || port == 0 {
-		return errors.New("service address has an invalid port")
+	for index, service := range services {
+		targetIP := privateIP
+		if service.HostProcess {
+			targetIP = "127.0.0.1"
+		} else if targetIP == "" {
+			return nil, errors.New("Sandbox private IP is required for Infra health probe")
+		}
+		if err := probeEndpointSteady(ctx, targetIP, service.Port, service.Readiness, steadyProbeDialer, steadyProbeClient); err != nil {
+			diagnostics := make([]ComponentDiagnostic, 0, index+1)
+			for readyIdx := range index {
+				diagnostics = append(diagnostics, ComponentDiagnostic{
+					Component: services[readyIdx].Component, State: "Ready",
+				})
+			}
+			diagnostics = append(diagnostics, ComponentDiagnostic{
+				Component: service.Component, State: "Failed", Message: err.Error(),
+			})
+			return diagnostics, fmt.Errorf("component %s: %w", service.Component, err)
+		}
 	}
-	dial := func(ctx context.Context, _ uint32) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	return nil, nil
+}
+
+func probeEndpointSteady(
+	ctx context.Context,
+	targetIP string,
+	port uint32,
+	probe infracatalog.ReadinessProbe,
+	dialer *net.Dialer,
+	client *http.Client,
+) error {
+	address := net.JoinHostPort(targetIP, strconv.Itoa(int(port)))
+	timeout := probe.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
-	client, transport := serviceHTTPClient(dial, uint32(port))
-	defer transport.CloseIdleConnections()
-	return probeServiceWithDialer(ctx, uint32(port), probe, dial, client)
+	retryCeiling := maxReadinessRetry
+	retryDelay := min(initialReadinessRetry, retryCeiling)
+	probeContext, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var lastErr error
+	for {
+		switch probe.Type {
+		case infracatalog.ProbeHTTP:
+			request, err := http.NewRequestWithContext(probeContext, http.MethodGet, "http://"+address+probe.Path, nil)
+			if err != nil {
+				return err
+			}
+			response, err := client.Do(request)
+			lastErr = err
+			if response != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+				_ = response.Body.Close()
+				if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusBadRequest {
+					return nil
+				}
+				lastErr = fmt.Errorf("readiness returned HTTP %d", response.StatusCode)
+			}
+		case infracatalog.ProbeTCP:
+			connection, err := dialer.DialContext(probeContext, "tcp", address)
+			lastErr = err
+			if connection != nil {
+				_ = connection.Close()
+				return nil
+			}
+		default:
+			return fmt.Errorf("unsupported readiness probe %s", probe.Type)
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-probeContext.Done():
+			timer.Stop()
+			return errors.Join(probeContext.Err(), lastErr)
+		case <-timer.C:
+		}
+		retryDelay = min(retryDelay*2, retryCeiling)
+	}
 }
 
 func probeServiceWithDialer(ctx context.Context, port uint32, probe infracatalog.ReadinessProbe, dial TargetDialer, client *http.Client) error {

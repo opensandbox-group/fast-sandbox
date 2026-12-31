@@ -3,11 +3,13 @@ package fastletproxy
 import (
 	"crypto/ed25519"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,9 +66,7 @@ func TestProxyForwardsArbitraryPortPreservesApplicationAuthorizationAndStripsRou
 	request.Header.Set(dataplane.HeaderRouteCredential, token)
 	request.Header.Set("Authorization", "Bearer application-token")
 	request.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	for name, values := range RouteHeaders(route) {
-		request.Header[name] = values
-	}
+	setTestRouteHeaders(request.Header, route)
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
 	defer response.Body.Close()
@@ -189,6 +189,66 @@ func TestProxyMarksPlatformFailuresAndStripsApplicationErrorHeader(t *testing.T)
 	(&Proxy{Store: appStore, Verifier: verifier}).ServeHTTP(response, request)
 	require.Equal(t, http.StatusTeapot, response.Code)
 	require.Empty(t, response.Header().Get(dataplane.HeaderProxyError))
+}
+
+func setTestRouteHeaders(headers http.Header, route Route) {
+	headers.Set(dataplane.HeaderFastletPodUID, route.FastletPodUID)
+	headers.Set(dataplane.HeaderAssignmentAttempt, strconv.FormatInt(route.AssignmentAttempt, 10))
+	headers.Set(dataplane.HeaderRouteGeneration, strconv.FormatInt(route.RouteGeneration, 10))
+	headers.Set(dataplane.HeaderForwardedNamespace, route.Namespace)
+}
+
+func TestProxyNilTransportReusesDefaultTransport(t *testing.T) {
+	t.Cleanup(defaultTransport.CloseIdleConnections)
+	var connections atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	upstream.Start()
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+	portNumber, err := parseTestPort(upstreamURL.Port())
+	require.NoError(t, err)
+
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+	require.NoError(t, err)
+	verifier, err := routeauth.NewVerifier(publicKey, time.Now)
+	require.NoError(t, err)
+	route := Route{
+		RouteKey: RouteKey{SandboxUID: "uid-reuse", RouteGeneration: 1},
+		RouteSpec: RouteSpec{
+			Namespace: "default", FastletPodUID: "pod-a", AssignmentAttempt: 1,
+			Access: dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: upstreamURL.Hostname()}, State: RouteReady,
+		},
+	}
+	store := NewStore()
+	_, err = store.Apply(route)
+	require.NoError(t, err)
+	token, _, err := issuer.Issue(routeauth.Claims{
+		Namespace: route.Namespace, SandboxUID: route.SandboxUID, TargetKind: routeauth.TargetKindPort,
+		Protocol: "HTTP", TargetPort: portNumber, FastletPodUID: route.FastletPodUID,
+		AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration,
+	})
+	require.NoError(t, err)
+
+	proxy := &Proxy{Store: store, Verifier: verifier}
+	require.Nil(t, proxy.Transport)
+	for range 3 {
+		request := httptest.NewRequest(http.MethodGet, dataplane.RoutePath(route.SandboxUID, portNumber)+"/ping", nil)
+		request.Header.Set(dataplane.HeaderRouteCredential, token)
+		recorder := httptest.NewRecorder()
+		proxy.ServeHTTP(recorder, request)
+		require.Equal(t, http.StatusOK, recorder.Code)
+	}
+	require.Equal(t, int32(1), connections.Load(), "nil Proxy.Transport must reuse shared defaultTransport instead of opening a new transport per request")
 }
 
 func parseTestPort(value string) (uint32, error) {

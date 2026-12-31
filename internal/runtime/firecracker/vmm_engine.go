@@ -262,7 +262,7 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 			pid = launchedProc.PID()
 			e.killAndWaitProcess(sandboxID, launchedProc)
 		} else {
-			e.markUnlaunchedExited(sandboxID, dir)
+			e.markUnlaunchedExited(sandboxID, dir, binaryPath, jailerPath)
 		}
 		if jailRoot != "" {
 			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
@@ -428,7 +428,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 			pid = launchedProc.PID()
 			e.killAndWaitProcess(sandboxID, launchedProc)
 		} else {
-			e.markUnlaunchedExited(sandboxID, dir)
+			e.markUnlaunchedExited(sandboxID, dir, binaryPath, jailerPath)
 		}
 		if jailRoot != "" {
 			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
@@ -882,7 +882,7 @@ func (e *VMMEngine) Cleanup(_ context.Context, vm directvm.VMRef) error {
 	}
 
 	var persisted *SandboxState
-	if !hasTracked && dir != "" {
+	if dir != "" && (!hasTracked || tracked.binaryPath == "" || tracked.jailerPath == "" || tracked.apiAddress == "") {
 		if st, err := loadState(dir); err == nil {
 			persisted = st
 		}
@@ -1559,7 +1559,7 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	if plan.spilled && targets.spillDir != "" {
 		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
 	}
-	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir, prevalidatedDiff)
+	snapParent := resolveDiffSnapshotParentFor(plan, isOCI, targets.spillDir, targets.jailDumpDir, prevalidatedDiff)
 	if plan.spilled && !plan.diffMemory && fullNeed > 0 && acquired.reservedBytes < fullNeed {
 		targets, err = e.reacquireFullDumpSlotAfterDiffFallback(ctx, plan, state, pid, diskPath, isOCI, &acquired)
 		if err != nil {
@@ -3106,10 +3106,15 @@ func (e *VMMEngine) getTracked(sandboxID string) (*trackedVM, bool) {
 	return &copied, true
 }
 
-func (e *VMMEngine) markUnlaunchedExited(sandboxID, dir string) {
+func (e *VMMEngine) markUnlaunchedExited(sandboxID, dir, binaryPath, jailerPath string) {
 	e.mu.Lock()
 	if existing, ok := e.instances[sandboxID]; !ok || existing == nil || existing.hasExited() {
-		e.instances[sandboxID] = &trackedVM{exited: true, dir: dir}
+		e.instances[sandboxID] = &trackedVM{
+			exited:     true,
+			dir:        dir,
+			binaryPath: binaryPath,
+			jailerPath: jailerPath,
+		}
 	}
 	e.mu.Unlock()
 }

@@ -63,7 +63,7 @@ func validateSnapshotMode(mode fastpathv2.SnapshotMode) error {
 }
 
 // snapshotSpecMode resolves the proto mode onto the CRD spec value: only
-// ROOT_FS_ONLY changes the persisted intent; UNSPECIFIED and FULL both mean
+// ROOTFS_ONLY changes the persisted intent; UNSPECIFIED and FULL both mean
 // Full.
 func snapshotSpecMode(mode fastpathv2.SnapshotMode) apiv1alpha2.SandboxSnapshotMode {
 	if mode == fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY {
@@ -234,14 +234,19 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 // degrades to last-writer-wins at publish time rather than breaking
 // correctness of a single snapshot.
 func (s *Server) checkSnapshotReentrancy(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
-	reader := s.K8sClient
-	if s.RouteCache != nil {
-		reader = s.RouteCache
-	}
 	var list apiv1alpha2.SandboxSnapshotList
-	err := reader.List(ctx, &list)
-	if err != nil && reader != s.K8sClient {
-		err = s.K8sClient.List(ctx, &list)
+	var listOpts []client.ListOption
+	if templateName == "" {
+		listOpts = append(listOpts, client.InNamespace(sandbox.Namespace))
+	}
+	var err error
+	if s.RouteCache != nil {
+		cacheOpts := append([]client.ListOption{client.UnsafeDisableDeepCopy}, listOpts...)
+		err = s.RouteCache.List(ctx, &list, cacheOpts...)
+	}
+	if s.RouteCache == nil || err != nil {
+		list = apiv1alpha2.SandboxSnapshotList{}
+		err = s.K8sClient.List(ctx, &list, listOpts...)
 	}
 	if err != nil {
 		return grpcKubernetesError(err)

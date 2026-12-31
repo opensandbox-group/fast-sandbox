@@ -31,14 +31,6 @@ type fakeRegistry struct {
 	reserve     func(placement.FastletID, placement.ResourceDemand) bool
 }
 
-func (r *fakeRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
-	candidates, err := r.SelectCandidates(request, k)
-	if err != nil {
-		return nil
-	}
-	return candidates
-}
-
 func (r *fakeRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
 	r.lastRequest = request
 	if r.selectErr != nil {
@@ -62,14 +54,14 @@ func (r *fakeRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.H
 	return nil
 }
 
-func (r *fakeRegistry) ReserveLocal(id placement.FastletID, demand placement.ResourceDemand) bool {
+func (r *fakeRegistry) ReserveLocal(id placement.FastletID, _ string, demand placement.ResourceDemand) bool {
 	if r.reserve != nil {
 		return r.reserve(id, demand)
 	}
 	return true
 }
 
-func (*fakeRegistry) ReleaseLocal(placement.FastletID, placement.ResourceDemand) {}
+func (*fakeRegistry) ReleaseLocal(placement.FastletID, string, placement.ResourceDemand) {}
 
 type fakeFastletClient struct {
 	heartbeat func(string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error)

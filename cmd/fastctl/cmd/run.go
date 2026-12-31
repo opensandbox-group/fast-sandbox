@@ -253,7 +253,15 @@ Priority: Flags > Config File > Interactive Input
 // image is delivered asynchronously, so the CLI resolves READY semantics on
 // the client side instead of holding the create RPC open.
 func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace string) *fastpathv2.SandboxInfo {
-	ticker := time.NewTicker(time.Second)
+	info, err := pollSandboxReady(ctx, client, name, namespace, time.Second)
+	if err != nil {
+		exitWithError(err)
+	}
+	return info
+}
+
+func pollSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace string, interval time.Duration) (*fastpathv2.SandboxInfo, error) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
@@ -261,24 +269,23 @@ func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceC
 		})
 		if err != nil {
 			klog.ErrorS(err, "GetSandbox while waiting for readiness failed", "name", name)
-			exitWithError(err)
+			return nil, err
 		}
 		info := response.GetSandbox()
 		if info == nil {
-			exitWithErrorf("GetSandbox returned no Sandbox observation")
+			return nil, fmt.Errorf("GetSandbox returned no Sandbox observation")
 		}
 		if info.GetReady() {
-			return info
+			return info, nil
 		}
 		switch info.GetRuntime().GetState() {
 		case fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
-			fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE,
 			fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED:
-			exitWithErrorf("Sandbox %s reached terminal state %s", name, info.GetRuntime().GetState())
+			return nil, fmt.Errorf("Sandbox %s reached terminal state %s", name, info.GetRuntime().GetState())
 		}
 		select {
 		case <-ctx.Done():
-			exitWithErrorf("waiting for Sandbox %s to become ready: %v", name, ctx.Err())
+			return nil, fmt.Errorf("waiting for Sandbox %s to become ready: %w", name, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -396,7 +403,7 @@ func runInteractive(name string, config *SandboxConfig) error {
 		return fmt.Errorf("invalid config: 'image' field is required")
 	}
 
-	fmt.Printf("\n创建 sandbox '%s'? (y/n): ", name)
+	fmt.Printf("\nCreate sandbox '%s'? (y/n): ", name)
 	var confirm string
 	if _, err := fmt.Scanln(&confirm); err != nil || (confirm != "y" && confirm != "Y") {
 		fmt.Println("✅ Cancelled")

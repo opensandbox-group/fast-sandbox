@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -28,6 +29,21 @@ import (
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
 )
+
+func stubFakeMountBarriers(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		return
+	}
+	prevSync := syncFilesystemChecked
+	prevWait := waitDeviceReleased
+	syncFilesystemChecked = func(string) error { return nil }
+	waitDeviceReleased = func(context.Context, string) error { return nil }
+	t.Cleanup(func() {
+		syncFilesystemChecked = prevSync
+		waitDeviceReleased = prevWait
+	})
+}
 
 func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool) error {
 	return packCapturedBundleWithInputs(ctx, bundle, outputName, maxLayers, squashLayers, rootfsOnly, packInputOverrides{})
@@ -97,6 +113,8 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			require.NoError(t, os.MkdirAll(global.buildWorkDir, 0750))
 			work, err := os.MkdirTemp(global.buildWorkDir, "snapshot_test-")
 			require.NoError(t, err)
+			resolvedWork, err := filepath.EvalSymlinks(work)
+			require.NoError(t, err)
 			config := filepath.Join(work, snapfilesConfigName)
 			require.NoError(t, os.WriteFile(config, []byte("backing-files"), 0600))
 			marker := filepath.Join(bundle, packActiveMarker)
@@ -118,7 +136,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			}
 			unmounted := false
 			err = recoverPack(context.Background(), bundle, devices, func(path string) error {
-				require.Equal(t, filepath.Join(work, "mnt-snapfiles"), path)
+				require.Equal(t, filepath.Join(resolvedWork, "mnt-snapfiles"), path)
 				require.FileExists(t, config)
 				require.Empty(t, devices.deleted)
 				unmounted = true
@@ -1147,12 +1165,12 @@ case "$out" in
   *rootfs.zfile)
     : > %q
     i=0
-    while [ "$i" -lt 100 ]; do
+    while [ "$i" -lt 200 ]; do
       if [ -f %q ]; then
         : > %q
         break
       fi
-      sleep 0.01
+      sleep 0.05
       i=$((i + 1))
     done
     printf 'rootfs-zfile-payload' > "$out"
@@ -1169,6 +1187,7 @@ esac
 
 	snapBacking := filepath.Join(root, "snap-fs")
 	require.NoError(t, os.MkdirAll(snapBacking, 0o750))
+	stubFakeMountBarriers(t)
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
@@ -1260,6 +1279,7 @@ printf 'merged-snapfiles-layer' > "$2"
 
 	parentBacking := filepath.Join(root, "parent-snap-fs")
 	require.NoError(t, os.MkdirAll(parentBacking, 0o750))
+	stubFakeMountBarriers(t)
 	writePackSnapshotFiles(t, filepath.Join(parentBacking, inDiskVMState), filepath.Join(parentBacking, inDiskMemfile), "old-vmstate", "old-mem")
 	require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskManifest), []byte("{}"), 0o600))
 
@@ -1493,6 +1513,7 @@ func TestPackRootfsCommitSealedUsesConfiguredCommitOptions(t *testing.T) {
 }
 
 func TestPackAbortsBeforeSealingOnWritebackError(t *testing.T) {
+	stubFakeMountBarriers(t)
 	orig := syncFilesystemChecked
 	syncFilesystemChecked = func(string) error { return errors.New("injected EIO") }
 	t.Cleanup(func() { syncFilesystemChecked = orig })

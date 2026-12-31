@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
 creation-date: 2026-11-13
 last-updated: 2026-11-19
-status: accepted
+status: implemented
 ---
 
 # FSEP-0003: Fastlet Control Authentication

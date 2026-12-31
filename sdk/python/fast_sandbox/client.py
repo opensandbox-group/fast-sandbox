@@ -56,7 +56,9 @@ class Client:
         metadata: Optional[Mapping[str, str]] = None,
         failure_policy: str = "Manual",
         recovery_timeout_seconds: int = 60,
-        action_bindings: Optional[Iterable[tuple[str, str]]] = None,
+        action_bindings: Optional[
+            Iterable[tuple[str, str] | tuple[str, str, str]]
+        ] = None,
         completion: str = "Ready",
         cpu_limit: str = "",
         memory_limit: str = "",
@@ -181,7 +183,9 @@ class Client:
                 sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
                 expected_generation=expected_generation,
                 action_bindings=fastpath_pb2.ReplaceActionBindings(
-                    items=_action_bindings(action_bindings),
+                    items=_action_bindings(
+                        action_bindings, allow_sensitive_input=False
+                    ),
                 ),
             ),
             metadata=grpc_metadata(),
@@ -265,13 +269,19 @@ def _sandbox_reference(name: str, namespace: str, expected_uid: str = ""):
     )
 
 
-def _action_bindings(values: Iterable[tuple]):
+def _action_bindings(
+    values: Iterable[tuple], *, allow_sensitive_input: bool = True
+):
     result = []
     for item in values:
         if len(item) == 2:
             handler, value = item
             sensitive = ""
         elif len(item) == 3:
+            if not allow_sensitive_input:
+                raise ValueError(
+                    "replace_action_bindings does not accept 3-tuples or sensitive_input"
+                )
             handler, value, sensitive = item
         else:
             raise TypeError("Action Binding must be a (handler, input) or (handler, input, sensitive_input) tuple")

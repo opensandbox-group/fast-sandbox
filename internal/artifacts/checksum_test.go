@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -110,5 +111,59 @@ func TestSha256FileConcurrent(t *testing.T) {
 				t.Fatalf("round %d file %d: got %q (%v), want %q", round, i, got[i], errs[i], want[i])
 			}
 		}
+	}
+}
+
+func TestSha256FileClampsAndGuardsBogusSparseExtents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bogus-extents.bin")
+	payload := make([]byte, 64<<10)
+	copy(payload[:16], []byte("header-012345678"))
+	copy(payload[32<<10:], []byte("middle-012345678"))
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	want := hex.EncodeToString(sum[:])
+
+	origData, origHole := seekDataFn, seekHoleFn
+	t.Cleanup(func() {
+		seekDataFn = origData
+		seekHoleFn = origHole
+	})
+
+	// Case 1: seekHole returns holeStart > size; must clamp to size without reading past size.
+	seekDataFn = func(_ *os.File, offset int64) (int64, error) {
+		if offset == 0 {
+			return 0, nil
+		}
+		return 0, io.EOF
+	}
+	seekHoleFn = func(_ *os.File, _ int64) (int64, error) {
+		return int64(len(payload)) + (1 << 20), nil
+	}
+	got, err := SHA256File(path)
+	if err != nil || got != want {
+		t.Fatalf("oversized holeStart: got %q (%v), want %q", got, err, want)
+	}
+
+	// Case 2: seekHole returns holeStart <= dataStart during hash pass; must fall back instead of looping.
+	calls := 0
+	seekDataFn = func(_ *os.File, offset int64) (int64, error) {
+		if offset == 0 {
+			return 0, nil
+		}
+		return 0, syscall.ENXIO
+	}
+	seekHoleFn = func(_ *os.File, dataStart int64) (int64, error) {
+		calls++
+		if calls == 1 {
+			// Let scanSparse see a sparse file (dataBytes*2 < size).
+			return 4096, nil
+		}
+		return dataStart, nil
+	}
+	got, err = SHA256File(path)
+	if err != nil || got != want {
+		t.Fatalf("non-advancing holeStart: got %q (%v), want %q", got, err, want)
 	}
 }

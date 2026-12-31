@@ -154,14 +154,6 @@ type recordedFeedback struct {
 	feedback placement.LocalFeedback
 }
 
-func (r *fastpathRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
-	selected, err := r.SelectCandidates(request, k)
-	if err != nil {
-		return nil
-	}
-	return selected
-}
-
 func (r *fastpathRegistry) SelectCandidates(request placement.CandidateRequest, k int) ([]placement.FastletInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -386,7 +378,7 @@ func (r *fastpathRegistry) RecordFeedback(id placement.FastletID, feedback place
 	r.feedback = append(r.feedback, recordedFeedback{id: id, feedback: feedback})
 }
 
-func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, demand placement.ResourceDemand) bool {
+func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, _ string, demand placement.ResourceDemand) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.reserve != nil {
@@ -395,7 +387,7 @@ func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, demand placement
 	return true
 }
 
-func (r *fastpathRegistry) ReleaseLocal(placement.FastletID, placement.ResourceDemand) {}
+func (r *fastpathRegistry) ReleaseLocal(placement.FastletID, string, placement.ResourceDemand) {}
 
 type fastpathFastlet struct {
 	mu                      sync.Mutex
@@ -3506,4 +3498,124 @@ func TestDeleteSandboxProactivelyDispatchesFastletRuntimeDelete(t *testing.T) {
 	require.False(t, fastlet.deleteReqs[0].ReleasePaused)
 	require.Zero(t, fastlet.deleteReqs[0].WaitMillis)
 	fastlet.mu.Unlock()
+}
+
+func TestNativeTemplateHotSnapshotRevalidatedWhenOlderSucceededRemainsInRouteCache(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	older := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-old",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{TemplateName: "native-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: "s3://bucket/native-tpl/old.json",
+			Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-old", FastletPodUID: "uid-old"},
+		},
+	}
+	server, _, _, _ := newAffinityTestServer(t, older)
+	server.now = func() time.Time { return now }
+
+	// Record a newer durable Publishing snapshot in the hot map, then simulate TTL deletion
+	// so K8sClient returns NotFound while RouteCache still holds snap-old.
+	newer := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-ttl-gone",
+			Namespace:         "default",
+			UID:               "uid-snap-ttl-gone",
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Second)),
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{TemplateName: "native-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/native-tpl/new.json",
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-gone", FastletPodUID: "uid-gone"},
+		},
+	}
+	server.recordPublishingSnapshot(newer)
+
+	affinity, source, _, err := server.resolveSnapshotAffinity(t.Context(), "default", "native-tpl", apiv1alpha2.RuntimeFirecracker)
+	require.NoError(t, err)
+	require.NotEqual(t, placement.AffinityRequired, affinity.Mode, "TTL-deleted snapshot must not stay hard-pinned")
+	require.Empty(t, source)
+	_, _, stillHot := server.lookupRecentPublishingSnapshot("default", "native-tpl", nil, nil)
+	require.False(t, stillHot)
+}
+
+func TestValidateCreateRequestUsesServerClock(t *testing.T) {
+	server, _, _, _ := newV2Server(t)
+	fixedNow := time.Unix(1_700_000_000, 0).UTC()
+	server.now = func() time.Time { return fixedNow }
+
+	req := createRequest("clock-sb")
+	req.ExpiresAtUnixSeconds = fixedNow.Add(10 * time.Second).Unix()
+	require.NoError(t, server.validateCreateRequest(req))
+
+	req.ExpiresAtUnixSeconds = fixedNow.Unix()
+	require.Error(t, server.validateCreateRequest(req))
+}
+
+func TestLoadExistingCreateIntentHonorsPersistedRequiredAffinity(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	pinned := testCandidate("pinned", "pinned", "10.0.0.9")
+	other := testCandidate("other", "other", "10.0.0.2")
+	registry.candidates = []placement.FastletInfo{other, pinned}
+	registry.fastlets[pinned.ID] = pinned
+	registry.fastlets[other.ID] = other
+
+	req := createRequest("sb-pinned-replay")
+	specHash, err := CreateSpecHash(req)
+	require.NoError(t, err)
+	existing := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       req.RequestId,
+			Namespace:  "default",
+			UID:        "uid-pinned",
+			Finalizers: []string{assignment.CleanupFinalizer},
+			Annotations: map[string]string{
+				assignment.AnnotationRequestID:      req.RequestId,
+				assignment.AnnotationCreateSpecHash: specHash,
+			},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: req.Image, PoolRef: req.PoolRef},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(existing, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   pinned.PodName,
+		FastletPodUID: pinned.PodUID,
+	}))
+	require.NoError(t, k8sClient.Create(t.Context(), existing))
+
+	otherEnv, err := orchestration.AssignmentForCandidate(other, 1, 1, 1, "rt-other")
+	require.NoError(t, err)
+	plan := plannedCreate{
+		sandbox:    existing.DeepCopy(),
+		candidates: []placement.FastletInfo{other},
+		assignment: otherEnv,
+		parameters: orchestration.RuntimeParameters{
+			RuntimeName:         other.RuntimeName,
+			RuntimeProfileHash:  other.RuntimeProfileHash,
+			ResourceProfileHash: other.ResourceProfileHash,
+			InfraRevision:       other.InfraRevision,
+		},
+		poolRuntime: apiv1alpha2.RuntimeContainer,
+	}
+	accepted, found, err := server.loadExistingCreateIntent(t.Context(), plan)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pinned.PodName, accepted.assignment.FastletName)
+	require.Equal(t, pinned.PodUID, accepted.assignment.FastletPodUID)
+}
+
+func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest) error {
+	_, err := s.parseCreateRequest(request)
+	return err
+}
+
+func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool) {
+	aff, name, _, ok := s.lookupRecentPublishingSnapshotEntry(namespace, reference, staleNames, supersededBy)
+	return aff, name, ok
 }

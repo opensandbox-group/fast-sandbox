@@ -14,22 +14,6 @@ import (
 	"fast-sandbox/internal/guestnetwork"
 )
 
-func TestGuestVMIP(t *testing.T) {
-	slot := &Slot{IP: "10.17.0.2", PrivateCIDR: "10.17.0.0/16"}
-	guest, err := GuestVMIP(slot)
-	require.NoError(t, err)
-	require.Equal(t, "10.17.0.3", guest)
-
-	_, err = GuestVMIP(&Slot{IP: "not-an-ip", PrivateCIDR: "10.17.0.0/16"})
-	require.Error(t, err)
-	_, err = GuestVMIP(&Slot{IP: "192.168.1.5", PrivateCIDR: "10.17.0.0/16"})
-	require.Error(t, err)
-	_, err = GuestVMIP(&Slot{IP: "10.17.0.7", PrivateCIDR: "10.17.0.0/29"})
-	require.Error(t, err)
-	_, err = GuestVMIP(nil)
-	require.Error(t, err)
-}
-
 // guestVMSlotForTest returns a slot exercising the guest-VM netns data plane.
 func guestVMSlotForTest(root string) *Slot {
 	return &Slot{

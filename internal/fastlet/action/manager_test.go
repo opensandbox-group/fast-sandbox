@@ -1077,3 +1077,20 @@ func TestPendingSubscribedHookDoesNotSkipSetBindingOnGenerationBump(t *testing.T
 	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
 	require.Len(t, caller.snapshot(), beforeSteady)
 }
+
+func TestValidateHandlerStatusRejectsBlankInstanceID(t *testing.T) {
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		err := validateHandlerStatus(actionapi.HandlerStatus{
+			APIVersion: actionapi.APIVersion,
+			Ready:      true,
+			InstanceID: blank,
+		})
+		require.ErrorContains(t, err, "instanceId")
+	}
+
+	caller := &fakeCaller{instanceID: "   ", fail: make(map[actionapi.Operation]int)}
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
+	require.NoError(t, err)
+	manager.probe(context.Background())
+	require.False(t, manager.Ready(), "handler reporting whitespace-only instanceId must not become Ready")
+}

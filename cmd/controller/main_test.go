@@ -90,12 +90,17 @@ func TestParseFastletProxyResources(t *testing.T) {
 
 func TestControllerTuningDefaultsAndValidation(t *testing.T) {
 	require.Equal(t, 32, defaultSandboxReconcileWorkers)
+	require.Equal(t, 8, defaultSnapshotReconcileWorkers)
 	require.Equal(t, 100.0, defaultKubeClientQPS)
 	require.Equal(t, 200, defaultKubeClientBurst)
 
 	require.NoError(t, validateSandboxReconcileWorkers(defaultSandboxReconcileWorkers))
 	require.ErrorContains(t, validateSandboxReconcileWorkers(0), "greater than zero")
 	require.ErrorContains(t, validateSandboxReconcileWorkers(-1), "greater than zero")
+
+	require.NoError(t, validateSnapshotReconcileWorkers(defaultSnapshotReconcileWorkers))
+	require.ErrorContains(t, validateSnapshotReconcileWorkers(0), "greater than zero")
+	require.ErrorContains(t, validateSnapshotReconcileWorkers(-1), "greater than zero")
 
 	require.NoError(t, validateKubeClientTuning(defaultKubeClientQPS, defaultKubeClientBurst))
 	require.NoError(t, validateKubeClientTuning(0, 0))

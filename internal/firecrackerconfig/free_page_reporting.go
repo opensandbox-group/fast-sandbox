@@ -116,9 +116,14 @@ func WrapBuildOpError(path string, err error) error {
 		return fmt.Errorf("attach entropy device: %w", err)
 	case pathBootSource:
 		return fmt.Errorf("configure boot source: %w", err)
+	case pathVsock:
+		return fmt.Errorf("attach vsock device: %w", err)
 	default:
 		if strings.HasPrefix(path, "/drives/") {
 			return fmt.Errorf("attach rootfs drive: %w", err)
+		}
+		if strings.HasPrefix(path, "/network-interfaces/") {
+			return fmt.Errorf("attach network interface: %w", err)
 		}
 		return err
 	}

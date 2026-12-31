@@ -207,9 +207,7 @@ func TestDriverBalloonAfterLoadSnapshot(t *testing.T) {
 
 func TestBalloonControllerResolvesJailedSocket(t *testing.T) {
 	// Keep StateRoot short so the nested jailer api.sock stays under the 104-byte Unix socket limit on macOS.
-	stateRoot, err := os.MkdirTemp("", "fcj-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(stateRoot) })
+	stateRoot := shortSocketTempDir(t, "fc-*")
 
 	sandboxUID := "12345678-1234-1234-1234-1234567890ab"
 	jailDir := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), "firecracker", truncatedSandboxID(sandboxUID))

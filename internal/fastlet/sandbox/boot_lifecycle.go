@@ -92,7 +92,7 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 	}
 	if placeholder.Phase == sandboxStateTerminating {
 		admission := m.admissionStatusLocked()
-		go m.asyncDelete(ctx, sandboxUID, placeholder)
+		go m.asyncDelete(observability.DetachRequest(ctx), sandboxUID, placeholder)
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while image delivery was starting", false), admission)
 	}
@@ -119,6 +119,11 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 	uid := metadata.Config.Identity.SandboxUID
 	ctx, cancel := context.WithCancel(observability.InheritTrace(observability.DetachRequest(ctx), ctx))
 	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
 	if existing, found := m.imageBootWorkers[uid]; found {
 		if existing.metadata == metadata {
 			m.mu.Unlock()
@@ -157,7 +162,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		terminating := m.sandboxes[uid] == metadata && metadata.Phase == sandboxStateTerminating
 		m.mu.Unlock()
 		if terminating {
-			go m.asyncDelete(ctx, uid, metadata)
+			go m.asyncDelete(observability.DetachRequest(ctx), uid, metadata)
 		}
 	}()
 
@@ -202,8 +207,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		// hooks, data-plane reconciliation, and readiness observations stay
 		// the same regardless of the delivery path.
 		klog.InfoS("sandbox artifacts delivered; booting runtime", "sandboxID", uid, "image", input.Sandbox.Desired.Image)
+		bootStarted := time.Now()
 		bootCtx, cancel := context.WithTimeout(ctx, imageBootTimeout)
-		sandbox, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
+		result, ensureErr := m.ensureRuntimeForCreate(m.withEarlyActionHooks(bootCtx, metadata, req), bootStarted, input)
 		cancel()
 		if ensureErr != nil {
 			if errors.Is(ensureErr, ErrImageNotReady) {
@@ -213,11 +219,6 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 				continue
 			}
 			m.failImageBoot(ctx, metadata, ensureErr)
-			return
-		}
-		result := recordFromRuntimeSandbox(sandbox)
-		if result == nil {
-			m.failImageBoot(ctx, metadata, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized))
 			return
 		}
 		m.mu.Lock()
@@ -236,7 +237,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		m.recordRuntimeReadyAndDispatchHooks(observability.DetachRequest(ctx), result, req, dataPlaneReady)
 		// The Create request returned when it parked the Sandbox, so the
 		// convergence after the boot is not part of its trace.
-		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, started, dataPlaneReady)
+		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, bootStarted, dataPlaneReady)
 		return
 	}
 }

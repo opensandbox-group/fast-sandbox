@@ -322,3 +322,60 @@ func TestRecordVerifiedCacheFileInterleavedReplacementNeverHits(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, match)
 }
+
+func TestVerifiedDigestCacheSingleEntryEvictionAndInPlaceUpdate(t *testing.T) {
+	cache := &verifiedDigestCache{
+		entries: make(map[string]verifiedDigestEntry),
+		maxSize: 3,
+	}
+	id1 := fileIdentity{ino: 1, size: 10}
+	id2 := fileIdentity{ino: 2, size: 20}
+	id3 := fileIdentity{ino: 3, size: 30}
+	id4 := fileIdentity{ino: 4, size: 40}
+
+	cache.record("/cache/a", id1, "sha-a")
+	cache.record("/cache/b", id2, "sha-b")
+	cache.record("/cache/c", id3, "sha-c")
+
+	// Updating an existing key at full capacity must not evict any entry.
+	id2Updated := fileIdentity{ino: 22, size: 20}
+	cache.record("/cache/b", id2Updated, "sha-b2")
+	require.True(t, cache.matches("/cache/a", id1, "sha-a"))
+	require.True(t, cache.matches("/cache/b", id2Updated, "sha-b2"))
+	require.True(t, cache.matches("/cache/c", id3, "sha-c"))
+
+	// Recording a new key at capacity evicts only the oldest entry (/cache/a), not the whole map.
+	cache.record("/cache/d", id4, "sha-d")
+	require.False(t, cache.matches("/cache/a", id1, "sha-a"))
+	require.True(t, cache.matches("/cache/b", id2Updated, "sha-b2"))
+	require.True(t, cache.matches("/cache/c", id3, "sha-c"))
+	require.True(t, cache.matches("/cache/d", id4, "sha-d"))
+}
+
+func TestHashAndTrackFileSparse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sparse-track.img")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	const size = 16 << 20
+	_, err = f.WriteAt([]byte("sparse-header"), 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte("sparse-tail"), 12<<20)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(size))
+	require.NoError(t, f.Close())
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	wantSum := sha256Hex(raw)
+
+	gotSum, gotSize, tracked, err := HashAndTrackFile(path)
+	require.NoError(t, err)
+	require.Equal(t, wantSum, gotSum)
+	require.Equal(t, int64(size), gotSize)
+	require.Equal(t, wantSum, tracked.SHA256())
+
+	reopened, err := os.Open(path)
+	require.NoError(t, err)
+	defer reopened.Close()
+	require.True(t, tracked.MatchesFile(reopened))
+}

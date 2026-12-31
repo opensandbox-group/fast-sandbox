@@ -30,7 +30,7 @@ func statFS(string) (FsStat, error) {
 	return FsStat{}, errors.New("statfs probes require linux")
 }
 
-// kernelRelease returns uname -r via the host command (best effort).
+// kernelRelease is unsupported off linux.
 func kernelRelease() (string, error) {
 	return "", errors.New("uname probes require linux")
 }

@@ -464,3 +464,52 @@ func TestOpenVolumeBackendAutoRejectsMountTypeChangeMidOpen(t *testing.T) {
 	assert.Equal(t, reasonVolumeAutoDetectChanged, report.Reason)
 	assert.Equal(t, int32(1), closeCalls.Load(), "mismatched auto-detected backend must be closed immediately")
 }
+
+func TestWrapBoundedSingleFlightProbeCallerCancelDoesNotPoisonFlight(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	wrapped := WrapBoundedSingleFlightProbe(volumecatalog.DriverKindNFS4, func(context.Context) volumecontract.CapabilityReport {
+		calls.Add(1)
+		close(started)
+		<-release
+		return volumecontract.CapabilityReport{
+			Driver: volumecatalog.DriverKindNFS4,
+			State:  volumecontract.CapabilityReady,
+			Reason: "Ready",
+		}
+	}, time.Second)
+
+	caller1Ctx, cancelCaller1 := context.WithCancel(context.Background())
+	caller1Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller1Done <- wrapped(caller1Ctx)
+	}()
+	<-started
+
+	caller2Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller2Done <- wrapped(context.Background())
+	}()
+
+	// Cancel caller 1 early while the detached probe's own timeout is still valid.
+	cancelCaller1()
+	rep1 := <-caller1Done
+	assert.Equal(t, volumecontract.CapabilityDegraded, rep1.State)
+	assert.NotEqual(t, reasonVolumeProbeTimedOut, rep1.Reason, "early caller cancellation must not report probe timeout")
+
+	// A third caller arriving after caller 1 canceled must still join the active healthy flight, not see timedOut poisoning.
+	caller3Done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		caller3Done <- wrapped(context.Background())
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+
+	rep2 := <-caller2Done
+	rep3 := <-caller3Done
+	assert.Equal(t, volumecontract.CapabilityReady, rep2.State)
+	assert.Equal(t, volumecontract.CapabilityReady, rep3.State)
+	assert.Equal(t, int32(1), calls.Load())
+}

@@ -17,11 +17,15 @@ import (
 )
 
 // containerdK8sNamespace is the default containerd namespace of Kubernetes-managed containers.
-const containerdK8sNamespace = "k8s.io"
+const (
+	containerdK8sNamespace = "k8s.io"
+	defaultSandboxLogDir   = "/var/log/fast-sandbox"
+)
 
 type ContainerdBackend struct {
 	client     *containerd.Client
 	fifoDir    string
+	logDir     string
 	namespaces []string
 }
 
@@ -30,7 +34,12 @@ func NewContainerdBackend(client *containerd.Client, fifoDir string, runtimeName
 		fifoDir = "/run/containerd/fifo"
 	}
 	runtimeNamespaces = normalizedContainerdNamespaces(runtimeNamespaces)
-	return &ContainerdBackend{client: client, fifoDir: fifoDir, namespaces: runtimeNamespaces}
+	return &ContainerdBackend{
+		client:     client,
+		fifoDir:    fifoDir,
+		logDir:     defaultSandboxLogDir,
+		namespaces: runtimeNamespaces,
+	}
 }
 
 func (*ContainerdBackend) Name() ResourceBackend { return BackendContainerd }
@@ -114,7 +123,24 @@ func (b *ContainerdBackend) Cleanup(ctx context.Context, expected ResourceIdenti
 	if err := cleanupFIFOs(b.fifoDir, expected.ResourceID); err != nil {
 		result = errors.Join(result, err)
 	}
+	if err := b.removeContainerLogFile(expected.ResourceID); err != nil {
+		result = errors.Join(result, err)
+	}
 	return result
+}
+
+func (b *ContainerdBackend) removeContainerLogFile(resourceID string) error {
+	if resourceID == "" || filepath.Base(resourceID) != resourceID || resourceID == "." || resourceID == ".." {
+		return nil
+	}
+	logDir := b.logDir
+	if logDir == "" {
+		logDir = defaultSandboxLogDir
+	}
+	if err := os.Remove(filepath.Join(logDir, resourceID+".log")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (b *ContainerdBackend) identity(ctx context.Context, container containerd.Container, runtimeNamespace string) (ResourceIdentity, error) {
@@ -123,7 +149,10 @@ func (b *ContainerdBackend) identity(ctx context.Context, container containerd.C
 		return ResourceIdentity{}, err
 	}
 	labels := info.Labels
-	sandboxNamespace := labels["fast-sandbox.io/claim-namespace"]
+	sandboxNamespace := labels["fast-sandbox.io/sandbox-namespace"]
+	if sandboxNamespace == "" {
+		sandboxNamespace = labels["fast-sandbox.io/claim-namespace"]
+	}
 	if sandboxNamespace == "" {
 		sandboxNamespace = labels["fast-sandbox.io/namespace"]
 	}

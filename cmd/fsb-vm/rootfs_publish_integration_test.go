@@ -439,7 +439,7 @@ func testRootfsMetadataColdBoot(t *testing.T, root, kernel, repo, templateID str
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if marker := os.Getenv("FSB_TEST_PACK_BOOT_MARKER"); marker != "" {
-		require.NoError(t, waitSerialFor(layout.serialLog, marker, 25*time.Second))
+		require.NoError(t, waitSerialFor(ctx, layout.serialLog, marker, 25*time.Second))
 		return
 	}
 	require.Eventually(t, func() bool {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -97,13 +98,17 @@ func bakedNetworkBootArgs(base string) (string, error) {
 // ensureBuildTap creates the transient host TAP and brings it up so guest TX
 // does not fail with EIO while the build VM runs.
 func ensureBuildTap() error {
-	if err := runCmd("ip", "tuntap", "add", "dev", buildTap, "mode", "tap"); err != nil {
+	return ensureBuildTapContext(context.Background())
+}
+
+func ensureBuildTapContext(ctx context.Context) error {
+	if err := runCmdContext(ctx, "ip", "tuntap", "add", "dev", buildTap, "mode", "tap"); err != nil {
 		return fmt.Errorf("create build tap %s: %w", buildTap, err)
 	}
-	if err := runCmd("ip", "link", "set", "dev", buildTap, "address", guestnetwork.GatewayMAC); err != nil {
+	if err := runCmdContext(ctx, "ip", "link", "set", "dev", buildTap, "address", guestnetwork.GatewayMAC); err != nil {
 		return fmt.Errorf("set build tap %s gateway MAC: %w", buildTap, err)
 	}
-	if err := runCmd("ip", "link", "set", "dev", buildTap, "up"); err != nil {
+	if err := runCmdContext(ctx, "ip", "link", "set", "dev", buildTap, "up"); err != nil {
 		return fmt.Errorf("bring build tap %s up: %w", buildTap, err)
 	}
 	return nil

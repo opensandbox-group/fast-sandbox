@@ -597,7 +597,7 @@ func TestPauseCheckpointIDDeterministicAndScoped(t *testing.T) {
 	require.NotEqual(t, second, PauseCheckpointID(sandbox))
 }
 
-func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
+func TestCandidatesWithAffinityPublishingResume(t *testing.T) {
 	o, _, _, sandbox := newHarness(t)
 	params, err := o.ResolveRuntime(context.Background(), sandbox)
 	require.NoError(t, err)
@@ -605,8 +605,8 @@ func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
 	o.Registry = registry
 	sandbox.UID = "sandbox-uid-precheck"
-	sandbox.Spec.State = apiv1alpha2.SandboxStatePaused
-	// Rootfs-boot annotation must not trigger CapabilityRootfsBootCreate during resume precheck.
+	sandbox.Spec.State = apiv1alpha2.SandboxStateRunning
+	// Rootfs-boot annotation must not trigger CapabilityRootfsBootCreate during resume from a checkpoint.
 	sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = "sha256:rootfs"
 	sandbox.Status.Runtime = apiv1alpha2.RuntimeStatus{
 		State: apiv1alpha2.RuntimePublishing,
@@ -619,17 +619,22 @@ func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
 			FastletPodUID:  "uid-fastlet-pinned",
 		},
 	}
+	required := placement.FastletAffinity{
+		Mode:        placement.AffinityRequired,
+		FastletName: "fastlet-pinned",
+		PodUID:      "uid-fastlet-pinned",
+	}
 
 	// Missing fastlet -> AffinityFastletGone.
 	seedInMemoryFastlet(t, registry, params, "fastlet-other", 0, 10, "alpine:latest")
-	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	_, _, err = o.CandidatesWithAffinity(context.Background(), sandbox, string(sandbox.UID), required)
 	var rejErr *placement.AffinityRejectionError
 	require.ErrorAs(t, err, &rejErr)
 	require.Equal(t, placement.AffinityFastletGone, rejErr.Reason)
 
 	// Full pinned fastlet -> AffinityFastletFull.
 	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 10, 10, "alpine:latest")
-	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	_, _, err = o.CandidatesWithAffinity(context.Background(), sandbox, string(sandbox.UID), required)
 	require.ErrorAs(t, err, &rejErr)
 	require.Equal(t, placement.AffinityFastletFull, rejErr.Reason)
 
@@ -637,7 +642,7 @@ func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
 	notReady := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
 	notReady.PodReady = false
 	registry.UpsertPod(notReady)
-	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	_, _, err = o.CandidatesWithAffinity(context.Background(), sandbox, string(sandbox.UID), required)
 	require.ErrorAs(t, err, &rejErr)
 	require.Equal(t, placement.AffinityFastletNotReady, rejErr.Reason)
 
@@ -645,19 +650,17 @@ func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
 	draining := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
 	draining.DrainRequested = true
 	registry.UpsertPod(draining)
-	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
+	candidates, _, err := o.CandidatesWithAffinity(context.Background(), sandbox, string(sandbox.UID), required)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Equal(t, "fastlet-pinned", candidates[0].PodName)
 
 	// Eligible pinned fastlet -> succeeds with zero side effects on Sandbox.
 	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 1, 10, "alpine:latest")
-	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
-	require.Equal(t, apiv1alpha2.SandboxStatePaused, sandbox.Spec.State)
+	candidates, _, err = o.CandidatesWithAffinity(context.Background(), sandbox, string(sandbox.UID), required)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
 	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
 	require.NoError(t, envErr)
 	require.Nil(t, envelope)
-
-	// Published checkpoint bypasses hard-affinity precheck even when source fastlet is absent.
-	sandbox.Status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
-	sandbox.Status.Runtime.Checkpoint.FastletName = "fastlet-deleted"
-	sandbox.Status.Runtime.Checkpoint.FastletPodUID = "uid-deleted"
-	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
 }

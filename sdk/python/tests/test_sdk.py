@@ -195,6 +195,25 @@ class SDKTest(unittest.TestCase):
         self.assertEqual("null", request.action_bindings.items[1].input)
         self.assertEqual(2, sandbox.generation)
 
+    def test_create_accepts_3_tuple_action_binding_and_replace_rejects_it(self):
+        self.client.create(
+            "sandbox-secret",
+            "alpine",
+            action_bindings=[("bootstrap", "pub", "secret-token")],
+        )
+        binding = self.stub.create_request.action_bindings[0]
+        self.assertEqual("bootstrap", binding.handler)
+        self.assertEqual("pub", binding.input)
+        self.assertEqual("secret-token", binding.sensitive_input)
+
+        sandbox = self.client.get("sandbox-secret")
+        with self.assertRaisesRegex(ValueError, "sensitive_input"):
+            sandbox.replace_action_bindings([("bootstrap", "pub", "secret-token")])
+        with self.assertRaisesRegex(ValueError, "3-tuples"):
+            self.client.replace_action_bindings(
+                "sandbox-secret", [("bootstrap", "pub", "")]
+            )
+
     def test_sandbox_methods_fence_replacement_uid(self):
         sandbox = self.client.get("sandbox-a")
         self.assertTrue(sandbox.delete())
@@ -223,6 +242,10 @@ class SDKTest(unittest.TestCase):
         request = self.stub.resolve_requests[-1]
         self.assertEqual("execd", request.target.component_name)
         self.assertEqual("tenant-a", request.sandbox.namespaced_name.namespace)
+        self.assertEqual(
+            "http://proxy.test:18080/prefix/v2/sandboxes/uid-a/components/execd/",
+            route.url(""),
+        )
 
     def test_raw_port_does_not_claim_component_readiness(self):
         route = self.client.resolve_endpoint("sandbox-a", 8080)

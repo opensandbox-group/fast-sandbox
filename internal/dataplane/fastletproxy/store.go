@@ -214,6 +214,12 @@ func (s *Store) Lookup(sandboxUID string) (Route, error) {
 	return cloneRoute(route), nil
 }
 
+func (s *Store) Revision() uint64 {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.revision
+}
+
 func (s *Store) Snapshot() Snapshot {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

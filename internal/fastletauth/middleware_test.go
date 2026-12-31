@@ -58,7 +58,7 @@ func TestMiddlewareRejectsUnauthenticatedRequests(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, request)
 			require.Equal(t, testCase.status, recorder.Code)
-			require.NotEmpty(t, recorder.Header().Get("WWW-Authenticate"))
+			require.Equal(t, "Bearer", recorder.Header().Get("WWW-Authenticate"))
 			// The body is a machine-readable envelope so the control-plane
 			// client can classify the outcome without losing the status.
 			var envelope struct {
@@ -111,6 +111,31 @@ func TestMiddlewareExemptPathsServeWithoutAuthentication(t *testing.T) {
 			require.Equal(t, http.StatusOK, recorder.Code, "exempt path %s must not require a token", path)
 		})
 	}
+}
+
+func TestMiddlewareNilAuthenticatorReturnsServiceUnavailable(t *testing.T) {
+	handler := Middleware(nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	exempt := httptest.NewRecorder()
+	handler.ServeHTTP(exempt, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	require.Equal(t, http.StatusOK, exempt.Code)
+
+	protected := httptest.NewRequest(http.MethodPost, "/api/v2/fastlet/create", nil)
+	protected.Header.Set("Authorization", BearerPrefix+"some-token")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, protected)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	var envelope struct {
+		Error struct {
+			Code      string `json:"code"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &envelope))
+	require.Equal(t, CodeAuthUnavailable, envelope.Error.Code)
+	require.True(t, envelope.Error.Retryable)
 }
 
 func TestMiddlewareProtectsEveryOtherAPIPath(t *testing.T) {

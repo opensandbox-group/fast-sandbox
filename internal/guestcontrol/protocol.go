@@ -22,6 +22,9 @@ const (
 	defaultRequestDeadline        = 5 * time.Second
 	mountVolumesRequestDeadline   = 30 * time.Second
 	quiesceVolumesRequestDeadline = 15 * time.Second
+	optimizePauseMinDeadline      = 30 * time.Second
+	optimizePauseDeadlineMargin   = 5 * time.Second
+	maxOptimizePauseDeadline      = 5 * time.Minute
 	maxVolumeFreezeLease          = time.Minute
 	maxThawedVolumeOps            = 64
 	// Leave headroom inside quiesceVolumesRequestDeadline so a barrier timeout
@@ -433,9 +436,9 @@ func (s *Service) serveOneWithEpochs(reader io.Reader, writer io.Writer, admitte
 		return errors.New("expected one JSON request")
 	}
 	// Extend the initial 5s transport deadline before Handle acquires s.mu so
-	// multi-drive mount_volumes and quiesce_volumes do not time out mid-call.
+	// multi-drive mount_volumes, quiesce_volumes, and optimize_pause do not time out mid-call.
 	if req.Protocol == Protocol {
-		if err := extendRequestDeadline(req.Method, reader, writer); err != nil {
+		if err := extendRequestDeadline(req, reader, writer); err != nil {
 			return err
 		}
 	}
@@ -446,13 +449,15 @@ type deadlineSetter interface {
 	SetDeadline(time.Time) error
 }
 
-func extendRequestDeadline(method string, reader io.Reader, writer io.Writer) error {
+func extendRequestDeadline(req Request, reader io.Reader, writer io.Writer) error {
 	var timeout time.Duration
-	switch method {
+	switch req.Method {
 	case methodMountVolumes:
 		timeout = mountVolumesRequestDeadline
 	case methodQuiesceVolumes:
 		timeout = quiesceVolumesRequestDeadline
+	case methodOptimizePause:
+		timeout = optimizePauseRequestDeadline(req.Optimize)
 	default:
 		return nil
 	}
@@ -467,6 +472,35 @@ func extendRequestDeadline(method string, reader io.Reader, writer io.Writer) er
 		return err
 	}
 	return nil
+}
+
+func optimizePauseRequestDeadline(raw *PauseOptimizeOptions) time.Duration {
+	timeout := optimizePauseMinDeadline
+	if opts, err := normalizePauseOptimizeOptions(raw); err == nil {
+		var sumMs int64
+		for _, stepMs := range []int64{
+			opts.FreezeWorkloadsMs,
+			opts.SyncRootfsMs,
+			opts.TrimRootfsMs,
+			opts.DropCachesMs,
+			opts.CompactMemoryMs,
+		} {
+			if stepMs > 0 {
+				if sumMs > (1<<40)-stepMs {
+					sumMs = 1 << 40
+					break
+				}
+				sumMs += stepMs
+			}
+		}
+		if candidate := time.Duration(sumMs)*time.Millisecond + optimizePauseDeadlineMargin; candidate > timeout {
+			timeout = candidate
+		}
+	}
+	if timeout > maxOptimizePauseDeadline {
+		timeout = maxOptimizePauseDeadline
+	}
+	return timeout
 }
 
 func (s *Service) handleMountVolumes(r Request) error {
