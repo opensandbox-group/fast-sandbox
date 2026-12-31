@@ -59,11 +59,11 @@ func NewCgroupReader(procCgroupPath, cgroupRoot, meminfoPath string, fallbackLim
 }
 
 func (r *CgroupReader) Read() (Sample, error) {
-	current, err := readUintFile(filepath.Join(r.cgroupPath, "memory.current"))
+	raw, err := readUintFile(filepath.Join(r.cgroupPath, "memory.current"))
 	if err != nil {
 		return Sample{}, err
 	}
-	current, err = withoutReclaimableFileCache(current, filepath.Join(r.cgroupPath, "memory.stat"))
+	current, err := withoutReclaimableFileCache(raw, filepath.Join(r.cgroupPath, "memory.stat"))
 	if err != nil {
 		return Sample{}, err
 	}
@@ -105,8 +105,9 @@ func (r *CgroupReader) Read() (Sample, error) {
 		return Sample{}, err
 	}
 	return Sample{
-		MemoryCurrentBytes: current, MemoryLimitBytes: limit, OOMKills: events["oom_kill"],
-		MemoryPSIAvg10: psi, HostAvailableRatio: nodeAvailable, HostMemoryObserved: nodeMemoryObserved,
+		MemoryRawBytes: raw, MemoryCurrentBytes: current, MemoryLimitBytes: limit,
+		OOMKills: events["oom_kill"], MemoryPSIAvg10: psi,
+		HostAvailableRatio: nodeAvailable, HostMemoryObserved: nodeMemoryObserved,
 	}, nil
 }
 

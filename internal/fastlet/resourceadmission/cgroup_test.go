@@ -36,6 +36,11 @@ func TestCgroupReaderReadsV2MemoryAndNodeSignals(t *testing.T) {
 	require.Equal(t, 1.25, sample.MemoryPSIAvg10)
 	require.Equal(t, 0.25, sample.HostAvailableRatio)
 	require.True(t, sample.HostMemoryObserved)
+
+	writeTestFile(t, filepath.Join(cgroupPath, "memory.max"), "2147483648\n")
+	sample, err = reader.Read()
+	require.NoError(t, err)
+	require.Equal(t, uint64(1024*1024*1024), sample.MemoryLimitBytes)
 }
 
 func TestReadNodeAvailableRatioDistinguishesZeroFromMissing(t *testing.T) {
@@ -76,6 +81,7 @@ func TestCgroupReaderExcludesReclaimableFileCache(t *testing.T) {
 	sample, err := reader.Read()
 	require.NoError(t, err)
 	// reclaimable = file - mapped - shmem - dirty = 31 - 4 - 3 - 1 = 23 GiB
+	require.Equal(t, 34*gib, sample.MemoryRawBytes)
 	require.Equal(t, 11*gib, sample.MemoryCurrentBytes)
 
 	// only cache: never below zero
@@ -83,12 +89,14 @@ func TestCgroupReaderExcludesReclaimableFileCache(t *testing.T) {
 	writeTestFile(t, filepath.Join(cgroupPath, "memory.stat"), fmt.Sprintf("file %d\n", 6*gib))
 	sample, err = reader.Read()
 	require.NoError(t, err)
+	require.Equal(t, 5*gib, sample.MemoryRawBytes)
 	require.Zero(t, sample.MemoryCurrentBytes)
 
 	// no memory.stat: raw memory.current
 	require.NoError(t, os.Remove(filepath.Join(cgroupPath, "memory.stat")))
 	sample, err = reader.Read()
 	require.NoError(t, err)
+	require.Equal(t, 5*gib, sample.MemoryRawBytes)
 	require.Equal(t, 5*gib, sample.MemoryCurrentBytes)
 }
 

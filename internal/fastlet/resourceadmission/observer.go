@@ -9,7 +9,8 @@ import (
 )
 
 type Sample struct {
-	MemoryCurrentBytes uint64
+	MemoryRawBytes     uint64 // Unadjusted cgroup memory.current.
+	MemoryCurrentBytes uint64 // Usage charged to admission and soft reclaim.
 	MemoryLimitBytes   uint64
 	OOMKills           uint64
 	MemoryPSIAvg10     float64
@@ -58,9 +59,10 @@ func (c Config) Validate() error {
 }
 
 type Observer struct {
-	reader Reader
-	setter StateSetter
-	config Config
+	reader  Reader
+	setter  StateSetter
+	config  Config
+	metrics admissionMetrics
 
 	publishedState  fastletapi.AdmissionState
 	publishedReason fastletapi.AdmissionReason
@@ -129,6 +131,7 @@ func (o *Observer) observe() {
 		return
 	}
 
+	o.metrics.record(sample)
 	firstValidSample := !o.initialized
 	oomIncreased := o.initialized && sample.OOMKills > o.lastOOMKills
 	o.initialized = true

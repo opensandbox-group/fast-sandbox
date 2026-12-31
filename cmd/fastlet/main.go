@@ -589,6 +589,9 @@ func startResourceAdmissionObserver(
 	if err != nil {
 		return err
 	}
+	if err := observer.RegisterMetrics(prometheus.DefaultRegisterer); err != nil {
+		klog.ErrorS(err, "Failed to register memory admission metrics")
+	}
 	spawnTracked(wg, func() {
 		observer.Run(ctx)
 	})
