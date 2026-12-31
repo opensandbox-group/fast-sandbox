@@ -838,6 +838,14 @@ func TestCollectSnapshotManifestEntriesOCIAllocatedSizeBytes(t *testing.T) {
 	decoded, err := artifacts.DecodeVMManifest(rawManifest)
 	require.NoError(t, err)
 	assert.Equal(t, int64(60<<10), decoded.Machine.RootfsSizeMiB, "machine.rootfsSizeMiB must remain 60 GiB in MiB")
+
+	// Non-ENOENT stat errors (e.g. ELOOP symlink loop) on upper files must fail rather than silently count as 0.
+	loopPath := filepath.Join(staging, ocitemplate.UpperDataName)
+	require.NoError(t, os.Remove(loopPath))
+	require.NoError(t, os.Symlink(loopPath, loopPath))
+	_, err = collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, true)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, ocitemplate.UpperDataName)
 }
 
 func TestDiffSpillNeedBytesUnit(t *testing.T) {
@@ -1088,14 +1096,6 @@ func TestVMMEngineDiffSpillBudgetReservation(t *testing.T) {
 		t.Setenv(snapshotSpillDirEnv, spillRoot)
 		ociRoot := ociRootForPod(stateRoot, "pod-diff-degrade")
 
-		// Pass sparse probe on staging and spillRoot, then fail on the per-snapshot
-		// spillDir inside resolveDiffSnapshotParentFor to trigger diff->full fallback.
-		prevProbe := probeSparseHoleDir
-		probeSparseHoleDir = func(dir string) bool {
-			return filepath.Base(dir) != "snap-diff-degrade"
-		}
-		defer func() { probeSparseHoleDir = prevProbe }()
-
 		var gotType, gotMemPath string
 		sock, _, _ := startSnapshotHookFakeVMM(t, func(req SnapshotCreateRequest) {
 			gotType = req.SnapshotType
@@ -1116,16 +1116,126 @@ func TestVMMEngineDiffSpillBudgetReservation(t *testing.T) {
 			SpillBudgetWait:     time.Second,
 		})
 
+		// Pass sparse probe on staging and spillRoot, then fail ONLY on the exact
+		// per-snapshot spillDir inside resolveDiffSnapshotParentFor so the initial
+		// tightened Diff reservation is acquired first and reacquireFullDumpSlotAfterDiffFallback
+		// must release it and fall back to StateRoot.
+		targetSpillDir := filepath.Clean(filepath.Join(spillRoot, "snap-diff-degrade"))
+		var probeHitTarget bool
+		var inflightAtDegrade int64
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(dir string) bool {
+			if filepath.Clean(dir) == targetSpillDir {
+				probeHitTarget = true
+				_, inflightAtDegrade = testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+				return false
+			}
+			return true
+		}
+		defer func() { probeSparseHoleDir = prevProbe }()
+
 		artifact, err := engine.Capture(t.Context(), spec)
 		require.NoError(t, err)
+		require.True(t, probeHitTarget, "probe must reach the per-snapshot spillDir after acquiring a tightened Diff slot")
+		assert.Equal(t, diffSpillNeedBytes(8*GiB, 150*MiB), inflightAtDegrade, "tightened Diff spill reservation must be held before degradation")
 		assert.Equal(t, "Full", gotType)
 		assert.True(t, isPathWithinDir(gotMemPath, spec.StagingDir), "degraded Full dump must fall back to StateRoot staging, got %s", gotMemPath)
-		assert.NoDirExists(t, filepath.Join(spillRoot, "snap-diff-degrade"))
+		assert.NoDirExists(t, targetSpillDir)
 		assert.NoFileExists(t, filepath.Join(spec.StagingDir, ocitemplate.SnapfilesParentName))
 		require.NotNil(t, artifact.StateFiles)
 		assert.True(t, isPathWithinDir(artifact.StateFiles.MemoryPath, spec.StagingDir))
 		_, inflightBytes := testBudgetEffectiveFree(engine.spillBudget, spillRoot)
 		assert.Zero(t, inflightBytes)
+	})
+
+	t.Run("diff_memory_reads_runtime_cgroups_and_preserves_pre_optimize_rss_floor", func(t *testing.T) {
+		prevProbe := probeSparseHoleDir
+		probeSparseHoleDir = func(string) bool { return true }
+		defer func() { probeSparseHoleDir = prevProbe }()
+
+		stateRoot := t.TempDir()
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+		ociRoot := ociRootForPod(stateRoot, "pod-diff-opt")
+
+		// 1. Verify RuntimeCgroups branch of readLiveSandboxMemoryBytes and ReadLiveMemoryBytes error fallback.
+		cgID := testIdentity("sb-cg-mgr")
+		cgMgr, leaf := interruptedStartCgroup(t, cgID)
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "memory.current"), []byte("268435456\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "memory.stat"), []byte("anon 134217728\nfile_mapped 67108864\n"), 0o600))
+
+		cgEngine := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgMgr,
+		})
+		gotLive, ok := cgEngine.readLiveSandboxMemoryBytes(cgID.SandboxUID, nil, 0)
+		require.True(t, ok)
+		assert.Equal(t, int64(256*MiB), gotLive)
+
+		errHookEngine := NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			RuntimeCgroups:      cgMgr,
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 0, errors.New("statm unavailable") },
+		})
+		_, ok = errHookEngine.readLiveSandboxMemoryBytes(cgID.SandboxUID, nil, 0)
+		assert.False(t, ok, "explicit ReadLiveMemoryBytes error must degrade cleanly")
+
+		// 2. Verify optimize=true retains pre-FPR rssBefore as the lower bound for /spill reservation.
+		var observedInflight int64
+		var engine *VMMEngine
+		sock := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /version":
+				_ = json.NewEncoder(w).Encode(map[string]string{"firecracker_version": managedRootfsCaptureVersion})
+			case "GET /":
+				_ = json.NewEncoder(w).Encode(map[string]string{"state": vmRunning})
+			case "GET /balloon":
+				_ = json.NewEncoder(w).Encode(BalloonConfigResponse{FreePageReporting: true})
+			case "PATCH /vm":
+				w.WriteHeader(http.StatusNoContent)
+			case "PUT /snapshot/create":
+				var req SnapshotCreateRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				_, observedInflight = testBudgetEffectiveFree(engine.spillBudget, spillRoot)
+				_ = os.WriteFile(req.SnapshotPath, []byte("vmstate-opt"), 0o600)
+				_ = os.WriteFile(req.MemFilePath, []byte("memory-opt"), 0o600)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		spec := seedOCIDiffSpillSandbox(t, stateRoot, ociRoot, "sb-diff-opt", "snap-diff-opt", sock, "8Gi", "")
+		spec.Optimize = true
+		optState, err := loadState(spec.VM.Dir)
+		require.NoError(t, err)
+		optState.PID = 4242
+		require.NoError(t, saveState(spec.VM.Dir, optState))
+
+		// Pre-FPR RSS is 2 GiB (optimize skipped after reading rssBefore because guest is unavailable),
+		// while post-optimize live RSS hook reports 150 MiB. Reservation must honor max(2 GiB, 150 MiB).
+		engine = NewVMMEngine(VMMEngineConfig{
+			Config:              testVMMConfig(stateRoot),
+			PodUID:              "pod-diff-opt",
+			OCIRoot:             ociRoot,
+			UpperCopyPolicy:     &upperCopyPolicy{},
+			SnapshotFree:        func(string) int64 { return 64 * GiB },
+			SpillFree:           func(string) int64 { return 8 * GiB },
+			SpillTotal:          func(string) int64 { return 8 * GiB },
+			ReadLiveMemoryBytes: func(string, int) (int64, error) { return 150 * MiB, nil },
+			PauseOptimizeHooks: &pauseOptimizeHooks{
+				readVMMRSS: func(int) (uint64, error) { return uint64(2 * GiB), nil },
+				loadManifest: func(string, string, *SandboxState) (artifacts.VMManifest, bool, error) {
+					return artifacts.VMManifest{}, false, nil
+				},
+			},
+			SpillBudgetWait: time.Second,
+		})
+
+		_, err = engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, diffSpillNeedBytes(8*GiB, 2*GiB), observedInflight,
+			"optimize=true must reserve using max(rssBefore, post-FPR liveBytes)")
 	})
 
 	t.Run("spill_enospc_during_diff_dump_retries_full_on_stateroot", func(t *testing.T) {

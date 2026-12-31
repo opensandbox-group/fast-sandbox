@@ -1153,12 +1153,13 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
 	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
 	pid := e.resolvedPID(state, tracked, hasTracked)
-	if optErr := e.maybeOptimizeCapture(ctx, spec, kind, sandboxID, state, pid, endpoint, prevalidatedDiff != nil); optErr != nil {
+	preOptimizeRSSBytes, optErr := e.maybeOptimizeCapture(ctx, spec, kind, sandboxID, state, pid, endpoint, prevalidatedDiff != nil)
+	if optErr != nil {
 		_ = os.RemoveAll(plan.staging)
 		return directvm.BootArtifact{}, optErr
 	}
 
-	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, pid, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
+	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, pid, preOptimizeRSSBytes, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
 		_ = os.RemoveAll(plan.staging)
@@ -1311,6 +1312,7 @@ func (e *VMMEngine) acquireFullDumpSlot(
 	plan *dumpPlan,
 	state *SandboxState,
 	pid int,
+	preOptimizeRSSBytes int64,
 	diffEligible bool,
 ) (spillAcquireResult, string, int64, error) {
 	wantSpill := false
@@ -1343,7 +1345,14 @@ func (e *VMMEngine) acquireFullDumpSlot(
 	}
 
 	if wantSpill && diffEligible {
-		if liveBytes, ok := e.readLiveSandboxMemoryBytes(plan.sandboxID, state, pid); ok {
+		liveBytes, ok := e.readLiveSandboxMemoryBytes(plan.sandboxID, state, pid)
+		// Pre-pause FPR (MADV_DONTNEED) lowers post-optimize host RSS without
+		// clearing earlier KVM dirty-bitmap bits, so keep the pre-FPR RSS floor.
+		if preOptimizeRSSBytes > liveBytes {
+			liveBytes = preOptimizeRSSBytes
+			ok = true
+		}
+		if ok {
 			need = diffSpillNeedBytes(memBytes, liveBytes)
 		}
 	}
@@ -1468,7 +1477,7 @@ func (e *VMMEngine) reacquireFullDumpSlotAfterDiffFallback(
 	plan.spilled = false
 	e.NotifySpillFreed()
 
-	next, nextSpillDir, _, acqErr := e.acquireFullDumpSlot(ctx, plan, state, pid, false)
+	next, nextSpillDir, _, acqErr := e.acquireFullDumpSlot(ctx, plan, state, pid, 0, false)
 	if acqErr != nil {
 		return dumpTargets{}, acqErr
 	}
@@ -1499,6 +1508,7 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	plan *dumpPlan,
 	state *SandboxState,
 	pid int,
+	preOptimizeRSSBytes int64,
 	diskPath, endpoint string,
 	isOCI bool,
 	precheckNeed, precheckMemBytes int64,
@@ -1511,7 +1521,7 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		probeExistingOrAncestorSparseDir(plan.staging) &&
 		probeExistingOrAncestorSparseDir(plan.spillRoot)
 
-	acquired, spillDir, fullNeed, err := e.acquireFullDumpSlot(ctx, plan, state, pid, diffSpillEligible)
+	acquired, spillDir, fullNeed, err := e.acquireFullDumpSlot(ctx, plan, state, pid, preOptimizeRSSBytes, diffSpillEligible)
 	if err != nil {
 		return err
 	}

@@ -1047,9 +1047,14 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 		}
 		rootfsSize = upper.VirtualSizeBytes
 		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
-			if _, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name)); statErr == nil {
-				sizeBytes += allocated
+			_, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
 			}
+			if statErr != nil {
+				return snapshotManifestEntries{}, fmt.Errorf("stat staged %s: %w", name, statErr)
+			}
+			sizeBytes += allocated
 		}
 	}
 	return snapshotManifestEntries{
