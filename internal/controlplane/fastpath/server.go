@@ -1604,14 +1604,35 @@ func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCrea
 	return sandbox, err
 }
 
+func (s *Server) withReferenceIdentity(ctx context.Context, ref *fastpathv2.SandboxReference) context.Context {
+	if ref == nil || ref.NamespacedName == nil || ref.NamespacedName.Name == "" {
+		return ctx
+	}
+	namespace := ref.NamespacedName.Namespace
+	if namespace == "" {
+		namespace = s.defaultNamespace()
+	}
+	return observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: ref.NamespacedName.Name,
+		SandboxUID:  ref.ExpectedUid,
+	})
+}
+
 func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
 	if request == nil || request.Sandbox == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1960,10 +1981,16 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 	if request == nil || request.Sandbox == nil || request.Target == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference and endpoint target are required")
 	}
+	ctx = s.withReferenceIdentity(ctx, request.Sandbox)
 	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	if err := checkGenerationFloor(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
@@ -1971,6 +1998,7 @@ func (s *Server) ResolveEndpoint(ctx context.Context, request *fastpathv2.Resolv
 	if err != nil {
 		return nil, err
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{TargetPort: port})
 	info, envelope, fastlet, err := s.inspectAssignedSandbox(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -2099,10 +2127,19 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 	if namespace == "" {
 		namespace = s.defaultNamespace()
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   namespace,
+		SandboxName: request.SandboxName,
+	})
 	var sandbox apiv1alpha2.Sandbox
 	if err := s.K8sClient.Get(ctx, client.ObjectKey{Name: request.SandboxName, Namespace: namespace}, &sandbox); err != nil {
 		return nil, grpcKubernetesError(err)
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   sandbox.Namespace,
+		SandboxName: sandbox.Name,
+		SandboxUID:  string(sandbox.UID),
+	})
 	response := &fastpathv2.SandboxDiagnosticsResponse{}
 	envelope, annotationErr := assignment.AssignmentFromAnnotation(&sandbox)
 	if annotationErr != nil {

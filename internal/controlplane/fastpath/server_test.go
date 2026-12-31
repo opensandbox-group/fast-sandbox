@@ -2,6 +2,7 @@ package fastpath
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
+	routeauth "fast-sandbox/internal/dataplane/auth"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
@@ -1656,6 +1658,230 @@ func TestGetSandboxRunningInspectFailuresRemainUnavailable(t *testing.T) {
 		_, err = server.GetSandbox(context.Background(), &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-a", "default")})
 		require.Equal(t, codes.Unavailable, status.Code(err))
 	}
+}
+
+func TestGetSandboxRecordsIdentityAttributesAcrossAllPaths(t *testing.T) {
+	const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandbox"
+	assertIdentity := func(t *testing.T, spans *observabilitytest.Recorder, wantNamespace, wantName, wantUID string) {
+		t.Helper()
+		recorded := spans.Named(spanName)
+		require.NotEmpty(t, recorded)
+		span := recorded[len(recorded)-1]
+		ns, ok := observabilitytest.Attribute(span, "fast_sandbox.namespace")
+		require.True(t, ok, "missing fast_sandbox.namespace")
+		require.Equal(t, wantNamespace, ns)
+		name, ok := observabilitytest.Attribute(span, "fast_sandbox.sandbox_name")
+		require.True(t, ok, "missing fast_sandbox.sandbox_name")
+		require.Equal(t, wantName, name)
+		uid, ok := observabilitytest.Attribute(span, "fast_sandbox.sandbox_uid")
+		if wantUID == "" {
+			require.False(t, ok, "unexpected fast_sandbox.sandbox_uid")
+		} else {
+			require.True(t, ok, "missing fast_sandbox.sandbox_uid")
+			require.Equal(t, wantUID, uid)
+		}
+	}
+
+	t.Run("not-found-with-expected-uid", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Name: "missing-sb"},
+				ExpectedUid:    "uid-expected",
+			},
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		assertIdentity(t, spans, server.defaultNamespace(), "missing-sb", "uid-expected")
+	})
+
+	t.Run("paused-early-return", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-paused"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-paused"}, &current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+		fastlet.inspectCalls = 0
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-paused", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		require.Zero(t, fastlet.inspectCalls)
+		assertIdentity(t, spans, "default", "sandbox-paused", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("unassigned-early-return", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-unassigned"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-unassigned"}, &current))
+		delete(current.Annotations, assignment.AnnotationAssignment)
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+		fastlet.inspectCalls = 0
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-unassigned", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		require.Zero(t, fastlet.inspectCalls)
+		assertIdentity(t, spans, "default", "sandbox-unassigned", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("generation-floor-error", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-gen"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+			Sandbox:            expectedReference("sandbox-gen", "default"),
+			ExpectedGeneration: created.Generation + 10,
+		})
+		rpc.End()
+		require.Equal(t, codes.Aborted, status.Code(err))
+		assertIdentity(t, spans, "default", "sandbox-gen", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("assigned-running", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-running"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-running", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		assertIdentity(t, spans, "default", "sandbox-running", created.Sandbox.Identity.Uid)
+	})
+}
+
+func TestResolveEndpointAndDiagnosticsRecordIdentityAttributes(t *testing.T) {
+	t.Run("resolve-endpoint-not-found", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/ResolveEndpoint"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.ResolveEndpoint(ctx, &fastpathv2.ResolveEndpointRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Name: "missing-ep"},
+				ExpectedUid:    "uid-missing",
+			},
+			Target: &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, server.defaultNamespace(), ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "missing-ep", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, "uid-missing", uid)
+	})
+
+	t.Run("resolve-endpoint-resolved-records-uid-and-port", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/ResolveEndpoint"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		_, privateKey, err := ed25519.GenerateKey(nil)
+		require.NoError(t, err)
+		issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+		require.NoError(t, err)
+		server.CredentialIssuer = issuer
+		server.SandboxProxyBaseURL = "https://proxy.example.test"
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-ep"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.ResolveEndpoint(ctx, &fastpathv2.ResolveEndpointRequest{
+			Sandbox: expectedReference("sandbox-ep", "default"),
+			Target:  &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},
+		})
+		rpc.End()
+		require.NoError(t, err)
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, "default", ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "sandbox-ep", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, created.Sandbox.Identity.Uid, uid)
+		port, ok := observabilitytest.IntAttribute(recorded[0], "fast_sandbox.target_port")
+		require.True(t, ok)
+		require.Equal(t, int64(8080), port)
+	})
+
+	t.Run("diagnostics-not-found", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandboxDiagnostics"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{
+			SandboxName: "missing-diag",
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, server.defaultNamespace(), ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "missing-diag", name)
+		_, ok = observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.False(t, ok)
+	})
+
+	t.Run("diagnostics-unassigned-early-return", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandboxDiagnostics"
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-diag"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-diag"}, &current))
+		delete(current.Annotations, assignment.AnnotationAssignment)
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		resp, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{
+			Namespace:   "default",
+			SandboxName: "sandbox-diag",
+		})
+		rpc.End()
+		require.NoError(t, err)
+		require.Equal(t, "unassigned", resp.AssignmentState)
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, "default", ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "sandbox-diag", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, created.Sandbox.Identity.Uid, uid)
+	})
 }
 
 func (*fastpathRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {

@@ -145,7 +145,7 @@ func (m *SandboxManager) markFastReleaseFailed(sandboxUID string, metadata *Sand
 
 func (m *SandboxManager) runBackgroundReaper(ctx context.Context, sandboxUID string, reaper *reapingEntry) {
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(reaper.identity))
-	ctx, span := observability.Start(ctx, "fastlet.delete.reaper")
+	ctx, span := observability.Start(ctx, "fastlet.delete.reaper", observability.BackgroundExecutionAttr())
 	var lastErr error
 	defer func() {
 		observability.End(span, lastErr)

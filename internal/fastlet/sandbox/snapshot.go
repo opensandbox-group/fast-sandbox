@@ -451,6 +451,7 @@ func (m *SandboxManager) runSnapshotWorker(workerCtx context.Context, cancel con
 		}
 	}()
 	ctx, span := observability.Start(workerCtx, "fastlet.snapshot.worker",
+		observability.BackgroundExecutionAttr(),
 		attribute.String("fast_sandbox.snapshot_uid", task.identity.SnapshotUID),
 		attribute.String("fast_sandbox.snapshot_id", task.snapshotID),
 		attribute.String("fast_sandbox.snapshot_kind", normalizedSnapshotKind(task.kind)),
