@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -690,4 +691,80 @@ func TestBuildFastPathHTTPListenFunc(t *testing.T) {
 	require.Equal(t, "http/1.1", clientConn.ConnectionState().NegotiatedProtocol)
 	require.NoError(t, clientConn.Close())
 	require.NoError(t, <-acceptDone)
+}
+
+func TestFastPathServerLeadershipLossStopsTransportsBeforeSlowLabelCleanup(t *testing.T) {
+	lostCh := make(chan struct{})
+	var boundAddr atomic.Value
+	var admissionStopped atomic.Bool
+	labelReleaseStarted := make(chan struct{})
+	allowLabelReleaseFinish := make(chan struct{})
+
+	grpcSrv := grpc.NewServer()
+	fastpathv2.RegisterFastPathServiceServer(grpcSrv, panickingFastPathService{})
+
+	srv := &fastPathServer{
+		address:        "127.0.0.1:0",
+		leaderElection: true,
+		leadershipLost: lostCh,
+		grpcServer:     grpcSrv,
+		listenGRPC: func(ctx context.Context) (net.Listener, error) {
+			lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err == nil {
+				boundAddr.Store(lis.Addr().String())
+			}
+			return lis, err
+		},
+		stopAdmission: func() {
+			admissionStopped.Store(true)
+		},
+		beforeShutdown: func(context.Context) error {
+			close(labelReleaseStarted)
+			<-allowLabelReleaseFinish
+			return nil
+		},
+		fastDrainBudget:     25 * time.Millisecond,
+		gracefulStopTimeout: time.Second,
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() { startErrCh <- srv.Start(t.Context()) }()
+
+	require.Eventually(t, func() bool {
+		return boundAddr.Load() != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	addr := boundAddr.Load().(string)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	resp, err := fastpathv2.NewFastPathServiceClient(conn).GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "live"})
+	require.NoError(t, err)
+	require.Equal(t, "live", resp.GetName())
+	require.Equal(t, connectivity.Ready, conn.GetState())
+
+	// Trigger involuntary lease loss while beforeShutdown (API-server label
+	// cleanup) is blocked: listener closure and HTTP/2 GOAWAY must complete
+	// BEFORE beforeShutdown finishes.
+	close(lostCh)
+
+	select {
+	case <-labelReleaseStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for best-effort label release hook to start after transport shutdown")
+	}
+
+	require.True(t, admissionStopped.Load())
+	require.Eventually(t, func() bool {
+		return conn.GetState() != connectivity.Ready
+	}, 500*time.Millisecond, 10*time.Millisecond, "native transport must retire before slow API-server label cleanup completes")
+
+	dialConn, dialErr := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "tcp", addr)
+	if dialErr == nil {
+		_ = dialConn.Close()
+		t.Fatalf("expected listener %s to already be closed while label cleanup is still blocked", addr)
+	}
+
+	close(allowLabelReleaseFinish)
+	require.ErrorContains(t, <-startErrCh, "leader election renewal lost")
 }

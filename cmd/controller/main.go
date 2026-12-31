@@ -560,9 +560,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 				}
 				return nil
 			},
-			beforeShutdown: func(context.Context) error {
+			stopAdmission: func() {
 				serverAdmitting.Store(false)
-				return nil
 			},
 			gracefulStopTimeout: defaultFastPathGracefulStopTimeout,
 		}
@@ -587,11 +586,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 				return nil
 			}
 			fastPathRunnable.maintainWhileServing = labeler.Maintain
-			fastPathRunnable.beforeShutdown = func(shutdownCtx context.Context) error {
+			fastPathRunnable.stopAdmission = func() {
 				serverAdmitting.Store(false)
 				leaseTracker.SetServing(false)
-				return labeler.Release(shutdownCtx)
 			}
+			fastPathRunnable.beforeShutdown = labeler.Release
 		}
 		if err := manager.Add(fastPathRunnable); err != nil {
 			klog.ErrorS(err, "Register FastPath server")

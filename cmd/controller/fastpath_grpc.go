@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	fastPathInternalErrorMessage = "internal server error"
-	fastPathNotLeaderMessage     = "control-plane replica is not the active leader"
+	fastPathInternalErrorMessage    = "internal server error"
+	fastPathNotLeaderMessage        = "control-plane replica is not the active leader"
+	defaultFastPathKeepaliveMinTime = 3 * time.Second
 )
 
 type fastPathKeepaliveConfig struct {
@@ -51,6 +52,13 @@ func newFastPathGRPCServer(
 	if tlsConfig != nil {
 		options = append(options, grpc.Creds(credentials.NewTLS(tlsConfig)))
 	}
+	// Permit short-interval client HTTP/2 keepalive pings (including on idle
+	// channels) so callers can detect dead-host TCP blackholes within seconds
+	// instead of triggering ENHANCE_YOUR_CALM under grpc-go's 5m default.
+	options = append(options, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             defaultFastPathKeepaliveMinTime,
+		PermitWithoutStream: true,
+	}))
 	if keepaliveCfg.maxConnectionAge > 0 {
 		params := keepalive.ServerParameters{
 			MaxConnectionAge: keepaliveCfg.maxConnectionAge,

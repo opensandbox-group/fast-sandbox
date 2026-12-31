@@ -108,6 +108,7 @@ type fastPathServer struct {
 	beforeServe          func(context.Context) error
 	onServing            func(context.Context) error
 	maintainWhileServing func(context.Context)
+	stopAdmission        func()
 	beforeShutdown       func(context.Context) error
 	beforeShutdownBudget time.Duration
 	fastDrainBudget      time.Duration
@@ -154,10 +155,7 @@ func (s *fastPathServer) Start(ctx context.Context) error {
 	}
 
 	stopMaintain := s.startMaintainLoop(ctx)
-	return s.awaitStop(ctx, grpcErrCh, httpErrCh, func() {
-		stopMaintain()
-		s.runBeforeShutdown()
-	})
+	return s.awaitStop(ctx, grpcErrCh, httpErrCh, stopMaintain)
 }
 
 func (s *fastPathServer) launchServers() (<-chan error, <-chan error) {
@@ -195,14 +193,24 @@ func (s *fastPathServer) drainBothServers(grpcErrCh, httpErrCh <-chan error) (er
 	return grpcErr, httpErr
 }
 
-func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-chan error, preDrain func()) error {
+func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-chan error, stopMaintain func()) error {
+	preDrain := func() {
+		s.runStopAdmission()
+		stopMaintain()
+		s.runBeforeShutdown()
+	}
 	select {
 	case <-ctx.Done():
 		preDrain()
 		return s.drainOnCancel(grpcErrCh, httpErrCh)
 	case <-s.leadershipLost:
-		preDrain()
+		// On involuntary lease loss the API server is typically degraded or
+		// unreachable: gate new RPCs, stop label maintenance, and close listeners /
+		// transports immediately at t=0 before attempting best-effort label removal.
+		s.runStopAdmission()
+		stopMaintain()
 		s.shutdownOnLeadershipLoss(grpcErrCh, httpErrCh)
+		s.runBeforeShutdown()
 		return errors.New("fastpath stepped down: leader election renewal lost")
 	case grpcErr := <-grpcErrCh:
 		preDrain()
@@ -223,6 +231,12 @@ func (s *fastPathServer) awaitStop(ctx context.Context, grpcErrCh, httpErrCh <-c
 			return errors.New("fastpath HTTP server exited unexpectedly")
 		}
 		return fmt.Errorf("fastpath HTTP server exited: %w", httpErr)
+	}
+}
+
+func (s *fastPathServer) runStopAdmission() {
+	if s.stopAdmission != nil {
+		s.stopAdmission()
 	}
 }
 

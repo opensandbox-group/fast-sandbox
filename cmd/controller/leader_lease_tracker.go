@@ -212,7 +212,9 @@ func (t *leadershipTracker) Create(ctx context.Context, ler resourcelock.LeaderE
 		return err
 	}
 	if ler.HolderIdentity == t.inner.Identity() {
-		t.recordWriteSuccess(attemptStart, time.Now(), ler.LeaderTransitions)
+		if !t.recordWriteSuccess(attemptStart, time.Now(), ler.LeaderTransitions) {
+			return errors.New("leader lease expired before initial create completed")
+		}
 	}
 	return nil
 }
@@ -298,8 +300,16 @@ func (t *leadershipTracker) recordWriteSuccess(attemptStart, attemptEnd time.Tim
 		t.mu.Unlock()
 		return false
 	}
-	// If we were already leading and the deadline expired while the Update RPC
-	// was in flight, refuse to resurrect leadership after step-down started.
+	// Reject both initial acquisitions and renewals whose round-trip already
+	// consumed the full encoded LeaseDuration, as well as renewals completing
+	// after the active renewal deadline expired.
+	if !attemptEnd.Before(attemptStart.Add(t.leaseDuration)) {
+		if t.leading {
+			t.markLostLocked("lease write completed after encoded lease duration elapsed")
+		}
+		t.mu.Unlock()
+		return false
+	}
 	if t.leading && !t.isActiveLocked(attemptEnd) {
 		t.markLostLocked("lease renewal completed after local deadline expired")
 		t.mu.Unlock()

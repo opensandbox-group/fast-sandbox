@@ -20,7 +20,10 @@ import (
 	"fast-sandbox/internal/controlplane"
 )
 
-var errStaleLeadership = errors.New("control-plane replica no longer holds active leader lease")
+var (
+	errStaleLeadership    = errors.New("control-plane replica no longer holds active leader lease")
+	errSelfPodTerminating = errors.New("serving leader Pod is terminating or deleted")
+)
 
 const (
 	leaderPodLabelKey   = "fast-sandbox.io/leader"
@@ -142,24 +145,28 @@ type leaderPodLabeler struct {
 
 func (l *leaderPodLabeler) Claim(ctx context.Context) error {
 	if err := l.verifyLeaseOwnership(ctx); err != nil {
-		if errors.Is(err, errStaleLeadership) {
+		if isTerminalLeadershipLabelError(err) {
 			_ = l.Release(ctx)
 		}
 		return err
 	}
 	if err := l.clearStalePeerLabels(ctx); err != nil {
-		if errors.Is(err, errStaleLeadership) {
+		if isTerminalLeadershipLabelError(err) {
 			_ = l.Release(ctx)
 		}
 		return err
 	}
 	if err := l.setSelfLabel(ctx); err != nil {
-		if errors.Is(err, errStaleLeadership) {
+		if isTerminalLeadershipLabelError(err) {
 			_ = l.Release(ctx)
 		}
 		return err
 	}
 	return nil
+}
+
+func isTerminalLeadershipLabelError(err error) bool {
+	return errors.Is(err, errStaleLeadership) || errors.Is(err, errSelfPodTerminating)
 }
 
 func (l *leaderPodLabeler) Maintain(ctx context.Context) {
@@ -177,7 +184,7 @@ func (l *leaderPodLabeler) Maintain(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := l.Claim(ctx); err != nil && ctx.Err() == nil {
-				if errors.Is(err, errStaleLeadership) {
+				if isTerminalLeadershipLabelError(err) {
 					return
 				}
 				klog.ErrorS(err, "Reconcile leader Pod label", "pod", l.self.String())
@@ -308,10 +315,20 @@ func (l *leaderPodLabeler) setSelfLabel(ctx context.Context) error {
 		}
 		var pod corev1.Pod
 		if err := l.client.Get(ctx, l.self, &pod); err != nil {
+			if apierrors.IsNotFound(err) {
+				if l.tracker != nil {
+					l.tracker.Lose("serving leader Pod no longer exists")
+				}
+				return fmt.Errorf("%w: Pod %s not found", errSelfPodTerminating, l.self)
+			}
 			return fmt.Errorf("get leader Pod %s: %w", l.self, err)
 		}
 		if pod.DeletionTimestamp != nil {
-			return fmt.Errorf("leader Pod %s is terminating; refusing to advertise %s=%s", l.self, leaderPodLabelKey, leaderPodLabelValue)
+			if l.tracker != nil {
+				l.tracker.Lose("serving leader Pod is terminating")
+			}
+			return fmt.Errorf("%w: leader Pod %s is terminating; refusing to advertise %s=%s",
+				errSelfPodTerminating, l.self, leaderPodLabelKey, leaderPodLabelValue)
 		}
 		if pod.Labels[leaderPodLabelKey] == leaderPodLabelValue {
 			return nil

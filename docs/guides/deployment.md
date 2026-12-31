@@ -95,6 +95,20 @@ kubectl -n fast-sandbox-system scale deployment/fast-sandbox-controller --replic
 
 On graceful shutdown (`SIGTERM`), the terminating Leader removes `fast-sandbox.io/leader` first, initiates `GracefulStop()` (closing `:9090` and emitting HTTP/2 `GOAWAY`), and detaches any slow (`>50ms`) in-flight RPC drain so `controller-runtime` immediately releases `fast-sandbox-reconciler.sandbox.fast.io` to a warm Standby without waiting up to 20s; the retiring Leader then finishes draining its remaining in-flight RPCs before process exit (`terminationGracePeriodSeconds: 60`). For production clusters, replace `fast-sandbox-route-keys` with secret-manager credentials rather than inheriting `config/dev`.
 
+**Caller retry and keepalive contract:**
+
+Because Active-Standby switches `Service/fast-sandbox-fastpath` across a single active endpoint (`~1–3s` during planned `RollingUpdate` handoffs, and `~8–25s` during abrupt leader host failures depending on `--leader-elect-lease-duration`), gRPC callers (`opensandbox-server`, `opensandbox-ingress`, and Go/Python SDK clients) should:
+
+- configure `WaitForReady` / `UNAVAILABLE` backoff retries on idempotent RPCs (`CreateSandbox` with a stable `request_id`, `Get*`, `List*`, `ResolveEndpoint`) across the failover window;
+- enable HTTP/2 client keepalive pings (for example `5s–10s` ping interval with `2s–3s` timeout and `PermitWithoutStream: true`; FastPath permits pings down to `3s` on idle and active channels) so connections pinned to an abruptly failed host tear down within seconds rather than stalling until OS `tcp_retries2`.
+
+**In-place upgrade from legacy single-replica `--role=all`:**
+
+On a live cluster running an older `--role=all` image that does not yet advertise `fast-sandbox.io/leader=true`, applying the updated `Service/fast-sandbox-fastpath` selector (`fast-sandbox.io/leader: "true"`) simultaneously via `kubectl apply -k config/all-in-one` would drop Service endpoints to `0` while the new image pulls and warms caches. For a minimal-disruption upgrade:
+
+1. Roll `Deployment/fast-sandbox-controller` to the new controller image first (its in-cluster ServiceAccount namespace + `HOSTNAME` fallback immediately acquires the Lease and labels the active Pod `fast-sandbox.io/leader=true` while the legacy Service selector still routes traffic).
+2. Apply the updated `config/all-in-one` manifests (adding `fast-sandbox.io/leader: "true"` to `Service/fast-sandbox-fastpath`, `RollingUpdate`, and Downward API env vars), then scale to `2`–`3` replicas if desired.
+
 ### Zero-downtime migration between `--role=all` and split-role
 
 Clusters can start on 1–3 replica Active-Standby `--role=all` and migrate online to split-role (`--role=controller` + multi-active `--role=fastpath`) — or consolidate back — without a control-plane blackout:

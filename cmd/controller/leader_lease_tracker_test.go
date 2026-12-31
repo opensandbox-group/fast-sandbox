@@ -213,6 +213,18 @@ func (s *inMemoryKubeAPIServer) getPodLabel(ns, name string) string {
 	return p.Labels[leaderPodLabelKey]
 }
 
+func (s *inMemoryKubeAPIServer) markPodTerminating(ns, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pods[types.NamespacedName{Namespace: ns, Name: name}]
+	if p == nil {
+		return
+	}
+	now := metav1.Now()
+	p.DeletionTimestamp = &now
+	p.ResourceVersion = s.nextRevLocked()
+}
+
 func (s *inMemoryKubeAPIServer) getLeaseHolder(ns, name string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1384,6 +1396,209 @@ func TestTwoManagersStaleReleaseAfterWriteRecoveryDoesNotClearSuccessorLease(t *
 		require.Equal(t, "steady", checkResp.GetName())
 		time.Sleep(50 * time.Millisecond)
 	}
+
+	cancelB()
+	require.NoError(t, <-errChB)
+}
+
+type slowCreateLockStub struct {
+	staticLockStub
+	createDelay time.Duration
+}
+
+func (s slowCreateLockStub) Create(context.Context, resourcelock.LeaderElectionRecord) error {
+	if s.createDelay > 0 {
+		time.Sleep(s.createDelay)
+	}
+	return nil
+}
+
+func TestLeadershipTrackerRejectsInitialCreateExceedingEncodedLeaseDuration(t *testing.T) {
+	lock := &slowCreateLockStub{
+		staticLockStub: staticLockStub{id: "pod-a_uuid"},
+		createDelay:    1050 * time.Millisecond,
+	}
+	tracker := newLeadershipTracker(lock, time.Second, 800*time.Millisecond, 100*time.Millisecond)
+	t.Cleanup(tracker.Close)
+
+	err := tracker.Create(t.Context(), resourcelock.LeaderElectionRecord{
+		HolderIdentity:    "pod-a_uuid",
+		LeaderTransitions: 0,
+	})
+	require.ErrorContains(t, err, "expired before initial create completed")
+	require.False(t, tracker.IsActive(), "initial create exceeding leaseDuration must not activate leadership")
+
+	// A subsequent timely acquisition attempt still succeeds cleanly.
+	lock.createDelay = 0
+	require.NoError(t, tracker.Create(t.Context(), resourcelock.LeaderElectionRecord{
+		HolderIdentity:    "pod-a_uuid",
+		LeaderTransitions: 1,
+	}))
+	require.True(t, tracker.IsActive())
+}
+
+func TestTwoManagersTerminatingSelfPodRelinquishesLeaseWithoutSIGTERM(t *testing.T) {
+	const (
+		ns            = "fast-sandbox-system"
+		leaseDuration = 3 * time.Second
+		renewDeadline = 2 * time.Second
+		retryPeriod   = 200 * time.Millisecond
+		syncInterval  = 100 * time.Millisecond
+	)
+
+	apiBackend := newInMemoryKubeAPIServer(0,
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-a", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+		&corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "fast-sandbox-controller-b", Namespace: ns, Labels: map[string]string{"app": "fast-sandbox-controller"}},
+		},
+	)
+	httpSrv := httptest.NewServer(apiBackend)
+	t.Cleanup(httpSrv.Close)
+
+	testScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	require.NoError(t, coordinationv1.AddToScheme(testScheme))
+
+	type termReplica struct {
+		mgr     ctrl.Manager
+		tracker *leadershipTracker
+		addr    atomic.Value
+	}
+
+	build := func(tag, podName string) *termReplica {
+		t.Helper()
+		cfg := &rest.Config{
+			Host:          httpSrv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: runtime.ContentTypeJSON},
+			WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+				return replicaHeaderTransport{base: rt, replica: tag}
+			},
+		}
+		podKey := types.NamespacedName{Namespace: ns, Name: podName}
+		tracker, err := newTrackedLeaseResourceLock(cfg, ns, leaderElectionLeaseName, podName, leaseDuration, renewDeadline, retryPeriod)
+		require.NoError(t, err)
+		t.Cleanup(tracker.Close)
+
+		ld, rd, rp := leaseDuration, renewDeadline, retryPeriod
+		grace := 5 * time.Second
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                              testScheme,
+			MapperProvider:                      func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return staticTestRESTMapper(), nil },
+			Metrics:                             metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress:              "0",
+			PprofBindAddress:                    "0",
+			GracefulShutdownTimeout:             &grace,
+			LeaderElection:                      true,
+			LeaderElectionID:                    leaderElectionLeaseName,
+			LeaderElectionNamespace:             ns,
+			LeaderElectionReleaseOnCancel:       true,
+			LeaseDuration:                       &ld,
+			RenewDeadline:                       &rd,
+			RetryPeriod:                         &rp,
+			LeaderElectionResourceLockInterface: tracker,
+		})
+		require.NoError(t, err)
+
+		durableClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: testScheme, Mapper: staticTestRESTMapper()})
+		require.NoError(t, err)
+
+		var serverAdmitting atomic.Bool
+		admitRPC := func() bool { return serverAdmitting.Load() && tracker.AdmitRPC() }
+		grpcSrv := newFastPathGRPCServer(nil, nil, fastPathKeepaliveConfig{}, admitRPC)
+		fastpathv2.RegisterFastPathServiceServer(grpcSrv, panickingFastPathService{})
+
+		rep := &termReplica{mgr: mgr, tracker: tracker}
+		labeler := &leaderPodLabeler{
+			client:       durableClient,
+			self:         podKey,
+			syncInterval: syncInterval,
+			leaseKey:     types.NamespacedName{Namespace: ns, Name: leaderElectionLeaseName},
+			tracker:      tracker,
+		}
+		fp := &fastPathServer{
+			address:        "127.0.0.1:0",
+			leaderElection: true,
+			leadershipLost: tracker.Lost(),
+			grpcServer:     grpcSrv,
+			listenGRPC: func(ctx context.Context) (net.Listener, error) {
+				lis, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+				if listenErr == nil {
+					rep.addr.Store(lis.Addr().String())
+				}
+				return lis, listenErr
+			},
+			beforeServe: func(context.Context) error {
+				serverAdmitting.Store(true)
+				tracker.SetServing(true)
+				return nil
+			},
+			onServing: func(ctx context.Context) error {
+				if claimErr := labeler.Claim(ctx); claimErr != nil {
+					serverAdmitting.Store(false)
+					tracker.SetServing(false)
+					return claimErr
+				}
+				return nil
+			},
+			maintainWhileServing: labeler.Maintain,
+			stopAdmission: func() {
+				serverAdmitting.Store(false)
+				tracker.SetServing(false)
+			},
+			beforeShutdown:      labeler.Release,
+			fastDrainBudget:     25 * time.Millisecond,
+			gracefulStopTimeout: 500 * time.Millisecond,
+		}
+		require.NoError(t, mgr.Add(fp))
+		return rep
+	}
+
+	repA := build("A", "fast-sandbox-controller-a")
+	repB := build("B", "fast-sandbox-controller-b")
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	errChA := make(chan error, 1)
+	go func() { errChA <- repA.mgr.Start(ctxA) }()
+
+	require.Eventually(t, func() bool {
+		return repA.addr.Load() != nil && apiBackend.getPodLabel(ns, "fast-sandbox-controller-a") == leaderPodLabelValue
+	}, 3*time.Second, 20*time.Millisecond)
+
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	errChB := make(chan error, 1)
+	go func() { errChB <- repB.mgr.Start(ctxB) }()
+
+	// Mark Pod A terminating WITHOUT cancelling ctxA (stalled kubelet never sends
+	// SIGTERM): A must detect DeletionTimestamp, step down, and release the Lease
+	// so standby B promotes automatically.
+	apiBackend.markPodTerminating(ns, "fast-sandbox-controller-a")
+
+	select {
+	case mgrAErr := <-errChA:
+		require.Error(t, mgrAErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader A did not relinquish leadership after self Pod became terminating")
+	}
+
+	require.Eventually(t, func() bool {
+		return apiBackend.getLeaseHolder(ns, leaderElectionLeaseName) == repB.tracker.Identity() &&
+			repB.addr.Load() != nil &&
+			apiBackend.getPodLabel(ns, "fast-sandbox-controller-b") == leaderPodLabelValue
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Empty(t, apiBackend.getPodLabel(ns, "fast-sandbox-controller-a"))
+
+	connB, err := grpc.NewClient(repB.addr.Load().(string), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer connB.Close()
+	resp, err := fastpathv2.NewFastPathServiceClient(connB).GetPool(t.Context(), &fastpathv2.GetPoolRequest{PoolName: "promoted-after-terminating"})
+	require.NoError(t, err)
+	require.Equal(t, "promoted-after-terminating", resp.GetName())
 
 	cancelB()
 	require.NoError(t, <-errChB)
