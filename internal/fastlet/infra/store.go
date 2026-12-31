@@ -72,7 +72,7 @@ func (s PreparedSource) Resolve(sourcePath string) (PreparedSourcePath, error) {
 		return PreparedSourcePath{}, err
 	}
 	return PreparedSourcePath{
-		PodPath:  resolved,
+		PodPath:  filepath.Join(s.PodRoot, relative),
 		HostPath: filepath.Join(s.HostRoot, relative),
 	}, nil
 }
@@ -224,6 +224,10 @@ func (s *ArtifactStore) preparedSource(hexDigest string, cacheHit bool) Prepared
 }
 
 func extractTarSafely(ctx context.Context, reader *tar.Reader, root string, maxBytes int64) error { //nolint:gocognit // security-critical tar extraction; explicit steps kept sequential
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return fmt.Errorf("resolve extraction root: %w", err)
+	}
 	var extracted int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -243,13 +247,17 @@ func extractTarSafely(ctx context.Context, reader *tar.Reader, root string, maxB
 		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("infra archive path %q escapes extraction root", header.Name)
 		}
-		target := filepath.Join(root, name)
-		if target != root && !strings.HasPrefix(target, root+string(filepath.Separator)) {
+		resolvedParent, err := resolveExtractParent(resolvedRoot, filepath.Dir(name), true)
+		if err != nil {
+			return fmt.Errorf("infra archive path %q: %w", header.Name, err)
+		}
+		target := filepath.Join(resolvedParent, filepath.Base(name))
+		if target != resolvedRoot && !strings.HasPrefix(target, resolvedRoot+string(filepath.Separator)) {
 			return fmt.Errorf("infra archive path %q escapes extraction root", header.Name)
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(header.Mode)&0777); err != nil {
+			if err := extractTarDirectory(resolvedRoot, target, header); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
@@ -257,54 +265,159 @@ func extractTarSafely(ctx context.Context, reader *tar.Reader, root string, maxB
 			if header.Size < 0 || extracted > maxBytes {
 				return ErrArtifactTooLarge
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			if err := extractTarRegularFile(target, reader, header); err != nil {
 				return err
-			}
-			file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(header.Mode)&0777)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.CopyN(file, reader, header.Size)
-			closeErr := file.Close()
-			if copyErr != nil || closeErr != nil {
-				return errors.Join(copyErr, closeErr)
 			}
 		case tar.TypeSymlink:
-			link, resolved, err := safeSymlinkTarget(root, target, header.Linkname)
-			if err != nil {
-				return fmt.Errorf("infra archive symlink %q: %w", header.Name, err)
-			}
-			if !pathWithinRoot(root, resolved) {
-				return fmt.Errorf("infra archive symlink %q escapes extraction root", header.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return err
-			}
-			if err := os.Symlink(link, target); err != nil {
+			if err := extractTarSymlink(resolvedRoot, target, header); err != nil {
 				return err
 			}
 		case tar.TypeLink:
-			link := filepath.Clean(filepath.FromSlash(header.Linkname))
-			if filepath.IsAbs(link) {
-				link = strings.TrimPrefix(link, string(filepath.Separator))
-			}
-			if link == "." || link == ".." || strings.HasPrefix(link, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("infra archive hard link %q escapes extraction root", header.Name)
-			}
-			resolved := filepath.Join(root, link)
-			if !pathWithinRoot(root, resolved) {
-				return fmt.Errorf("infra archive hard link %q escapes extraction root", header.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return err
-			}
-			if err := os.Link(resolved, target); err != nil {
+			if err := extractTarHardLink(resolvedRoot, target, header); err != nil {
 				return err
 			}
 		default:
 			return fmt.Errorf("infra archive entry %q has unsupported type %d", header.Name, header.Typeflag)
 		}
 	}
+}
+
+func extractTarDirectory(resolvedRoot, target string, header *tar.Header) error {
+	info, lstatErr := os.Lstat(target)
+	if lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolvedDir, evalErr := filepath.EvalSymlinks(target)
+			if evalErr != nil || !pathWithinRoot(resolvedRoot, resolvedDir) {
+				return fmt.Errorf("infra archive directory %q escapes extraction root", header.Name)
+			}
+			dirInfo, statErr := os.Stat(resolvedDir)
+			if statErr != nil || !dirInfo.IsDir() {
+				return fmt.Errorf("infra archive directory %q target is not a directory", header.Name)
+			}
+			return nil
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("infra archive directory %q conflicts with non-directory entry", header.Name)
+		}
+		return nil
+	}
+	if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
+	}
+	return os.Mkdir(target, os.FileMode(header.Mode)&0777)
+}
+
+func extractTarRegularFile(target string, reader io.Reader, header *tar.Header) error {
+	if err := unlinkPreexistingExtractTarget(target, header.Name); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(header.Mode)&0777)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.CopyN(file, reader, header.Size)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil {
+		return errors.Join(copyErr, closeErr)
+	}
+	return nil
+}
+
+func extractTarSymlink(resolvedRoot, target string, header *tar.Header) error {
+	link, resolved, err := safeSymlinkTarget(resolvedRoot, target, header.Linkname)
+	if err != nil {
+		return fmt.Errorf("infra archive symlink %q: %w", header.Name, err)
+	}
+	if !pathWithinRoot(resolvedRoot, resolved) {
+		return fmt.Errorf("infra archive symlink %q escapes extraction root", header.Name)
+	}
+	if err := unlinkPreexistingExtractTarget(target, header.Name); err != nil {
+		return err
+	}
+	return os.Symlink(link, target)
+}
+
+func extractTarHardLink(resolvedRoot, target string, header *tar.Header) error {
+	link := filepath.Clean(filepath.FromSlash(header.Linkname))
+	if filepath.IsAbs(link) {
+		link = strings.TrimPrefix(link, string(filepath.Separator))
+	}
+	if link == "." || link == ".." || strings.HasPrefix(link, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("infra archive hard link %q escapes extraction root", header.Name)
+	}
+	linkParent, err := resolveExtractParent(resolvedRoot, filepath.Dir(link), false)
+	if err != nil {
+		return fmt.Errorf("infra archive hard link %q: %w", header.Name, err)
+	}
+	resolved := filepath.Join(linkParent, filepath.Base(link))
+	if !pathWithinRoot(resolvedRoot, resolved) {
+		return fmt.Errorf("infra archive hard link %q escapes extraction root", header.Name)
+	}
+	if err := unlinkPreexistingExtractTarget(target, header.Name); err != nil {
+		return err
+	}
+	return os.Link(resolved, target)
+}
+
+func unlinkPreexistingExtractTarget(target, headerName string) error {
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("infra archive entry %q cannot overwrite directory", headerName)
+	}
+	return os.Remove(target)
+}
+
+// resolveExtractParent walks parentRel segment-by-segment from resolvedRoot,
+// resolving any intermediate symlinks via EvalSymlinks so chained directory
+// symlinks can never redirect extraction or Mkdir outside resolvedRoot.
+func resolveExtractParent(resolvedRoot, parentRel string, createDirs bool) (string, error) {
+	if parentRel == "" || parentRel == "." {
+		return resolvedRoot, nil
+	}
+	current := resolvedRoot
+	for _, segment := range strings.Split(parentRel, string(filepath.Separator)) {
+		if segment == "" || segment == "." {
+			continue
+		}
+		if segment == ".." {
+			return "", errors.New("parent path escapes extraction root")
+		}
+		next := filepath.Join(current, segment)
+		info, err := os.Lstat(next)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if !createDirs {
+				return "", err
+			}
+			if err := os.Mkdir(next, 0755); err != nil {
+				return "", err
+			}
+			current = next
+		case err != nil:
+			return "", err
+		case info.Mode()&os.ModeSymlink != 0:
+			resolvedNext, evalErr := filepath.EvalSymlinks(next)
+			if evalErr != nil || !pathWithinRoot(resolvedRoot, resolvedNext) {
+				return "", errors.New("parent symlink escapes extraction root")
+			}
+			dirInfo, statErr := os.Stat(resolvedNext)
+			if statErr != nil || !dirInfo.IsDir() {
+				return "", errors.New("parent symlink does not target a directory")
+			}
+			current = resolvedNext
+		case info.IsDir():
+			current = next
+		default:
+			return "", errors.New("parent path component is not a directory")
+		}
+	}
+	return current, nil
 }
 
 // safeSymlinkTarget preserves rootfs semantics without allowing a link to
@@ -397,17 +510,13 @@ func (s *ArtifactStore) ImportTrusted(ctx context.Context, reader io.Reader, exe
 }
 
 func (s *ArtifactStore) Lookup(ctx context.Context, digest string) (PreparedArtifact, bool, error) {
-	return s.LookupMode(ctx, digest, false)
-}
-
-func (s *ArtifactStore) LookupMode(ctx context.Context, digest string, executable bool) (PreparedArtifact, bool, error) {
 	hexDigest, err := parseDigest(digest)
 	if err != nil {
 		return PreparedArtifact{}, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lookupLocked(ctx, hexDigest, executable)
+	return s.lookupLocked(ctx, hexDigest, false)
 }
 
 func (s *ArtifactStore) lookupLocked(ctx context.Context, hexDigest string, executable bool) (PreparedArtifact, bool, error) {

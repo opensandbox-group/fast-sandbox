@@ -4676,8 +4676,13 @@ type PauseSandboxRequest struct {
 	// expected_generation, when non-zero, must match the Sandbox
 	// metadata.generation (CAS against concurrent spec updates).
 	ExpectedGeneration int64 `protobuf:"varint,3,opt,name=expected_generation,json=expectedGeneration,proto3" json:"expected_generation,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// optimize requests best-effort pre-pause optimization (reclaiming clean
+	// guest page cache and reclaimable slabs via fsb-guest-control + FPR) for
+	// this single pause transition. Ignored by older Fastlets or unsupported
+	// templates.
+	Optimize      bool `protobuf:"varint,4,opt,name=optimize,proto3" json:"optimize,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PauseSandboxRequest) Reset() {
@@ -4729,6 +4734,13 @@ func (x *PauseSandboxRequest) GetExpectedGeneration() int64 {
 		return x.ExpectedGeneration
 	}
 	return 0
+}
+
+func (x *PauseSandboxRequest) GetOptimize() bool {
+	if x != nil {
+		return x.Optimize
+	}
+	return false
 }
 
 type PauseSandboxResponse struct {
@@ -5449,12 +5461,13 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\vsnapshot_id\x18\x04 \x01(\tR\n" +
 	"snapshotId\x12'\n" +
 	"\x0fartifact_digest\x18\x05 \x01(\tR\x0eartifactDigest\" \n" +
-	"\x1eDeleteSnapshotManifestResponse\"\x9e\x01\n" +
+	"\x1eDeleteSnapshotManifestResponse\"\xba\x01\n" +
 	"\x13PauseSandboxRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x127\n" +
 	"\asandbox\x18\x02 \x01(\v2\x1d.fastpath.v2.SandboxReferenceR\asandbox\x12/\n" +
-	"\x13expected_generation\x18\x03 \x01(\x03R\x12expectedGeneration\"j\n" +
+	"\x13expected_generation\x18\x03 \x01(\x03R\x12expectedGeneration\x12\x1a\n" +
+	"\boptimize\x18\x04 \x01(\bR\boptimize\"j\n" +
 	"\x14PauseSandboxResponse\x122\n" +
 	"\asandbox\x18\x01 \x01(\v2\x18.fastpath.v2.SandboxInfoR\asandbox\x12\x1e\n" +
 	"\n" +

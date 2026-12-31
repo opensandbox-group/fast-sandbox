@@ -3,8 +3,10 @@ package cmd
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
@@ -181,7 +183,7 @@ func TestWaitForSandboxReadyRejectsReplacement(t *testing.T) {
 		}
 		return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{Identity: replacement, Ready: true}}, nil
 	}}
-	info, err := waitForSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid")
+	info, err := pollSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid", time.Millisecond)
 	require.Nil(t, info)
 	require.Equal(t, codes.Aborted, status.Code(err))
 }
@@ -189,7 +191,6 @@ func TestWaitForSandboxReadyRejectsReplacement(t *testing.T) {
 func TestWaitForSandboxReadyTerminalState(t *testing.T) {
 	for _, state := range []fastpathv2.RuntimeState{
 		fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
-		fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE,
 		fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED,
 	} {
 		t.Run(state.String(), func(t *testing.T) {
@@ -201,7 +202,7 @@ func TestWaitForSandboxReadyTerminalState(t *testing.T) {
 					Runtime: &fastpathv2.RuntimeInfo{State: state},
 				}}, nil
 			}}
-			info, err := waitForSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid")
+			info, err := pollSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid", time.Millisecond)
 			require.Nil(t, info)
 			require.ErrorContains(t, err, "Sandbox demo reached terminal state "+state.String())
 		})
@@ -247,6 +248,60 @@ working_dir: /workspace
 	}
 	if capturedReq.WorkingDir != "/workspace" {
 		t.Errorf("expected working dir '/workspace', got '%s'", capturedReq.WorkingDir)
+	}
+}
+
+func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
+	calls := 0
+	mockClient := &MockClient{
+		GetFunc: func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			require.Equal(t, "uid-1", req.GetSandbox().GetExpectedUid())
+			calls++
+			if calls == 1 {
+				return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+					Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE},
+				}}, nil
+			}
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: &fastpathv2.SandboxIdentity{Name: "sb-1", Uid: "uid-1"},
+				Runtime:  &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
+				Ready:    true,
+			}}, nil
+		},
+	}
+	info, err := pollSandboxReady(context.Background(), mockClient, "sb-1", "test-ns", "uid-1", time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected transient UNAVAILABLE to recover, got error: %v", err)
+	}
+	if calls != 2 || !info.GetReady() {
+		t.Fatalf("expected 2 polls ending ready, got calls=%d ready=%v", calls, info.GetReady())
+	}
+
+	failedClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_FAILED},
+			}}, nil
+		},
+	}
+	if _, err := pollSandboxReady(context.Background(), failedClient, "sb-1", "test-ns", "uid-1", time.Millisecond); err == nil || !strings.Contains(err.Error(), "terminal state") {
+		t.Fatalf("expected terminal failure error, got %v", err)
+	}
+
+	unavailablePolls := 0
+	persistentUnavailableClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			unavailablePolls++
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE},
+			}}, nil
+		},
+	}
+	if _, err := pollSandboxReady(context.Background(), persistentUnavailableClient, "sb-1", "test-ns", "uid-1", time.Millisecond); err == nil || !strings.Contains(err.Error(), "RUNTIME_STATE_UNAVAILABLE") {
+		t.Fatalf("expected bounded failure on persistent UNAVAILABLE, got %v", err)
+	}
+	if unavailablePolls != maxConsecutiveUnavailablePolls {
+		t.Fatalf("expected %d consecutive UNAVAILABLE polls before failing, got %d", maxConsecutiveUnavailablePolls, unavailablePolls)
 	}
 }
 

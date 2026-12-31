@@ -58,16 +58,15 @@ type callerClaimBound struct {
 }
 
 type CallerAuthenticator struct {
-	policy     map[string]CallerGrant
-	create     func() (*fastletauth.Authenticator, error)
-	mu         sync.Mutex
-	verifier   *fastletauth.Authenticator
-	claims     map[[32]byte]callerClaimBound
-	loaded     time.Time
-	retry      time.Time
-	refreshing bool
-	flight     chan struct{}
-	now        func() time.Time
+	policy   map[string]CallerGrant
+	create   func() (*fastletauth.Authenticator, error)
+	mu       sync.Mutex
+	verifier *fastletauth.Authenticator
+	claims   map[[32]byte]callerClaimBound
+	loaded   time.Time
+	retry    time.Time
+	flight   chan struct{}
+	now      func() time.Time
 }
 
 func NewCallerAuthenticator(issuer string, grants []CallerGrant, client *http.Client) (*CallerAuthenticator, error) {
@@ -117,12 +116,10 @@ func (a *CallerAuthenticator) startRefreshLocked() chan struct{} {
 	}
 	flight := make(chan struct{})
 	a.flight = flight
-	a.refreshing = true
 	go func() {
 		next, err := a.create()
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.refreshing = false
 		a.flight = nil
 		a.retry = a.now().Add(30 * time.Second)
 		if err == nil {

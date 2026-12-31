@@ -30,7 +30,11 @@ func NewContainerdBackend(client *containerd.Client, fifoDir string, runtimeName
 		fifoDir = "/run/containerd/fifo"
 	}
 	runtimeNamespaces = normalizedContainerdNamespaces(runtimeNamespaces)
-	return &ContainerdBackend{client: client, fifoDir: fifoDir, namespaces: runtimeNamespaces}
+	return &ContainerdBackend{
+		client:     client,
+		fifoDir:    fifoDir,
+		namespaces: runtimeNamespaces,
+	}
 }
 
 func (*ContainerdBackend) Name() ResourceBackend { return BackendContainerd }
@@ -123,7 +127,10 @@ func (b *ContainerdBackend) identity(ctx context.Context, container containerd.C
 		return ResourceIdentity{}, err
 	}
 	labels := info.Labels
-	sandboxNamespace := labels["fast-sandbox.io/claim-namespace"]
+	sandboxNamespace := labels["fast-sandbox.io/sandbox-namespace"]
+	if sandboxNamespace == "" {
+		sandboxNamespace = labels["fast-sandbox.io/claim-namespace"]
+	}
 	if sandboxNamespace == "" {
 		sandboxNamespace = labels["fast-sandbox.io/namespace"]
 	}

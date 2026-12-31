@@ -75,28 +75,6 @@ func manifestPinPath(pinDir, cachePath string) string {
 	return filepath.Join(pinDir, "manifests", filepath.Base(filepath.Dir(cachePath))+"_"+filepath.Base(cachePath))
 }
 
-func pinPublishedImageManifests(pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint, config dockerConfig, pinDir, namespace string) ([]string, error) {
-	var createdPins []string
-	for _, reference := range pair.ImageRefs() {
-		imageRef, _ := parseRegistryReference(reference)
-		path, err := createManifestCachePath(imageRef, config)
-		if err != nil {
-			return createdPins, err
-		}
-		pinPath := manifestPinPath(pinDir, path)
-		if err := cacheImageManifestPinned(path, imageRef.Reference, result.Manifests[reference], pinPath); err != nil {
-			return createdPins, err
-		}
-		if pinPath != "" {
-			createdPins = append(createdPins, pinPath)
-			if err := registerPinnedPublication(namespace, imageRef, "", pinPath); err != nil {
-				return createdPins, err
-			}
-		}
-	}
-	return createdPins, nil
-}
-
 func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir, namespace string) (retErr error) {
 	ref, err := parseRegistryReference(strings.TrimPrefix(result.Reference, ocitemplate.Prefix))
 	if err != nil {
@@ -135,48 +113,87 @@ func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.Pu
 			return err
 		}
 	}
-	var createdPins []string
+	createdPins, err := cacheCheckpointMetadata(ref, pair, result, config, artifacts, pinDir)
 	defer func() {
 		if retErr == nil {
 			return
 		}
 		for _, pin := range createdPins {
-			_ = os.Remove(pin)
+			_ = os.Remove(pin.path)
 		}
 	}()
-	imagePins, err := pinPublishedImageManifests(pair, result, config, pinDir, namespace)
-	createdPins = append(createdPins, imagePins...)
 	if err != nil {
 		return err
 	}
-	if pair.Metadata != nil {
-		configPin, configRef, err := cacheRootfsConfigPinned(ref, config, artifacts, result.Manifests[pair.Rootfs], pinDir)
-		if err != nil {
-			return err
-		}
-		if configPin != "" {
-			createdPins = append(createdPins, configPin)
-			if err := registerPinnedPublication(namespace, configRef, "", configPin); err != nil {
-				return err
-			}
-		}
-		return retainCheckpointLayersMode(ctx, layers, artifacts, pinDir, requiredLocal)
-	}
-	path, err := createManifestCachePath(ref, config)
-	if err != nil {
-		return err
-	}
-	templatePin := manifestPinPath(pinDir, path+".template")
-	if err := cacheManifestFilePinned(path+".template", result.Metadata, templatePin); err != nil {
-		return err
-	}
-	if templatePin != "" {
-		createdPins = append(createdPins, templatePin)
-		if err := registerPinnedPublication(namespace, ref, ".template", templatePin); err != nil {
+	// A failed trim must leave any earlier publication's index entry intact.
+	for _, pin := range createdPins {
+		if err := registerPinnedPublication(namespace, pin.ref, pin.suffix, pin.path); err != nil {
 			return err
 		}
 	}
 	return retainCheckpointLayersMode(ctx, layers, artifacts, pinDir, requiredLocal)
+}
+
+type checkpointManifestPin struct {
+	ref    registry.Reference
+	suffix string
+	path   string
+}
+
+func cacheCheckpointMetadata(ref registry.Reference, pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) (createdPins []checkpointManifestPin, retErr error) {
+	wroteMetadata := false
+	defer func() {
+		if wroteMetadata {
+			// Reclaim cache space after partial writes while preserving the original error.
+			if err := trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles); retErr == nil {
+				retErr = err
+			}
+		}
+	}()
+	write := func(ref registry.Reference, suffix string, raw []byte) error {
+		path, err := createManifestCachePath(ref, config)
+		if err != nil {
+			return err
+		}
+		pinPath := manifestPinPath(pinDir, path+suffix)
+		if suffix == "" && !isCacheableImageManifest(path, ref.Reference, raw) {
+			if pinPath != "" {
+				return fmt.Errorf("cannot pin manifest: digest mismatch for %s", ref.Reference)
+			}
+			return nil
+		}
+		path += suffix
+		if pinPath == "" {
+			err = writeUnpinnedManifestFile(path, raw)
+		} else {
+			err = writePinnedManifestFile(path, raw, pinPath)
+		}
+		if err != nil {
+			return err
+		}
+		wroteMetadata = true
+		if pinPath != "" {
+			createdPins = append(createdPins, checkpointManifestPin{ref: ref, suffix: suffix, path: pinPath})
+		}
+		return nil
+	}
+	for _, reference := range pair.ImageRefs() {
+		imageRef, _ := parseRegistryReference(reference)
+		if err := write(imageRef, "", result.Manifests[reference]); err != nil {
+			return createdPins, err
+		}
+	}
+	if pair.Metadata != nil {
+		configDigest, raw, err := readCheckpointRootfsConfig(artifacts, result.Manifests[pair.Rootfs])
+		if err != nil {
+			return createdPins, err
+		}
+		ref.Reference = configDigest.String()
+		retErr = write(ref, "", raw)
+	} else {
+		retErr = write(ref, ".template", result.Metadata)
+	}
+	return createdPins, retErr
 }
 
 func retainCheckpointLayersMode(ctx context.Context, layers []oci.Descriptor, artifacts, pinDir string, requiredLocal map[digest.Digest]bool) error {
@@ -218,50 +235,40 @@ func collectPublishedCheckpointLayers(pair *ocitemplate.Pair, result *ocitemplat
 	return layers, nil
 }
 
-func cacheRootfsConfigPinned(ref registry.Reference, config dockerConfig, artifacts string, manifestBytes []byte, pinDir string) (string, registry.Reference, error) {
+func readCheckpointRootfsConfig(artifacts string, manifestBytes []byte) (digest.Digest, []byte, error) {
 	var manifest oci.Manifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return "", registry.Reference{}, err
+		return "", nil, err
 	}
 	configDigest := manifest.Config.Digest
 	if configDigest.Validate() != nil || configDigest.Algorithm() != digest.SHA256 {
-		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config requires a valid sha256 digest")
+		return "", nil, fmt.Errorf("published RootfsOnly config requires a valid sha256 digest")
 	}
 	if manifest.Config.Size < 0 || manifest.Config.Size > ocitemplate.MaxRootfsConfigBytes {
-		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config size mismatch")
-	}
-	configRef := ref
-	configRef.Reference = configDigest.String()
-	path, err := createManifestCachePath(configRef, config)
-	if err != nil {
-		return "", registry.Reference{}, err
+		return "", nil, fmt.Errorf("published RootfsOnly config size mismatch")
 	}
 	// Config payloads are private staging files written by pack.
 	blob := filepath.Join(artifacts, "blobs", "sha256", configDigest.Encoded())
 	info, err := os.Lstat(blob)
 	if err != nil {
-		return "", registry.Reference{}, err
+		return "", nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() != manifest.Config.Size {
-		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config size or type mismatch")
+		return "", nil, fmt.Errorf("published RootfsOnly config size or type mismatch")
 	}
 	file, err := os.Open(blob)
 	if err != nil {
-		return "", registry.Reference{}, err
+		return "", nil, err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, ocitemplate.MaxRootfsConfigBytes+1))
 	if err != nil {
-		return "", registry.Reference{}, err
+		return "", nil, err
 	}
 	if int64(len(raw)) != manifest.Config.Size || digest.FromBytes(raw) != configDigest {
-		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config digest or size mismatch")
+		return "", nil, fmt.Errorf("published RootfsOnly config digest or size mismatch")
 	}
-	pinPath := manifestPinPath(pinDir, path)
-	if err := cacheImageManifestPinned(path, configRef.Reference, raw, pinPath); err != nil {
-		return "", registry.Reference{}, err
-	}
-	return pinPath, configRef, nil
+	return configDigest, raw, nil
 }
 
 // The publisher has already verified these private staging files against their

@@ -141,7 +141,7 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32) (actionapi.HandlerS
 	if result.APIVersion != actionapi.APIVersion {
 		return result, fmt.Errorf("action Handler returned unsupported apiVersion %q (want %q)", result.APIVersion, actionapi.APIVersion)
 	}
-	if result.InstanceID == "" || !result.Ready {
+	if strings.TrimSpace(result.InstanceID) == "" || !result.Ready {
 		return result, &HandlerNotReadyError{Message: result.Message}
 	}
 	return result, nil
@@ -519,7 +519,7 @@ func (m *Manager) SetExecBackoff(initial, maxWait time.Duration) {
 }
 
 // SetTerminalFailureCallback registers the SandboxManager callback invoked when
-// an exec Action Handler with failurePolicy=FailSandbox fails terminally.
+// an exec Action Handler exhausts its retries and fails terminally.
 func (m *Manager) SetTerminalFailureCallback(fn func(sandboxUID string, attachment Attachment, handlerName, message string)) {
 	m.terminalFailureMu.Lock()
 	m.onTerminalFailure = fn
@@ -634,6 +634,8 @@ func validateHandlerStatus(status actionapi.HandlerStatus) error {
 		return fmt.Errorf("Action Handler apiVersion %q does not match %q", status.APIVersion, actionapi.APIVersion)
 	case !status.Ready:
 		return errors.New("Action Handler is not ready")
+	case strings.TrimSpace(status.InstanceID) == "":
+		return errors.New("Action Handler did not report an instanceId")
 	default:
 		return nil
 	}
@@ -733,7 +735,7 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 
 	err = m.convergeLocked(ctx, state)
 	statuses, generation := m.Statuses(attachment.SandboxUID)
-	return statusesForDesired(statuses, canonical), generation, err
+	return statuses, generation, err
 }
 
 // RegisterDesired records a complete ordered Binding list without waiting for
@@ -786,7 +788,7 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 		}
 	}
 	sameAttachment := state.attachment.ID == attachment.ID
-	nextDesired := appendDesired(nil, desired)
+	nextDesired := append([]DesiredInput(nil), desired...)
 	if sameAttachment && len(state.desired) > 0 {
 		prevSensitive := make(map[string]string)
 		for _, prev := range state.desired {
@@ -917,7 +919,7 @@ const unattachedBindingMessage = "network attachment has no IP; SetBinding is de
 
 func (m *Manager) convergeLocked(ctx context.Context, state *sandboxState) error { //nolint:gocognit // pre-existing convergence loop; refactor tracked separately
 	state.mu.RLock()
-	desired := appendDesired(nil, state.desired)
+	desired := append([]DesiredInput(nil), state.desired...)
 	generation := state.desiredGeneration
 	attachment := state.attachment
 	oldOrder := append([]string(nil), state.order...)
@@ -1789,17 +1791,6 @@ func statusesLocked(state *sandboxState, desired []DesiredInput) []fastletapi.Ac
 		}
 	}
 	return result
-}
-
-func statusesForDesired(statuses []fastletapi.ActionBindingStatus, _ []DesiredInput) []fastletapi.ActionBindingStatus {
-	return statuses
-}
-
-func appendDesired(destination, source []DesiredInput) []DesiredInput {
-	for _, input := range source {
-		destination = append(destination, input)
-	}
-	return destination
 }
 
 func bindingOrder(desired []DesiredInput) []string {

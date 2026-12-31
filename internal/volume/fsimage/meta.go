@@ -68,24 +68,31 @@ func ReadMeta(path string) (ClaimMeta, error) {
 	return meta, nil
 }
 
-func WriteMeta(path string, meta ClaimMeta) error {
+func marshalMeta(meta ClaimMeta) ([]byte, error) {
 	if meta.SchemaVersion == 0 {
 		meta.SchemaVersion = MetaSchemaVersion
 	}
 	if meta.SchemaVersion != MetaSchemaVersion {
-		return fmt.Errorf("unsupported claim meta schemaVersion %d", meta.SchemaVersion)
+		return nil, fmt.Errorf("unsupported claim meta schemaVersion %d", meta.SchemaVersion)
 	}
 	if meta.FSUUID == "" {
-		return fmt.Errorf("claim meta requires non-empty fsUuid")
+		return nil, fmt.Errorf("claim meta requires non-empty fsUuid")
 	}
 	if meta.SizeBytes <= 0 {
-		return fmt.Errorf("claim meta requires positive sizeBytes")
+		return nil, fmt.Errorf("claim meta requires positive sizeBytes")
 	}
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal claim meta: %w", err)
+		return nil, fmt.Errorf("marshal claim meta: %w", err)
 	}
-	data = append(data, '\n')
+	return append(data, '\n'), nil
+}
+
+func WriteMeta(path string, meta ClaimMeta) error {
+	data, err := marshalMeta(meta)
+	if err != nil {
+		return err
+	}
 	return writeFileAtomic(path, data, filePerm)
 }
 

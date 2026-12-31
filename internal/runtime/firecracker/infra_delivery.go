@@ -203,7 +203,7 @@ func (d *GuestInfraDeliverer) releaseMount(ctx context.Context, rootfsPath, devi
 	// Remove the mountpoint before waiting: that makes the kernel detach copies of
 	// the mount in other namespaces, except where a process still uses one.
 	removeMountpoint(ctx, rootfsPath, mountpoint)
-	if err := d.waitDeviceReleased(ctx, device); err != nil {
+	if err := d.waitDeviceReleased(unmountCtx, device); err != nil {
 		return fmt.Errorf("release guest rootfs after Infra delivery: %w", err)
 	}
 	return nil

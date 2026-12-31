@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -246,6 +247,18 @@ func TestRootfsRecoveryRestoresRealProxyRoute(t *testing.T) {
 	}
 }
 
+func shortSandboxSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	base := ""
+	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "fsbsock-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 func testRecoveryRestoresRealProxyRoute(t *testing.T, boot bool) {
 	r := &recoverySnapshotRuntime{snapshotRuntime: newSnapshotRuntime(), boot: boot}
 	m := newSnapshotManager(t, r)
@@ -253,7 +266,7 @@ func testRecoveryRestoresRealProxyRoute(t *testing.T, boot bool) {
 	r.identity = meta.Config.Identity
 	r.admissionRuntime.sandboxes["uid-a"] = &SandboxMetadata{Config: meta.Config}
 	store := fastletproxy.NewStore()
-	socket := filepath.Join(t.TempDir(), "proxy.sock")
+	socket := shortSandboxSocketPath(t, "proxy.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- (&fastletproxy.ControlServer{Store: store, SocketPath: socket}).Serve(ctx) }()

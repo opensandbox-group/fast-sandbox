@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1971,5 +1972,56 @@ func TestSandboxTemplateInvalidPCIEnabledRecoveryForOverlayBD(t *testing.T) {
 			require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
 			require.Nil(t, builderEnvEntry(&pods[0], builderOCIPCIEnabledEnvName))
 		})
+	}
+}
+
+func TestBuildPodNameAndTemplateLabelValueTrimTrailingPunctuationOnTruncation(t *testing.T) {
+	// Index 39 is '.' so name[:40] ends with '.'; appending "-<hash>" without trimming would produce invalid ".-".
+	base39 := strings.Repeat("a", 39)
+	dotAt40A := base39 + ".alpha-suffix"
+	dotAt40B := base39 + ".bravo-suffix"
+
+	tmplA := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: dotAt40A, Generation: 3},
+	}
+	tmplB := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: dotAt40B, Generation: 3},
+	}
+
+	podNameA := buildPodName(tmplA)
+	podNameB := buildPodName(tmplB)
+	require.NotContains(t, podNameA, ".-")
+	require.NotEqual(t, podNameA, podNameB, "sha256 must cover the full original template name")
+	require.Empty(t, validation.IsDNS1123Subdomain(podNameA))
+	require.Empty(t, validation.IsDNS1123Subdomain(podNameB))
+
+	// Trailing '-' at index 39 must keep the historical "<prefix>--<hash>" Pod
+	// name and label value so rolling controller upgrades still match in-flight
+	// builder Pods.
+	hyphenAt40 := base39 + "-alpha-suffix"
+	hyphenTmpl := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: hyphenAt40, Generation: 3},
+	}
+	hyphenPodName := buildPodName(hyphenTmpl)
+	require.Contains(t, hyphenPodName, base39+"--")
+	require.Empty(t, validation.IsDNS1123Subdomain(hyphenPodName))
+
+	labelDot := templateLabelValue(dotAt40A)
+	labelHyphen := templateLabelValue(hyphenAt40)
+	require.Contains(t, labelDot, base39+".-")
+	require.Contains(t, labelHyphen, base39+"--")
+	require.Empty(t, validation.IsValidLabelValue(labelDot))
+	require.Empty(t, validation.IsValidLabelValue(labelHyphen))
+}
+
+func TestEffectiveOutputRejectsBlankPublishSecretRefAcrossFormats(t *testing.T) {
+	r := &SandboxTemplateReconciler{}
+	for _, secretName := range []string{"", "   "} {
+		_, err := r.effectiveOutput(apiv1alpha2.OutputSpec{
+			Format:           apiv1alpha2.ArtifactFormatNative,
+			Publish:          "s3://bucket/store",
+			PublishSecretRef: &corev1.LocalObjectReference{Name: secretName},
+		}, "s3://bucket/store")
+		require.ErrorContains(t, err, "publishSecretRef")
 	}
 }

@@ -59,6 +59,7 @@ var (
 	runCPULimit        string
 	runMemoryLimit     string
 	runPausedRetention string
+	runWaitTimeout     time.Duration
 )
 
 var runCmd = &cobra.Command{
@@ -236,10 +237,13 @@ Priority: Flags > Config File > Interactive Input
 		// Sandbox is Ready or reaches a terminal failure.
 		if !info.GetReady() {
 			fmt.Printf("Sandbox %s accepted (runtime %s); waiting for image delivery and startup...\n", name, info.GetRuntime().GetState())
-			info, err = waitForSandboxReady(context.Background(), client, name, req.Namespace, info.GetIdentity().GetUid())
-			if err != nil {
-				exitWithError(err)
+			waitCtx := context.Background()
+			var cancel context.CancelFunc
+			if runWaitTimeout > 0 {
+				waitCtx, cancel = context.WithTimeout(waitCtx, runWaitTimeout)
+				defer cancel()
 			}
+			info = waitForSandboxReady(waitCtx, client, name, req.Namespace, info.GetIdentity().GetUid())
 		}
 
 		klog.V(4).InfoS("sandbox created successfully", "name", name, "sandboxUid", info.GetIdentity().GetUid(), "sandboxName", info.GetIdentity().GetName(), "ready", info.GetReady(), "duration", time.Since(start))
@@ -254,11 +258,25 @@ Priority: Flags > Config File > Interactive Input
 // reaches a terminal state. Cold creates park in runtime Creating while the
 // image is delivered asynchronously, so the CLI resolves READY semantics on
 // the client side instead of holding the create RPC open.
-func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string) (*fastpathv2.SandboxInfo, error) {
+func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string) *fastpathv2.SandboxInfo {
+	info, err := pollSandboxReady(ctx, client, name, namespace, expectedUID, time.Second)
+	if err != nil {
+		exitWithError(err)
+	}
+	return info
+}
+
+const (
+	defaultRunWaitTimeout          = 10 * time.Minute
+	maxConsecutiveUnavailablePolls = 30
+)
+
+func pollSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string, interval time.Duration) (*fastpathv2.SandboxInfo, error) {
 	ref := fastPathSandboxReference(name, namespace)
 	ref.ExpectedUid = expectedUID
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	consecutiveUnavailable := 0
 	for {
 		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
 		if err != nil {
@@ -272,11 +290,17 @@ func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceC
 		if info.GetReady() {
 			return info, nil
 		}
-		switch info.GetRuntime().GetState() {
+		switch state := info.GetRuntime().GetState(); state {
 		case fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
-			fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE,
 			fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED:
-			return nil, fmt.Errorf("Sandbox %s reached terminal state %s", name, info.GetRuntime().GetState())
+			return nil, fmt.Errorf("Sandbox %s reached terminal state %s", name, state)
+		case fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE:
+			consecutiveUnavailable++
+			if consecutiveUnavailable >= maxConsecutiveUnavailablePolls {
+				return nil, fmt.Errorf("Sandbox %s remained in %s across %d consecutive checks", name, state, consecutiveUnavailable)
+			}
+		default:
+			consecutiveUnavailable = 0
 		}
 		select {
 		case <-ctx.Done():
@@ -301,6 +325,7 @@ func init() {
 	runCmd.Flags().StringVar(&runCPULimit, "cpu-limit", "", "Per-Sandbox CPU runtime limit for a ResourceAware Pool")
 	runCmd.Flags().StringVar(&runMemoryLimit, "memory-limit", "", "Per-Sandbox memory runtime limit for a ResourceAware Pool")
 	runCmd.Flags().StringVar(&runPausedRetention, "paused-retention", "", "Paused checkpoint retention: Go duration (e.g. 24h, 2160h) or 'unlimited' (empty uses cluster default)")
+	runCmd.Flags().DurationVar(&runWaitTimeout, "wait-timeout", defaultRunWaitTimeout, "Maximum time to wait for cold Sandbox image delivery and startup (0 disables timeout)")
 }
 
 func parsePausedRetentionFlag(raw string) (*fastpathv2.PausedRetentionPolicy, error) {
@@ -398,7 +423,7 @@ func runInteractive(name string, config *SandboxConfig) error {
 		return fmt.Errorf("invalid config: 'image' field is required")
 	}
 
-	fmt.Printf("\n创建 sandbox '%s'? (y/n): ", name)
+	fmt.Printf("\nCreate sandbox '%s'? (y/n): ", name)
 	var confirm string
 	if _, err := fmt.Scanln(&confirm); err != nil || (confirm != "y" && confirm != "Y") {
 		fmt.Println("✅ Cancelled")

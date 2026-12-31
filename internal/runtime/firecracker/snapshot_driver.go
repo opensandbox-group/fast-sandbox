@@ -995,7 +995,11 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	if !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("staged %s is not a regular file", name)
 	}
-	return info.Size(), nil
+	_, allocated, err := artifacts.AllocatedFileBytes(fullPath)
+	if err != nil {
+		return 0, err
+	}
+	return allocated, nil
 }
 
 func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
@@ -1042,7 +1046,16 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 			return snapshotManifestEntries{}, err
 		}
 		rootfsSize = upper.VirtualSizeBytes
-		sizeBytes += rootfsSize
+		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			_, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return snapshotManifestEntries{}, fmt.Errorf("stat staged %s: %w", name, statErr)
+			}
+			sizeBytes += allocated
+		}
 	}
 	return snapshotManifestEntries{
 		Files:          files,
@@ -1574,7 +1587,7 @@ func probeRemoteSnapfilesBlobs(ctx context.Context, repository string, blobs []o
 	return ocitemplate.ProbeRemoteBlobsExist(ctx, repository, blobs, credFn, opts...)
 }
 
-func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
+func resolveDiffSnapshotParentFor(plan *dumpPlan, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}
