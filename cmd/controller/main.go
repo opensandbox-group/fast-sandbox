@@ -247,14 +247,14 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	applyKubeClientTuning(restConfig, kubeClientQPS, kubeClientBurst)
 	managerOptions := ctrl.Options{
 		Scheme:                        scheme,
+		Cache:                         controllerCacheOptions(cacheNamespaceSet),
 		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
 		HealthProbeBindAddress:        probeAddress,
 		LeaderElection:                role.LeaderElection(),
 		LeaderElectionID:              "fast-sandbox-reconciler.sandbox.fast.io",
 		LeaderElectionReleaseOnCancel: true,
 	}
-	if namespaces, scoped := cacheNamespaceConfigs(cacheNamespaceSet); scoped {
-		managerOptions.Cache = cache.Options{DefaultNamespaces: namespaces}
+	if namespaces := managerOptions.Cache.DefaultNamespaces; len(namespaces) > 0 {
 		klog.InfoS("scoping informer cache to namespaces", "namespaces", strings.Join(sortedCacheNamespaceNames(namespaces), ","))
 	}
 	manager, err := ctrl.NewManager(restConfig, managerOptions)
@@ -692,17 +692,19 @@ func validateControllerCacheScoping(namespaces map[string]struct{}, runtimeEnvir
 	return nil
 }
 
-// cacheNamespaceConfigs converts a namespace set into cache-scoping configs;
-// the second return value reports whether the cache should be scoped at all.
-func cacheNamespaceConfigs(namespaces map[string]struct{}) (map[string]cache.Config, bool) {
-	if len(namespaces) == 0 {
-		return nil, false
+func controllerCacheOptions(namespaces map[string]struct{}) cache.Options {
+	opts := cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&apiv1alpha2.Sandbox{}: {Transform: cache.TransformStripManagedFields()},
+		},
 	}
-	configs := make(map[string]cache.Config, len(namespaces))
-	for name := range namespaces {
-		configs[name] = cache.Config{}
+	if len(namespaces) > 0 {
+		opts.DefaultNamespaces = make(map[string]cache.Config, len(namespaces))
+		for name := range namespaces {
+			opts.DefaultNamespaces[name] = cache.Config{}
+		}
 	}
-	return configs, true
+	return opts
 }
 
 func sortedCacheNamespaceNames(configs map[string]cache.Config) []string {
