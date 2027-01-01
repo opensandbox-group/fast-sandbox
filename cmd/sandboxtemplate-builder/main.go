@@ -23,7 +23,6 @@ import (
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/ocitemplate"
 )
@@ -84,15 +83,9 @@ func main() {
 		}
 		return
 	}
-	componentlog.InitFlags(nil)
+	klog.InitFlags(nil)
 	flag.Parse()
-	closeLogs, err := componentlog.Configure("sandboxtemplate-builder")
-	if err != nil {
-		klog.ErrorS(err, "configure component logging")
-		klog.Flush()
-		os.Exit(1)
-	}
-	defer closeLogs()
+	defer klog.Flush()
 	if err := run(ctx); err != nil {
 		klog.ErrorS(err, "sandbox template build failed")
 		klog.Flush()

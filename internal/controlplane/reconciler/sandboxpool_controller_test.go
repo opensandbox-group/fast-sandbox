@@ -3726,6 +3726,28 @@ func requireComponentLogging(t *testing.T, spec *corev1.PodSpec, containerNames 
 	require.ElementsMatch(t, containerNames, found)
 }
 
+func requireNoComponentLogging(t *testing.T, spec *corev1.PodSpec) {
+	t.Helper()
+	for _, volume := range spec.Volumes {
+		require.NotEqual(t, componentlog.ConfigVolumeName, volume.Name, "Pod must not mount component logging ConfigMap volume")
+		require.NotEqual(t, componentlog.LogVolumeName, volume.Name, "Pod must not mount component logging emptyDir volume")
+		if volume.ConfigMap != nil {
+			require.NotEqual(t, componentlog.ConfigMapName, volume.ConfigMap.Name, "Pod must not reference fast-sandbox-logging ConfigMap")
+		}
+	}
+	for _, container := range append(append([]corev1.Container(nil), spec.Containers...), spec.InitContainers...) {
+		for _, mount := range container.VolumeMounts {
+			require.NotEqual(t, componentlog.ConfigVolumeName, mount.Name, container.Name)
+			require.NotEqual(t, componentlog.LogVolumeName, mount.Name, container.Name)
+			require.NotEqual(t, componentlog.ConfigMountPath, mount.MountPath, container.Name)
+			require.NotEqual(t, componentlog.LogDirectory, mount.MountPath, container.Name)
+		}
+		for _, env := range container.Env {
+			require.NotEqual(t, componentlog.ConfigEnv, env.Name, container.Name)
+		}
+	}
+}
+
 func testSandboxResources() apiv1alpha2.SandboxResourceProfile {
 	return apiv1alpha2.NewLegacySandboxResourceProfile(
 		resource.MustParse("1"), resource.MustParse("512Mi"), 256,
