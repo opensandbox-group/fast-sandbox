@@ -25,8 +25,12 @@ var errSnapfilesNeedsRecovery = errors.New("snapfiles layer has an unrecovered e
 // (ADR-006). The snapfiles image is never written, so ro protects the shared
 // read-only layer.
 func mountReadOnly(device, mountPoint string) error {
-	err := mountExt4(device, mountPoint, "ro")
-	if err != nil && ext4NeedsRecovery(device) {
+	return mountReadOnlyContext(context.Background(), device, mountPoint)
+}
+
+func mountReadOnlyContext(ctx context.Context, device, mountPoint string) error {
+	err := mountExt4Context(ctx, device, mountPoint, "ro")
+	if err != nil && ctx.Err() == nil && ext4NeedsRecovery(ctx, device) {
 		return fmt.Errorf("%w: %w", errSnapfilesNeedsRecovery, err)
 	}
 	return err
@@ -35,8 +39,8 @@ func mountReadOnly(device, mountPoint string) error {
 // ext4NeedsRecovery reports whether device carries an ext4 journal that still
 // needs replay. mount(8) only reports "cannot mount read-only"; the cause is in
 // the superblock feature flags. Any probe failure keeps the original error.
-func ext4NeedsRecovery(device string) bool {
-	output, err := exec.Command("dumpe2fs", "-h", device).Output()
+func ext4NeedsRecovery(ctx context.Context, device string) bool {
+	output, err := exec.CommandContext(ctx, "dumpe2fs", "-h", device).Output()
 	if err != nil {
 		return false
 	}
@@ -65,10 +69,14 @@ func mountSnapfilesReadWrite(device, mountPoint string) error {
 // filesystems come from untrusted images, so device nodes and setuid bits on
 // them are never honoured on the host.
 func mountExt4(device, mountPoint, mode string) error {
+	return mountExt4Context(context.Background(), device, mountPoint, mode)
+}
+
+func mountExt4Context(ctx context.Context, device, mountPoint, mode string) error {
 	if err := os.MkdirAll(mountPoint, 0o750); err != nil {
 		return fmt.Errorf("create mount point %s: %w", mountPoint, err)
 	}
-	command := exec.Command("mount", "-t", "ext4", "-o", mode+",nodev,nosuid", device, mountPoint)
+	command := exec.CommandContext(ctx, "mount", "-t", "ext4", "-o", mode+",nodev,nosuid", device, mountPoint)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("mount %s at %s: %w: %s", device, mountPoint, err, output)
 	}
@@ -217,7 +225,11 @@ func (m *writableMount) release(ctx context.Context) error {
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an
 // error (delete is best-effort and idempotent).
 func unmount(mountPoint string) error {
-	command := exec.Command("umount", mountPoint)
+	return unmountContext(context.Background(), mountPoint)
+}
+
+func unmountContext(ctx context.Context, mountPoint string) error {
+	command := exec.CommandContext(ctx, "umount", mountPoint)
 	output, err := command.CombinedOutput()
 	if err == nil {
 		return nil

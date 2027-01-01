@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -57,6 +59,7 @@ type buildOptions struct {
 	username            string
 	noCompress          bool
 	keepWorkDir         bool
+	verifyRestore       bool
 }
 
 type buildProgress struct {
@@ -69,13 +72,13 @@ type buildProgress struct {
 func (p *buildProgress) start(phase string) {
 	now := time.Now()
 	if p.phase != "" {
-		p.log(now, "completed")
+		p.log(now, "completed", nil)
 	} else {
 		p.started = now
 	}
 	p.phase = phase
 	p.phaseStarted = now
-	p.log(now, "started")
+	p.log(now, "started", nil)
 }
 
 func (p *buildProgress) finish(err error) {
@@ -86,14 +89,18 @@ func (p *buildProgress) finish(err error) {
 	if err != nil {
 		status = "failed"
 	}
-	p.log(time.Now(), status)
+	p.log(time.Now(), status, err)
 	p.phase = ""
 }
 
-func (p *buildProgress) log(now time.Time, status string) {
-	_, _ = fmt.Fprintf(p.output, "%s [build %s] phase=%q status=%s duration=%s\n",
+func (p *buildProgress) log(now time.Time, status string, err error) {
+	reason := ""
+	if err != nil && p.phase == buildRestorePhase {
+		reason = fmt.Sprintf(" reason=%q", err.Error())
+	}
+	_, _ = fmt.Fprintf(p.output, "%s [build %s] phase=%q status=%s duration=%s%s\n",
 		now.UTC().Format(time.RFC3339Nano), now.Sub(p.started).Round(time.Millisecond),
-		p.phase, status, now.Sub(p.phaseStarted).Round(time.Millisecond))
+		p.phase, status, now.Sub(p.phaseStarted).Round(time.Millisecond), reason)
 }
 
 func newBuildCommand() *cobra.Command {
@@ -102,7 +109,12 @@ func newBuildCommand() *cobra.Command {
 		Use:   "build --source <overlaybd-image> --output <name:tag>",
 		Short: "Build a local rootfs/snapfiles template pair from a remote overlaybd image",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runBuild(cmd.Context(), options)
+			if !options.verifyRestore {
+				return runBuild(cmd.Context(), options)
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return runBuild(ctx, options)
 		},
 	}
 	options.bindBuildFlags(command)
@@ -112,6 +124,7 @@ func newBuildCommand() *cobra.Command {
 func (options *buildOptions) bindBuildFlags(command *cobra.Command) {
 	flags := command.Flags()
 	flags.Uint32Var(&options.guestControlPort, "guest-control-port", 0, "validate an injected root filesystem helper on the reserved vsock port 1234")
+	flags.BoolVar(&options.verifyRestore, "verify-restore", false, "restore the sealed template and probe its guest before local publication (requires --guest-control-port 1234, --inject-dir and --init-script-file)")
 	flags.StringVar(&options.manifestExtraFile, "manifest-extra-file", "", "optional guestNetwork, lineage and platform fields to supplement the VM manifest")
 	flags.StringVar(&options.injectDir, "inject-dir", "", "directory of guest files to inject before snapshot")
 	flags.StringVar(&options.tapName, "tap-name", "", "preconfigured build tap (optional)")
@@ -172,6 +185,11 @@ func validateBuildOptions(options *buildOptions) error {
 	if options.guestControlPort != 0 && options.guestControlPort != 1234 {
 		return errors.New("guest control uses reserved port 1234")
 	}
+	if options.verifyRestore {
+		if err := validateBuildRestoreOptions(options); err != nil {
+			return err
+		}
+	}
 	if strings.TrimSpace(options.source) == "" {
 		return fmt.Errorf("--source is required")
 	}
@@ -224,8 +242,12 @@ func validateBuildOptions(options *buildOptions) error {
 		return err
 	}
 	if options.initScriptFile != "" {
-		if _, err := os.Stat(options.initScriptFile); err != nil {
+		info, err := os.Stat(options.initScriptFile)
+		if err != nil {
 			return fmt.Errorf("init script %s: %w", options.initScriptFile, err)
+		}
+		if options.verifyRestore && (!info.Mode().IsRegular() || info.Size() == 0) {
+			return fmt.Errorf("--init-script-file %s must be a non-empty regular file", options.initScriptFile)
 		}
 	}
 	return nil
@@ -686,8 +708,13 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 	if err != nil {
 		return err
 	}
-	progress.start("finalizing local artifacts")
-	if err := publishArtifactLayout(layout, finalLayout); err != nil {
+	var verify func(*rollback) error
+	if options.verifyRestore {
+		verify = func(undo *rollback) error {
+			return verifyBuildRestore(ctx, ublkd, layout, output, pair, workDir, options.keepWorkDir, undo)
+		}
+	}
+	if err := finalizeBuildArtifacts(ctx, layout, finalLayout, progress, undo, verify); err != nil {
 		return err
 	}
 
@@ -901,7 +928,7 @@ func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, sn
 		if err != nil {
 			return manifestDigests{}, err
 		}
-		file := sanitizeFileName(entry.name) + ".json"
+		file := templateManifestName(entry.name)
 		if err := writeFileAtomic(layout.manifestPath(file), payload, 0o640); err != nil {
 			return manifestDigests{}, fmt.Errorf("write %s: %w", file, err)
 		}
