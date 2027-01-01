@@ -429,7 +429,7 @@ func runtimeObservationFromVM(record InstanceRecord, obs VMObservation, inspectE
 				Message: msg,
 			}
 		}
-		if obs.CaptureInFlight || record.CaptureFenced {
+		if obs.CaptureInFlight || record.CaptureFenced || record.PendingCheckpointExport != nil {
 			return runtimecontract.RuntimeObservation{
 				State:   runtimecontract.ObservationUnknown,
 				Message: "sandbox is fenced by an in-flight capture",

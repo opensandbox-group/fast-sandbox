@@ -36,6 +36,7 @@ type fakeCaller struct {
 	instanceID          string
 	vaultTransfer       bool
 	policyTransfer      bool
+	exportEpoch         uint64
 	templateStateExport bool
 	scopedStateTransfer bool
 	statusErr           error
@@ -61,6 +62,8 @@ func (f *fakeCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
 		ScopedStateTransfer: f.scopedStateTransfer,
+
+		CheckpointExportEpoch: f.exportEpoch,
 	}, nil
 }
 
