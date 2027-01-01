@@ -33,9 +33,7 @@ var cpCmd = &cobra.Command{
 			if err != nil {
 				exitWithError(err)
 			}
-			if err := downloadSandboxFile(ctx, client.DownloadFile, sourceRemote.Path, args[1], func(path string) (io.WriteCloser, error) {
-				return os.Create(path)
-			}); err != nil {
+			if err := downloadFile(ctx, client, sourceRemote.Path, args[1]); err != nil {
 				exitWithError(err)
 			}
 			return
@@ -56,6 +54,22 @@ var cpCmd = &cobra.Command{
 			exitWithError(err)
 		}
 	},
+}
+
+func downloadFile(ctx context.Context, client *opensandbox.ExecdClient, remote, local string) error {
+	return downloadSandboxFile(ctx, client.DownloadFile, remote, local)
+}
+
+func saveDownload(download io.Reader, local string) error {
+	// Open the actual parent before any lexical cleaning of link/..
+	parent, name := filepath.Split(local)
+	if parent == "" {
+		parent = "."
+	}
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid download destination %q", local)
+	}
+	return stageDownload(download, parent, name)
 }
 
 func parseSandboxPath(value string) (sandboxPath, bool) {
@@ -79,21 +93,23 @@ func downloadSandboxFile(
 	ctx context.Context,
 	downloadFn func(context.Context, string, string) (io.ReadCloser, error),
 	remotePath, localPath string,
-	createDest func(string) (io.WriteCloser, error),
 ) error {
 	download, err := downloadFn(ctx, remotePath, "")
 	if err != nil {
 		return err
 	}
 	defer download.Close()
-	output, err := createDest(localPath)
+	return saveDownload(download, localPath)
+}
+
+func copyAndCloseDownload(output io.WriteCloser, download io.Reader, verify func() error) error {
+	_, err := io.Copy(output, download)
+	if err == nil && verify != nil {
+		err = verify()
+	}
+	closeErr := output.Close()
 	if err != nil {
 		return err
-	}
-	_, copyErr := io.Copy(output, download)
-	closeErr := output.Close()
-	if copyErr != nil {
-		return copyErr
 	}
 	return closeErr
 }
