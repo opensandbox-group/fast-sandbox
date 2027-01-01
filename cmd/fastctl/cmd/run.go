@@ -236,7 +236,6 @@ Priority: Flags > Config File > Interactive Input
 		// artifact delivery + boot finish in the background. Poll until the
 		// Sandbox is Ready or reaches a terminal failure.
 		if !info.GetReady() {
-			namespace := viper.GetString("namespace")
 			fmt.Printf("Sandbox %s accepted (runtime %s); waiting for image delivery and startup...\n", name, info.GetRuntime().GetState())
 			waitCtx := context.Background()
 			var cancel context.CancelFunc
@@ -244,7 +243,7 @@ Priority: Flags > Config File > Interactive Input
 				waitCtx, cancel = context.WithTimeout(waitCtx, runWaitTimeout)
 				defer cancel()
 			}
-			info = waitForSandboxReady(waitCtx, client, name, namespace)
+			info = waitForSandboxReady(waitCtx, client, name, req.Namespace, info.GetIdentity().GetUid())
 		}
 
 		klog.V(4).InfoS("sandbox created successfully", "name", name, "sandboxUid", info.GetIdentity().GetUid(), "sandboxName", info.GetIdentity().GetName(), "ready", info.GetReady(), "duration", time.Since(start))
@@ -259,8 +258,8 @@ Priority: Flags > Config File > Interactive Input
 // reaches a terminal state. Cold creates park in runtime Creating while the
 // image is delivered asynchronously, so the CLI resolves READY semantics on
 // the client side instead of holding the create RPC open.
-func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace string) *fastpathv2.SandboxInfo {
-	info, err := pollSandboxReady(ctx, client, name, namespace, time.Second)
+func waitForSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string) *fastpathv2.SandboxInfo {
+	info, err := pollSandboxReady(ctx, client, name, namespace, expectedUID, time.Second)
 	if err != nil {
 		exitWithError(err)
 	}
@@ -272,14 +271,14 @@ const (
 	maxConsecutiveUnavailablePolls = 30
 )
 
-func pollSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace string, interval time.Duration) (*fastpathv2.SandboxInfo, error) {
+func pollSandboxReady(ctx context.Context, client fastpathv2.FastPathServiceClient, name, namespace, expectedUID string, interval time.Duration) (*fastpathv2.SandboxInfo, error) {
+	ref := fastPathSandboxReference(name, namespace)
+	ref.ExpectedUid = expectedUID
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	consecutiveUnavailable := 0
 	for {
-		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
-			Sandbox: fastPathSandboxReference(name, namespace),
-		})
+		response, err := client.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
 		if err != nil {
 			klog.ErrorS(err, "GetSandbox while waiting for readiness failed", "name", name)
 			return nil, err

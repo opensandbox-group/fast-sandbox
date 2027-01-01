@@ -5,10 +5,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 )
@@ -96,6 +100,10 @@ func (m *MockClient) InvokeHandlerAction(ctx context.Context, in *fastpathv2.Inv
 
 func TestRunCommand(t *testing.T) {
 	mockClient := &MockClient{}
+	mockClient.GetFunc = func(context.Context, *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+		t.Fatal("unexpected GetSandbox after a ready CreateSandbox response")
+		return nil, nil
+	}
 	clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
 		return mockClient, nil, nil
 	}
@@ -132,7 +140,78 @@ func TestRunCommand(t *testing.T) {
 	}
 }
 
+func TestRunCommandWaitsForCreatedSandbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		identity := &fastpathv2.SandboxIdentity{Name: "demo", Namespace: "test-ns", Uid: "created-uid"}
+		mock := &MockClient{}
+		mock.CreateFunc = func(context.Context, *fastpathv2.CreateSandboxRequest) (*fastpathv2.CreateSandboxResponse, error) {
+			return &fastpathv2.CreateSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: identity, Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_CREATING},
+			}}, nil
+		}
+		polls := 0
+		mock.GetFunc = func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			polls++
+			ref := req.GetSandbox()
+			require.Equal(t, identity.Name, ref.GetNamespacedName().GetName())
+			require.Equal(t, identity.Namespace, ref.GetNamespacedName().GetNamespace())
+			require.Equal(t, identity.Uid, ref.GetExpectedUid())
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: identity,
+				Runtime:  &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
+				Ready:    polls >= 2,
+			}}, nil
+		}
+		previousFactory := clientFactory
+		t.Cleanup(func() { clientFactory = previousFactory })
+		clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
+			return mock, nil, nil
+		}
+		viper.Reset()
+		viper.Set("namespace", identity.Namespace)
+		rootCmd.SetArgs([]string{"run", identity.Name, "--image=alpine"})
+		require.NoError(t, rootCmd.Execute())
+		require.Equal(t, 2, polls)
+	})
+}
+
+func TestWaitForSandboxReadyRejectsReplacement(t *testing.T) {
+	mock := &MockClient{GetFunc: func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+		replacement := &fastpathv2.SandboxIdentity{Name: "demo", Namespace: "test-ns", Uid: "replacement-uid"}
+		if uid := req.GetSandbox().GetExpectedUid(); uid != "" && uid != replacement.Uid {
+			return nil, status.Error(codes.Aborted, "Sandbox UID changed")
+		}
+		return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{Identity: replacement, Ready: true}}, nil
+	}}
+	info, err := pollSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid", time.Millisecond)
+	require.Nil(t, info)
+	require.Equal(t, codes.Aborted, status.Code(err))
+}
+
+func TestWaitForSandboxReadyTerminalState(t *testing.T) {
+	for _, state := range []fastpathv2.RuntimeState{
+		fastpathv2.RuntimeState_RUNTIME_STATE_FAILED,
+		fastpathv2.RuntimeState_RUNTIME_STATE_STOPPED,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			polls := 0
+			mock := &MockClient{GetFunc: func(context.Context, *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+				polls++
+				require.Equal(t, 1, polls, "unexpected poll after a terminal state")
+				return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+					Runtime: &fastpathv2.RuntimeInfo{State: state},
+				}}, nil
+			}}
+			info, err := pollSandboxReady(t.Context(), mock, "demo", "test-ns", "created-uid", time.Millisecond)
+			require.Nil(t, info)
+			require.ErrorContains(t, err, "Sandbox demo reached terminal state "+state.String())
+		})
+	}
+}
+
 func TestRunCommandWithFile(t *testing.T) {
+	previousConfigFile := configFile
+	t.Cleanup(func() { configFile = previousConfigFile })
 	mockClient := &MockClient{}
 	clientFactory = func() (fastpathv2.FastPathServiceClient, *grpc.ClientConn, error) {
 		return mockClient, nil, nil // nil conn
@@ -175,7 +254,8 @@ working_dir: /workspace
 func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
 	calls := 0
 	mockClient := &MockClient{
-		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+		GetFunc: func(_ context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			require.Equal(t, "uid-1", req.GetSandbox().GetExpectedUid())
 			calls++
 			if calls == 1 {
 				return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
@@ -189,7 +269,7 @@ func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
 			}}, nil
 		},
 	}
-	info, err := pollSandboxReady(context.Background(), mockClient, "sb-1", "test-ns", time.Millisecond)
+	info, err := pollSandboxReady(context.Background(), mockClient, "sb-1", "test-ns", "uid-1", time.Millisecond)
 	if err != nil {
 		t.Fatalf("expected transient UNAVAILABLE to recover, got error: %v", err)
 	}
@@ -204,7 +284,7 @@ func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
 			}}, nil
 		},
 	}
-	if _, err := pollSandboxReady(context.Background(), failedClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "terminal state") {
+	if _, err := pollSandboxReady(context.Background(), failedClient, "sb-1", "test-ns", "uid-1", time.Millisecond); err == nil || !strings.Contains(err.Error(), "terminal state") {
 		t.Fatalf("expected terminal failure error, got %v", err)
 	}
 
@@ -217,7 +297,7 @@ func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
 			}}, nil
 		},
 	}
-	if _, err := pollSandboxReady(context.Background(), persistentUnavailableClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "RUNTIME_STATE_UNAVAILABLE") {
+	if _, err := pollSandboxReady(context.Background(), persistentUnavailableClient, "sb-1", "test-ns", "uid-1", time.Millisecond); err == nil || !strings.Contains(err.Error(), "RUNTIME_STATE_UNAVAILABLE") {
 		t.Fatalf("expected bounded failure on persistent UNAVAILABLE, got %v", err)
 	}
 	if unavailablePolls != maxConsecutiveUnavailablePolls {
