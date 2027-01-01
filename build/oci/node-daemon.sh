@@ -8,6 +8,35 @@ cache="$state_root/overlaybd/cache"
 daemon_dir="$state_root/overlaybd/daemon"
 recovery_state_dir="$daemon_dir/state"
 legacy_daemon_dir="$cache/daemon"
+download_enable=${OVERLAYBD_DOWNLOAD_ENABLE-false}
+download_delay=${OVERLAYBD_DOWNLOAD_DELAY-300}
+download_max_mbps=${OVERLAYBD_DOWNLOAD_MAX_MBPS-100}
+case "$download_enable" in
+  true|false) ;;
+  *) echo 'OVERLAYBD_DOWNLOAD_ENABLE must be true or false' >&2; exit 1 ;;
+esac
+validate_uint() {
+  case "$2" in
+    0) return ;;
+    ''|0*|*[!0-9]*) ;;
+    *) if [ "$2" -le "$3" ] 2>/dev/null; then return; fi ;;
+  esac
+  echo "$1 must be an integer between 0 and $3 without leading zeros" >&2
+  exit 1
+}
+validate_uint OVERLAYBD_DOWNLOAD_DELAY "$download_delay" 2147483647
+validate_uint OVERLAYBD_DOWNLOAD_MAX_MBPS "$download_max_mbps" 2147483647
+cache_size_gb=${OVERLAYBD_CACHE_SIZE_GB:-16}
+case "$cache_size_gb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+    exit 1
+    ;;
+esac
+if ! [ "$cache_size_gb" -le 4294967295 ] 2>/dev/null; then
+  echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+  exit 1
+fi
 mkdir -p "$socket_dir" "$cache" "$daemon_dir"
 chmod 0700 "$socket_dir" "$daemon_dir"
 exec 9>"$socket_dir/daemon.lock"
@@ -21,17 +50,6 @@ fi
 boot_sock_name="ublkd.${boot_id}.sock"
 boot_sock="$socket_dir/$boot_sock_name"
 ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
-cache_size_gb=${OVERLAYBD_CACHE_SIZE_GB:-16}
-case "$cache_size_gb" in
-  ''|0*|*[!0-9]*)
-    echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
-    exit 1
-    ;;
-esac
-if [ "$cache_size_gb" -lt 1 ] 2>/dev/null; then
-  echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
-  exit 1
-fi
 cache_refill_size=${OVERLAYBD_CACHE_REFILL_SIZE:-1048576}
 # Photon's full_file_cache requires refillSize to be a 4 KiB-aligned power of two.
 case "$cache_refill_size" in
@@ -90,18 +108,23 @@ fi
 if [ "$log_path" != "/dev/stdout" ] && [ "$log_path" != "/dev/stderr" ]; then
   mkdir -p "$(dirname -- "$log_path")"
 fi
-cat > "$socket_dir/service.json" <<EOF_JSON
+jq -n --arg cache "$cache" --arg credentials "$socket_dir/cred.json" \
+  --arg logPath "$log_path" --argjson logLevel "$log_level" \
+  --argjson logSizeMB "$log_size_mb" --argjson logRotateNum "$log_rotate_num" \
+  --argjson refillSize "$cache_refill_size" \
+  --argjson cacheSize "$cache_size_gb" --argjson downloadEnable "$download_enable" \
+  --argjson downloadDelay "$download_delay" --argjson downloadMaxMBps "$download_max_mbps" '
 {
-  "logConfig": {"logLevel": $log_level, "logPath": "$log_path", "logSizeMB": $log_size_mb, "logRotateNum": $log_rotate_num},
-  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": $cache_size_gb, "refillSize": $cache_refill_size},
+  "logConfig": {"logLevel": $logLevel, "logPath": $logPath, "logSizeMB": $logSizeMB, "logRotateNum": $logRotateNum},
+  "cacheConfig": {"cacheType": "file", "cacheDir": $cache, "cacheSizeGB": $cacheSize, "refillSize": $refillSize},
   "gzipCacheConfig": {"enable": false},
-  "credentialConfig": {"mode": "file", "path": "$socket_dir/cred.json"},
+  "credentialConfig": {"mode": "file", "path": $credentials},
   "ioEngine": 0, "workpoolSize": 8,
-  "download": {"enable": false}, "p2pConfig": {"enable": false},
+  "download": {"enable": $downloadEnable, "delay": $downloadDelay, "maxMBps": $downloadMaxMBps},
+  "p2pConfig": {"enable": false},
   "exporterConfig": {"enable": true, "uriPrefix": "/metrics", "port": 9863, "updateInterval": 1000000},
   "registryFsVersion": "v2", "serviceConfig": {"enable": false}
-}
-EOF_JSON
+}' > "$socket_dir/service.json"
 # LOW=0 and HIGH=0 disable the warm pool; otherwise SIZE_GB is required and HIGH >= LOW. All three values must be non-negative integers.
 pool_low=${OVERLAYBD_POOL_LOW:-0}
 pool_high=${OVERLAYBD_POOL_HIGH:-$pool_low}

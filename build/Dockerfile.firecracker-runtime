@@ -60,7 +60,7 @@ RUN apk add --no-cache curl jq coreutils \
 # --- runtime image -----------------------------------------------------------
 FROM ubuntu:22.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl util-linux coreutils libaio1 libcurl4 libssl3 libzstd1 \
+    ca-certificates curl jq util-linux coreutils libaio1 libcurl4 libssl3 libzstd1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=oci-tools /bundle /usr/local/share/fast-sandbox/oci-tools
 COPY build/oci/install-tools.sh /usr/local/bin/install-oci-tools
