@@ -200,6 +200,18 @@ Important metric families cover:
 
 `fast_sandbox_warm_image_pull_total{result}` records actual cache pull results without image, Pool, Pod, or Sandbox labels.
 
+`fast_sandbox_registry_no_candidate_total{reason}` diagnoses ranked Top-K selections that find no eligible Fastlet. Each Fastlet in the requested Pool contributes its first failed check. The counter increments once per distinct reason per failed selection, so a selection with both full and draining Fastlets can increment two series. Do not sum the series to count failed requests. Successful selections and required affinity lookups leave this counter unchanged.
+
+| Reason | What to check |
+|---|---|
+| `no_matching_pool` | The Registry has no Fastlet matching the requested namespace, Pool name, and optional Pool UID. Check the Pod watch and Pool rollout. |
+| `missing_heartbeat`, `stale_heartbeat` | Check the heartbeat loop and Fastlet reachability. |
+| `draining`, `runtime_unavailable`, `not_ready` | Check drain state, node runtime availability, Pod and Infra readiness, and surge admission. |
+| `incompatible_profile`, `missing_capability` | Compare the requested runtime, profiles, revisions, and capability with the Fastlet configuration. |
+| `no_slots`, `insufficient_cpu`, `insufficient_memory` | Check slot usage, resource commitments, and in-flight reservations. |
+| `host_memory_pressure`, `resource_admission_closed` | Check host pressure and the freshness and state of the resource admission ledger. |
+| `excluded`, `cooldown`, `invalid_demand` | Check earlier admission attempts, retry timing, and the derived CPU and memory requests. |
+
 The synchronous Create trace is decomposed without changing the public RPC boundary:
 
 | Process | Bounded stages |
