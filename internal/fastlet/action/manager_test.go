@@ -36,6 +36,7 @@ type fakeCaller struct {
 	instanceID          string
 	vaultTransfer       bool
 	policyTransfer      bool
+	exportEpoch         uint64
 	templateStateExport bool
 	scopedStateTransfer bool
 	statusErr           error
@@ -61,6 +62,8 @@ func (f *fakeCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
 		ScopedStateTransfer: f.scopedStateTransfer,
+
+		CheckpointExportEpoch: f.exportEpoch,
 	}, nil
 }
 
@@ -909,11 +912,61 @@ func TestDeleteNotStarvedByRetryDirty(t *testing.T) {
 			caller.mu.Unlock()
 			require.Equal(t, []actionapi.Operation{
 				actionapi.OperationSetBinding,
-			}, ops, "second SetBinding must not execute after Delete retires the owner")
+				actionapi.OperationRemoveBinding,
+			}, ops, "second SetBinding must not execute after Delete retires the owner, and the first one must be cleaned up")
 			statuses, _ := manager.Statuses("a")
 			require.Nil(t, statuses)
 		})
 	}
+}
+
+// A SET_BINDING that was sent but never recorded as applied can still have
+// registered the subject, so Delete has to remove it.
+func TestDeleteRemovesUnconfirmedBinding(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: map[actionapi.Operation]int{actionapi.OperationSetBinding: 1}}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
+
+	_, _, err := manager.Reconcile(context.Background(), attachment("a"), 1, []DesiredInput{input("egress", "v1")})
+	require.Error(t, err)
+	require.NoError(t, manager.Delete(context.Background(), "a"))
+
+	requests := caller.snapshot()
+	require.Len(t, requests, 2)
+	require.Equal(t, actionapi.OperationSetBinding, requests[0].request.Operation)
+	require.Equal(t, actionapi.OperationRemoveBinding, requests[1].request.Operation)
+	require.Equal(t, requests[0].request.Sandbox, requests[1].request.Sandbox)
+	require.Equal(t, requests[0].request.Attachment, requests[1].request.Attachment)
+}
+
+// A Handler that was never called has nothing to remove.
+func TestDeleteSkipsBindingNeverSent(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: map[actionapi.Operation]int{actionapi.OperationSetBinding: 1}}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("audit", 18081), handler("egress", 18080)}, caller)
+
+	_, _, err := manager.Reconcile(context.Background(), attachment("a"), 1, []DesiredInput{input("audit", "v1"), input("egress", "v1")})
+	require.Error(t, err)
+	require.NoError(t, manager.Delete(context.Background(), "a"))
+	require.Equal(t, []int32{18081, 18081}, requestPorts(caller.snapshot()))
+}
+
+// Unconfirmed Bindings follow the reverse declaration order too.
+func TestDeleteOrdersUnconfirmedBindingByDeclaration(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: map[actionapi.Operation]int{}}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("audit", 18081), handler("egress", 18080)}, caller)
+
+	_, _, err := manager.Reconcile(context.Background(), attachment("a"), 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	caller.mu.Lock()
+	caller.fail[actionapi.OperationSetBinding] = 1
+	caller.mu.Unlock()
+	_, _, err = manager.Reconcile(context.Background(), attachment("a"), 2, []DesiredInput{input("audit", "v1"), input("egress", "v1")})
+	require.Error(t, err)
+	require.NoError(t, manager.Delete(context.Background(), "a"))
+
+	requests := caller.snapshot()
+	require.Equal(t, []int32{18080, 18081, 18080, 18081}, requestPorts(requests))
+	require.Equal(t, actionapi.OperationRemoveBinding, requests[2].request.Operation)
+	require.Equal(t, actionapi.OperationRemoveBinding, requests[3].request.Operation)
 }
 
 func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.T) {

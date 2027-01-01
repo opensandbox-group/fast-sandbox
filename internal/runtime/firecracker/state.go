@@ -18,6 +18,7 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
@@ -106,6 +107,7 @@ type directInstanceEnvelope struct {
 	RecoveryRequired           bool                                `json:"recoveryRequired,omitempty"`
 	BootRecoveryPending        bool                                `json:"bootRecoveryPending,omitempty"`
 	CaptureFenced              bool                                `json:"captureFenced,omitempty"`
+	PendingCheckpointExport    *runtimecontract.CheckpointExport   `json:"pendingCheckpointExport,omitempty"`
 	PausedForCheckpoint        string                              `json:"pausedForCheckpoint,omitempty"`
 	PausedVolumes              []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
 	RollbackCheckpointVolumes  bool                                `json:"rollbackCheckpointVolumes,omitempty"`
