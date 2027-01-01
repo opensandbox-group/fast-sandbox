@@ -3,6 +3,7 @@ package fastpath
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,10 +11,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -21,6 +28,7 @@ import (
 	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/controlplane/reconciler"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -105,6 +113,145 @@ func TestPauseSandboxSyncWaitsForRuntimePublishingAndReleasesVM(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, replayed.Sandbox.Runtime.State)
 	require.Equal(t, createCallsBefore, len(fastlet.snapshotSpecs), "idempotent replay must not re-invoke CreateSnapshot")
+}
+
+func TestPauseSandboxConcurrentAssignmentRelease(t *testing.T) {
+	const name = "pause-race"
+	resource := schema.GroupResource{Resource: "sandboxes"}
+	stalePatch := apierrors.NewGenericServerResponse(http.StatusUnprocessableEntity, "patch", resource, name, "", 0, false)
+	conflict := apierrors.NewConflict(resource, name, errors.New("stale version"))
+	invalid := apierrors.NewInvalid(schema.GroupKind{Kind: "Sandbox"}, name, field.ErrorList{
+		field.Invalid(field.NewPath("spec", "state"), "bad", "invalid state"),
+	})
+	for _, tc := range []struct {
+		name     string
+		patchErr error
+		state    apiv1alpha2.RuntimeState
+		want     codes.Code
+	}{
+		{"publishing after failed test", stalePatch, apiv1alpha2.RuntimePublishing, codes.OK},
+		{"upload completed before conflict", conflict, apiv1alpha2.RuntimePaused, codes.OK},
+		{"validation error", invalid, apiv1alpha2.RuntimePublishing, codes.Internal},
+		{"unrelated error", apierrors.NewForbidden(resource, name, errors.New("denied")), apiv1alpha2.RuntimePublishing, codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			server, k8sClient, registry, fastlet := newV2Server(t)
+			_, err := server.CreateSandbox(ctx, createRequest(name))
+			require.NoError(t, err)
+			// Separate processes do not share the in-memory FastPathPauseActive guard.
+			controller := &reconciler.SandboxReconciler{
+				Client:       k8sClient,
+				Orchestrator: &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet},
+			}
+			var released *apiv1alpha2.Sandbox
+			server.Orchestrator.Client = interceptor.NewClient(k8sClient.Client.(client.WithWatch), interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if patch.Type() != types.JSONPatchType {
+						return c.Patch(ctx, obj, patch, opts...)
+					}
+					// Let the controller win between the assignment read and its guarded removal.
+					require.Nil(t, released)
+					req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+					_, err := controller.Reconcile(ctx, req)
+					require.NoError(t, err)
+					if tc.state == apiv1alpha2.RuntimePaused {
+						_, err = controller.Reconcile(ctx, req)
+						require.NoError(t, err)
+					}
+					released = &apiv1alpha2.Sandbox{}
+					require.NoError(t, c.Get(ctx, req.NamespacedName, released))
+					require.Equal(t, tc.state, released.Status.Runtime.State)
+					return tc.patchErr
+				},
+			})
+
+			resp, err := server.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{Sandbox: expectedReference(name, "default")})
+			require.NotNil(t, released)
+			require.Equal(t, tc.want, status.Code(err), "%v", err)
+			if tc.want == codes.OK {
+				require.Equal(t, server.sandboxInfoFromCRD(released), resp.Sandbox)
+				require.Equal(t, released.Generation, resp.Generation)
+			}
+			var persisted apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(released), &persisted))
+			require.Equal(t, released.ResourceVersion, persisted.ResourceVersion)
+			require.Equal(t, 2, fastlet.deleteCalls, "one release per writer")
+			if tc.state == apiv1alpha2.RuntimePublishing {
+				require.Empty(t, fastlet.deleteSnapReqs)
+			}
+		})
+	}
+}
+
+func TestRecoverConcurrentPauseRelease(t *testing.T) {
+	origBackoff := pausePollBackoff
+	pausePollBackoff = []time.Duration{time.Millisecond}
+	defer func() { pausePollBackoff = origBackoff }()
+
+	server, k8sClient, _, _ := newV2Server(t)
+	paused := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "pause", UID: "original"}}
+	_, err := lifecycle.AcceptPause(paused, "pause-1", time.Now(), server.retentionConfig())
+	require.NoError(t, err)
+	paused.Annotations[assignment.AnnotationAssignment] = "original"
+	paused.Status.Runtime.State = apiv1alpha2.RuntimePausing
+	paused.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+		CheckpointID: "cp-1", PublishState: apiv1alpha2.CheckpointPublishStatePublishing,
+	}
+	nextPause := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: paused.UID, ResourceVersion: "2"}}
+	_, err = lifecycle.AcceptPause(nextPause, "pause-2", time.Now(), server.retentionConfig())
+	require.NoError(t, err)
+	released := paused.DeepCopy()
+	delete(released.Annotations, assignment.AnnotationAssignment)
+	released.Status.Runtime.State = apiv1alpha2.RuntimePublishing
+	stalePatch := apierrors.NewGenericServerResponse(http.StatusUnprocessableEntity, "", schema.GroupResource{}, "", "", 0, false)
+	for _, tc := range []struct {
+		name   string
+		change func(*apiv1alpha2.Sandbox)
+		want   codes.Code
+	}{
+		{"recreated", func(s *apiv1alpha2.Sandbox) { s.UID = "replacement" }, codes.Aborted},
+		{"deleting", func(s *apiv1alpha2.Sandbox) { now := metav1.Now(); s.DeletionTimestamp = &now }, codes.Aborted},
+		{"resume intent", func(s *apiv1alpha2.Sandbox) { s.Spec.State = apiv1alpha2.SandboxStateRunning }, codes.Aborted},
+		{"resuming", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.State = apiv1alpha2.RuntimeResuming }, codes.Aborted},
+		{"new pause", func(s *apiv1alpha2.Sandbox) {
+			s.Annotations[lifecycle.AnnotationPause] = nextPause.Annotations[lifecycle.AnnotationPause]
+		}, codes.Aborted},
+		{"new attempt", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.PauseAttempt++ }, codes.Aborted},
+		{"reset", func(s *apiv1alpha2.Sandbox) { now := metav1.Now(); s.Spec.ResetRevision = &now }, codes.Aborted},
+		{"expired", lifecycle.MarkPausedExpired, codes.Aborted},
+		{"checkpoint missing", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.Checkpoint = nil }, codes.Aborted},
+		{"checkpoint replaced", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.Checkpoint.CheckpointID = "cp-2" }, codes.Aborted},
+		{"upload pending", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.State = apiv1alpha2.RuntimePaused }, codes.Aborted},
+		{"stale placement UID", func(s *apiv1alpha2.Sandbox) { s.Status.Placement.FastletPodUID = "pod-a" }, codes.Aborted},
+		{"placement active", func(s *apiv1alpha2.Sandbox) { s.Status.Placement.FastletName = "fastlet-a" }, codes.Aborted},
+		{"reassigned", func(s *apiv1alpha2.Sandbox) { s.Annotations[assignment.AnnotationAssignment] = "new" }, codes.Aborted},
+		{"assignment unchanged", func(s *apiv1alpha2.Sandbox) { s.Annotations[assignment.AnnotationAssignment] = "original" }, codes.Internal},
+		{"release incomplete", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.State = apiv1alpha2.RuntimePausing }, codes.Aborted},
+		{"benign spec update", func(s *apiv1alpha2.Sandbox) { s.Generation++ }, codes.OK},
+		{"release between reads", func(s *apiv1alpha2.Sandbox) { s.Status.Runtime.State = apiv1alpha2.RuntimePausing }, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := released.DeepCopy()
+			tc.change(first)
+			server.K8sClient = interceptor.NewClient(k8sClient.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					first.DeepCopyInto(obj.(*apiv1alpha2.Sandbox))
+					if tc.want == codes.OK && first.Status.Runtime.State == apiv1alpha2.RuntimePausing {
+						first = released
+					}
+					return nil
+				},
+			})
+			got, err := server.recoverConcurrentPauseRelease(context.Background(), paused, stalePatch)
+			require.Equal(t, tc.want, status.Code(err), "%v", err)
+			if tc.want == codes.OK {
+				require.Equal(t, first, got)
+			} else {
+				require.Nil(t, got)
+			}
+		})
+	}
 }
 
 func TestPauseSandboxPollsNonLocalCheckpointToPausedAndCleansTask(t *testing.T) {
