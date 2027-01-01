@@ -2863,6 +2863,20 @@ func (s *Server) initializeUnassignedExistingCreate(
 	if len(candidates) == 0 {
 		return assignment.AssignmentEnvelope{}, false, nil
 	}
+	if sandboxExpirationPending(existing, time.Now(), s.retentionConfig()) {
+		return assignment.AssignmentEnvelope{}, false, status.Errorf(codes.FailedPrecondition, "Sandbox %q has expired", existing.Name)
+	}
+	if existing.Status.Placement.FastletName != "" {
+		// ClearAssignment removes the annotation before it advances the fences
+		// in status, so they cannot be used yet.
+		return assignment.AssignmentEnvelope{}, false, status.Error(codes.Unavailable, "Sandbox assignment is being released")
+	}
+	// The Sandbox may have run before, so its fences come from status and not
+	// from the plan for a new Sandbox.
+	desiredAssignment, err := orchestration.AssignmentForUnassigned(existing, candidates[0], desiredAssignment.RuntimeInstanceID)
+	if err != nil {
+		return assignment.AssignmentEnvelope{}, false, status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", err)
+	}
 	if persistRequired {
 		updated, persistErr := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(existing), assignment.PlacementAffinity{
 			Mode:               assignment.PlacementAffinityModeRequired,
