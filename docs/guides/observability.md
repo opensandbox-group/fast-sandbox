@@ -239,6 +239,37 @@ bin/fastctl --endpoint localhost:9090 \
 
 Diagnostics combine CRD state with a bounded Fastlet lifecycle event ring. They remain available when Execd is absent or unhealthy and do not represent user process stdout.
 
+### Fastlet memory admission
+
+When memory admission is enabled, Fastlet exposes four gauges without custom labels on `/metrics` after the first valid sample. Each scrape returns all four values from the same observer sample without rereading the cgroup.
+
+| Gauge | Meaning |
+|---|---|
+| `fast_sandbox_fastlet_memory_admission_raw_usage_bytes` | `memory.current` for the cgroup the observer monitors. |
+| `fast_sandbox_fastlet_memory_admission_adjusted_usage_bytes` | Usage after excluding estimated reclaimable file cache, floored at zero. If `memory.stat` is absent, this equals raw usage. |
+| `fast_sandbox_fastlet_memory_admission_effective_limit_bytes` | The smaller of the cgroup's numeric `memory.max` and the admission budget. With `memory.max=max`, the observer uses the budget. |
+| `fast_sandbox_fastlet_memory_admission_last_success_timestamp_seconds` | Unix time in seconds of the last valid admission sample. |
+
+The admission budget depends on the observed cgroup. Fastlet uses `sandboxRuntimeBudget.memory` for the shared runtime subtree, `podMemoryBudget` for the entire Pod, and `runtimeEnvelope.memory` for its own cgroup.
+
+Every valid sample updates the gauges, even if the admission state stays `UNKNOWN` or publishing a state change fails. A read error, a zero effective limit, or missing required host memory data leaves all four values unchanged. Check the sample age in seconds with `time() - fast_sandbox_fastlet_memory_admission_last_success_timestamp_seconds` before interpreting usage.
+
+Use this ratio to compare usage with the admission watermarks.
+
+```promql
+fast_sandbox_fastlet_memory_admission_adjusted_usage_bytes
+/
+fast_sandbox_fastlet_memory_admission_effective_limit_bytes
+```
+
+The difference below estimates how many bytes of file cache the admission policy excludes. It does not measure how much memory the kernel actually freed.
+
+```promql
+fast_sandbox_fastlet_memory_admission_raw_usage_bytes
+-
+fast_sandbox_fastlet_memory_admission_adjusted_usage_bytes
+```
+
 ## Validation
 
 Trace tests must verify:
