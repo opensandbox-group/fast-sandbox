@@ -2284,7 +2284,7 @@ func TestCommitResetStatusDefersWhenDurableAssignmentPresent(t *testing.T) {
 	require.NoError(t, reconciler.Update(ctx, current))
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 
-	committed, err := reconciler.commitResetStatus(ctx, reconciler.Client, current, &resetAt)
+	committed, err := reconciler.commitResetStatus(ctx, reconciler.Client, current)
 	require.NoError(t, err)
 	require.False(t, committed, "commitResetStatus must defer when a durable assignment annotation exists")
 
