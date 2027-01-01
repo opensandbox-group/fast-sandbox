@@ -51,7 +51,6 @@ COPY api ./api
 COPY internal/artifacts ./internal/artifacts
 COPY internal/firecrackerconfig ./internal/firecrackerconfig
 COPY internal/firecrackervmm ./internal/firecrackervmm
-COPY internal/componentlog ./internal/componentlog
 COPY internal/guestnetwork ./internal/guestnetwork
 COPY internal/guestcontrol ./internal/guestcontrol
 COPY cmd/fsb-guest-control ./cmd/fsb-guest-control

@@ -35,7 +35,7 @@ func TestFastletImageBuildDoesNotRequireHostCompilers(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(root, ".build"))
 }
 
-func TestSandboxTemplateBuilderCopiesComponentLogging(t *testing.T) {
+func TestSandboxTemplateBuilderDockerContext(t *testing.T) {
 	dockerfile, err := os.ReadFile("../Dockerfile.sandboxtemplate-builder")
 	require.NoError(t, err)
 	_, stage, found := strings.Cut(string(dockerfile), " AS builder-build\n")
@@ -44,7 +44,7 @@ func TestSandboxTemplateBuilderCopiesComponentLogging(t *testing.T) {
 	require.True(t, found)
 	beforeBuild, _, found := strings.Cut(stage, "RUN CGO_ENABLED=0 go build")
 	require.True(t, found)
-	require.Contains(t, beforeBuild, "\nCOPY internal/componentlog ./internal/componentlog\n")
+	require.NotContains(t, beforeBuild, "internal/componentlog")
 	require.Contains(t, beforeBuild, "\nCOPY internal/registryconfig ./internal/registryconfig\n")
 }
 
