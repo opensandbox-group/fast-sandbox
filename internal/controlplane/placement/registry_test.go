@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"testing"
 	"time"
@@ -1339,4 +1340,65 @@ func TestFencedNodeRuntimeFastletsAndNotify(t *testing.T) {
 		}, now.Add(3*time.Second)))
 	}
 	require.Empty(t, registry.FencedNodeRuntimeFastlets(now.Add(3*time.Second)))
+}
+
+func TestStableOrderMatchesFNV64a(t *testing.T) {
+	for _, tc := range []struct {
+		key string
+		id  FastletID
+	}{
+		{"", "fastlet-0"},
+		{"sandbox-abc", "default/fastlet-0001"},
+		{"server-seed-1", "ns-a/fastlet-2999"},
+	} {
+		hash := fnv.New64a()
+		_, _ = hash.Write([]byte(tc.key))
+		_, _ = hash.Write([]byte{'|'})
+		_, _ = hash.Write([]byte(tc.id))
+		require.Equal(t, hash.Sum64(), stableOrder(tc.key, tc.id))
+	}
+}
+
+func TestBoundedTopKMatchesFullRankingAndIndexes(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	for index := range 64 {
+		info := resourceAwareFastlet(fmt.Sprintf("fastlet-%03d", index), index%4, fastletapi.AdmissionStateOpen, 1)
+		info.NodeName = fmt.Sprintf("node-%02d", index%16)
+		info.InfraRevision = "infra-v1"
+		if index%3 == 0 {
+			info.Images = []string{"alpine:latest"}
+		}
+		if index%8 == 0 {
+			info.PoolName = "pool-b"
+			if index == 0 {
+				info.Admission.Resources.State = fastletapi.AdmissionStateBlocked
+				info.Admission.Resources.Reason = fastletapi.AdmissionReasonHostMemoryPressure
+			}
+		}
+		seedFastlet(t, registry, info)
+	}
+	registry.SetServerSeed("server-seed-a")
+
+	require.Equal(t, map[string]struct{}{"node-00": {}}, registry.FreshHostMemoryPressureNodes(registryNow, DefaultObservationStaleAfter))
+	require.Equal(t, int32(56), registry.PreparedFastletCount("default", "pool-a", "infra-v1"))
+	require.Equal(t, int32(8), registry.PreparedFastletCount("default", "pool-b", "infra-v1"))
+	require.Len(t, registry.GetPoolFastlets("default", "pool-a"), 56)
+
+	req := resourceAwareCandidate("alpine:latest")
+	req.StableKey = "sandbox-key-42"
+	full := registry.TopK(req, 0)
+	require.NotEmpty(t, full)
+	for _, k := range []int{1, 3, 5, 16} {
+		bounded := registry.TopK(req, k)
+		wantLen := min(k, len(full))
+		require.Len(t, bounded, wantLen)
+		for i := range wantLen {
+			require.Equal(t, full[i].ID, bounded[i].ID, "k=%d pos=%d", k, i)
+		}
+	}
+
+	// Removing the pressured cross-pool reporter clears the pressure index.
+	registry.RemoveIfPodUID("fastlet-000", "uid-fastlet-000")
+	require.Empty(t, registry.FreshHostMemoryPressureNodes(registryNow, DefaultObservationStaleAfter))
+	require.Equal(t, int32(7), registry.PreparedFastletCount("default", "pool-b", "infra-v1"))
 }

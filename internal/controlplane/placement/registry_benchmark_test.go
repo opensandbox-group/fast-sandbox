@@ -35,8 +35,16 @@ func BenchmarkTopKRequired1000(b *testing.B) {
 }
 
 func BenchmarkTopKRanked1000ResourceAware(b *testing.B) {
+	benchmarkTopKRankedResourceAware(b, 1000)
+}
+
+func BenchmarkTopKRanked3000ResourceAware(b *testing.B) {
+	benchmarkTopKRankedResourceAware(b, 3000)
+}
+
+func benchmarkTopKRankedResourceAware(b *testing.B, count int) {
 	registry := NewInMemoryRegistry()
-	for index := 0; index < 1000; index++ {
+	for index := 0; index < count; index++ {
 		info := resourceAwareFastlet(fmt.Sprintf("fastlet-%04d", index), index%3, fastletapi.AdmissionStateOpen, 1, "alpine:latest")
 		info.NodeName = fmt.Sprintf("node-%03d", index%100)
 		if index%25 == 0 {

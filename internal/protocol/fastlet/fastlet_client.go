@@ -71,7 +71,9 @@ func NewFastletClient(fastletPort int) *FastletClient {
 	} else {
 		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
 	}
-	transport.MaxIdleConns = 512
+	// Sustain warm keep-alive connections across multi-thousand Fastlet fleets
+	// without evicting active peers between requests.
+	transport.MaxIdleConns = 4096
 	transport.MaxIdleConnsPerHost = 64
 	transport.IdleConnTimeout = 90 * time.Second
 	return &FastletClient{

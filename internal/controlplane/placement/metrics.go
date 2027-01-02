@@ -32,7 +32,7 @@ var (
 
 type heartbeatAgeState struct {
 	seen bool
-	max  float64
+	max  time.Duration
 }
 
 type heartbeatAgeSummary struct {
@@ -41,25 +41,27 @@ type heartbeatAgeSummary struct {
 	missing heartbeatAgeState
 }
 
-func (s *heartbeatAgeSummary) observe(lastHeartbeat, now time.Time, staleAfter time.Duration) {
-	state := &s.fresh
-	age := 0.0
+func (s *heartbeatAgeSummary) observe(lastHeartbeat, now time.Time, staleAfter time.Duration) bool {
 	if lastHeartbeat.IsZero() {
-		state = &s.missing
-	} else {
-		ageDuration := now.Sub(lastHeartbeat)
-		if ageDuration < 0 {
-			ageDuration = 0
-		}
-		age = ageDuration.Seconds()
-		if ageDuration > staleAfter {
-			state = &s.stale
-		}
+		s.missing.seen = true
+		return false
 	}
-	state.seen = true
-	if age > state.max {
-		state.max = age
+	ageDuration := now.Sub(lastHeartbeat)
+	if ageDuration < 0 {
+		ageDuration = 0
 	}
+	if ageDuration > staleAfter {
+		s.stale.seen = true
+		if ageDuration > s.stale.max {
+			s.stale.max = ageDuration
+		}
+		return false
+	}
+	s.fresh.seen = true
+	if ageDuration > s.fresh.max {
+		s.fresh.max = ageDuration
+	}
+	return true
 }
 
 func recordHeartbeatAgeSummary(summary heartbeatAgeSummary) {
@@ -72,7 +74,7 @@ func recordHeartbeatAgeSummary(summary heartbeatAgeSummary) {
 		{name: "missing", age: summary.missing},
 	} {
 		if state.age.seen {
-			registryHeartbeatAge.WithLabelValues(state.name).Observe(state.age.max)
+			registryHeartbeatAge.WithLabelValues(state.name).Observe(state.age.max.Seconds())
 		}
 	}
 }

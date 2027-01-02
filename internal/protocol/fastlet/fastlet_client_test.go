@@ -27,6 +27,14 @@ func testFastletClient(t *testing.T, handler http.Handler) (*FastletClient, stri
 	return NewFastletClient(address.Port), address.IP.String()
 }
 
+func TestNewFastletClientTransportPoolSizing(t *testing.T) {
+	c := NewFastletClient(5758)
+	transport, ok := c.httpClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, transport.MaxIdleConns, 4096)
+	require.GreaterOrEqual(t, transport.MaxIdleConnsPerHost, 64)
+}
+
 func TestFastletClientAdmissionEndpoints(t *testing.T) {
 	paths := make(chan string, 8)
 	identity := SandboxIdentity{SandboxUID: "sandbox-a", Namespace: "default", Name: "sandbox-a", RuntimeInstanceID: "runtime-a", FastletPodUID: "pod-a", InstanceGeneration: 1, AssignmentAttempt: 1}
