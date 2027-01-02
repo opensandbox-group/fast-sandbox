@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -330,6 +331,44 @@ func TestGarbageCollectImagesPinsRestoreCheckpoint(t *testing.T) {
 	for _, pinned := range []string{template, checkpoint} {
 		_, err = os.Stat(filepath.Join(root, imageCacheDir, pinned))
 		require.NoError(t, err, "the template and the restore checkpoint of a live Sandbox must survive GC")
+	}
+}
+
+func TestImageCacheLimitBytes(t *testing.T) {
+	const env = "FAST_SANDBOX_IMAGE_CACHE_LIMIT_BYTES"
+	cfg := firecrackerConfigForTest(t, t.TempDir())
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv(env, "")
+		require.NoError(t, os.Unsetenv(env))
+		services := newFirecrackerBackendServices(BackendConfig{}, cfg, "")
+		require.Equal(t, int64(20<<30), services.imageCacheLimitBytes)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		value    string
+		override int64
+		want     int64
+	}{
+		{name: "50 GiB", value: "53687091200", want: 50 << 30},
+		{name: "one byte with whitespace", value: " 1 ", want: 1},
+		{name: "max int64", value: "9223372036854775807", want: math.MaxInt64},
+		{name: "empty", value: "", want: defaultImageCacheLimitBytes},
+		{name: "blank", value: "  ", want: defaultImageCacheLimitBytes},
+		{name: "invalid", value: "abc", want: defaultImageCacheLimitBytes},
+		{name: "fraction", value: "1.5", want: defaultImageCacheLimitBytes},
+		{name: "unit suffix", value: "50GiB", want: defaultImageCacheLimitBytes},
+		{name: "zero", value: "0", want: defaultImageCacheLimitBytes},
+		{name: "negative", value: "-1", want: defaultImageCacheLimitBytes},
+		{name: "overflow", value: "9223372036854775808", want: defaultImageCacheLimitBytes},
+		{name: "explicit override", value: "53687091200", override: 1024, want: 1024},
+		{name: "negative override", value: "2048", override: -1, want: 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(env, tc.value)
+			services := newFirecrackerBackendServices(BackendConfig{ImageCacheLimitBytes: tc.override}, cfg, "")
+			require.Equal(t, tc.want, services.imageCacheLimitBytes)
+		})
 	}
 }
 
