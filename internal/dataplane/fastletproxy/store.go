@@ -3,10 +3,13 @@ package fastletproxy
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"reflect"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
@@ -92,24 +95,30 @@ type routeAvailability struct {
 	suspended  bool
 }
 
+const defaultMaxDeletedTombstones = 65536
+
 type routeEntry struct {
-	route     Route
-	transport *http.Transport
+	route              Route
+	transport          *http.Transport
+	directIPValid      bool
+	componentUpstreams map[string]string
+	lastActivityNano   atomic.Int64
 }
 
 // newRouteTransport builds an upstream HTTP transport scoped to one fenced
 // Route instance. Fastlet recycles guest network slot IPs across Sandbox
 // deletions and pause/resume cycles without a graceful guest TCP FIN, so idle
 // keep-alive sockets must never be shared across SandboxUID or RouteGeneration
-// boundaries.
+// boundaries. DirectIP traffic targets local guest network slots directly, so
+// proxy environment lookup is disabled.
 func newRouteTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy:               nil,
 		ForceAttemptHTTP2:   false,
 		DisableCompression:  true,
-		MaxIdleConns:        32,
+		MaxIdleConns:        16,
 		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
 	}
 }
 
@@ -119,20 +128,25 @@ func newRouteTransport() *http.Transport {
 // sync.Map, so stable data-plane lookups do not take writeMu. The mutex only
 // serializes control-plane transitions and their revision/watcher ordering.
 type Store struct {
-	writeMu      sync.Mutex
-	active       sync.Map // Sandbox UID string -> immutable *routeEntry
-	availability map[string]routeAvailability
-	highWater    map[string]int64
-	revision     uint64
-	nextWatcher  uint64
-	watchers     map[uint64]chan Event
-	activity     *activityHub
+	writeMu              sync.Mutex
+	active               sync.Map // Sandbox UID string -> immutable *routeEntry
+	availability         map[string]routeAvailability
+	highWater            map[string]int64
+	deletedOrder         []string
+	maxDeletedTombstones int
+	revision             uint64
+	nextWatcher          uint64
+	watchers             map[uint64]chan Event
+	activity             *activityHub
 }
 
 func NewStore() *Store {
 	store := &Store{
-		availability: make(map[string]routeAvailability), highWater: make(map[string]int64), watchers: make(map[uint64]chan Event),
-		activity: newActivityHub(),
+		availability:         make(map[string]routeAvailability),
+		highWater:            make(map[string]int64),
+		maxDeletedTombstones: defaultMaxDeletedTombstones,
+		watchers:             make(map[uint64]chan Event),
+		activity:             newActivityHub(),
 	}
 	return store
 }
@@ -251,25 +265,55 @@ func (s *Store) Delete(sandboxUID string, generation int64) (uint64, error) {
 	s.highWater[sandboxUID] = generation
 	s.active.Delete(sandboxUID)
 	s.activity.forget(sandboxUID)
+	s.recordDeletedTombstoneLocked(sandboxUID)
 	s.revision++
 	s.publishLocked(Event{Revision: s.revision, Type: EventDeleted, Key: RouteKey{SandboxUID: sandboxUID, RouteGeneration: generation}})
 	return s.revision, nil
 }
 
-func (s *Store) Lookup(sandboxUID string) (Route, error) {
-	route, _, err := s.lookupTransport(sandboxUID)
-	return route, err
+func (s *Store) recordDeletedTombstoneLocked(sandboxUID string) {
+	limit := s.maxDeletedTombstones
+	if limit <= 0 {
+		limit = defaultMaxDeletedTombstones
+	}
+	s.deletedOrder = append(s.deletedOrder, sandboxUID)
+	for len(s.deletedOrder) > limit {
+		evictUID := s.deletedOrder[0]
+		s.deletedOrder[0] = ""
+		s.deletedOrder = s.deletedOrder[1:]
+		if evictUID == sandboxUID {
+			continue
+		}
+		if _, active := s.active.Load(evictUID); active {
+			continue
+		}
+		delete(s.highWater, evictUID)
+		delete(s.availability, evictUID)
+	}
+	if cap(s.deletedOrder) > 2*limit && len(s.deletedOrder) <= limit {
+		compacted := make([]string, len(s.deletedOrder), limit+16)
+		copy(compacted, s.deletedOrder)
+		s.deletedOrder = compacted
+	}
 }
 
-func (s *Store) lookupTransport(sandboxUID string) (Route, *http.Transport, error) {
-	entry, ok := s.loadEntry(sandboxUID)
+func (s *Store) Lookup(sandboxUID string) (Route, error) {
+	entry, err := s.lookupEntryReadOnly(sandboxUID)
+	if err != nil {
+		return Route{}, err
+	}
+	return cloneRoute(entry.route), nil
+}
+
+func (s *Store) lookupEntryReadOnly(sandboxUID string) (*routeEntry, error) {
+	entry, ok := s.loadEntryPtr(sandboxUID)
 	if !ok {
-		return Route{}, nil, ErrRouteNotFound
+		return nil, ErrRouteNotFound
 	}
 	if entry.route.State == RouteDraining || entry.route.State == RouteSuspended {
-		return Route{}, nil, ErrRouteDraining
+		return nil, ErrRouteDraining
 	}
-	return cloneRoute(entry.route), entry.transport, nil
+	return entry, nil
 }
 
 // CloseIdleConnections closes pooled upstream keep-alive connections across all
@@ -332,22 +376,37 @@ func (s *Store) publishLocked(event Event) {
 	}
 }
 
-func (s *Store) loadEntry(sandboxUID string) (routeEntry, bool) {
+func (s *Store) loadEntryPtr(sandboxUID string) (*routeEntry, bool) {
 	value, exists := s.active.Load(sandboxUID)
 	if !exists {
-		return routeEntry{}, false
+		return nil, false
 	}
 	entry, valid := value.(*routeEntry)
 	if !valid || entry == nil {
-		return routeEntry{}, false
+		return nil, false
 	}
-	return *entry, true
+	return entry, true
+}
+
+func (s *Store) loadEntry(sandboxUID string) (*routeEntry, bool) {
+	return s.loadEntryPtr(sandboxUID)
 }
 
 func (s *Store) storeEntryLocked(route Route, transport *http.Transport) {
+	cloned := cloneRoute(route)
+	directIPValid := cloned.Access.Kind == dataplane.AccessKindDirectIP && net.ParseIP(cloned.Access.Address) != nil
+	var componentUpstreams map[string]string
+	if directIPValid && len(cloned.Components) > 0 {
+		componentUpstreams = make(map[string]string, len(cloned.Components))
+		for name, component := range cloned.Components {
+			componentUpstreams[name] = net.JoinHostPort(cloned.Access.Address, strconv.Itoa(int(component.Port)))
+		}
+	}
 	stored := &routeEntry{
-		route:     cloneRoute(route),
-		transport: transport,
+		route:              cloned,
+		transport:          transport,
+		directIPValid:      directIPValid,
+		componentUpstreams: componentUpstreams,
 	}
 	s.active.Store(route.SandboxUID, stored)
 }
@@ -389,7 +448,10 @@ func (s *Store) SetSuspended(uid string, generation int64, revision uint64, susp
 		return s.revision, ErrRouteConflict
 	}
 	entry, exists := s.loadEntry(uid)
-	route := entry.route
+	var route Route
+	if exists {
+		route = entry.route
+	}
 	high := s.highWater[uid]
 	if generation < high || generation < s.availability[uid].generation || (generation == high && high != 0 && !exists) {
 		return s.revision, ErrRouteStale

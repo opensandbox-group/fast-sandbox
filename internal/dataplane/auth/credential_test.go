@@ -127,3 +127,55 @@ func TestCredentialFencesNamedComponentIdentity(t *testing.T) {
 	_, err = verifier.VerifyExpected(token, rawPort)
 	require.ErrorIs(t, err, ErrClaimMismatch)
 }
+
+func TestVerifierCacheEnforcesExpiryLeewayAndBoundedEviction(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	issuer, err := NewIssuer(privateKey, time.Minute, func() time.Time { return now })
+	require.NoError(t, err)
+	verifier, err := NewVerifier(publicKey, func() time.Time { return now })
+	require.NoError(t, err)
+	leewayVerifier := verifier.WithLeeway(10 * time.Second)
+
+	claims := Claims{
+		Namespace: "default", SandboxUID: "uid-cache", TargetKind: TargetKindPort,
+		Protocol: "HTTP", TargetPort: 8080, FastletPodUID: "pod-a",
+		AssignmentAttempt: 1, RouteGeneration: 1,
+	}
+	token, _, err := issuer.Issue(claims)
+	require.NoError(t, err)
+
+	// Populate cache and verify repeated hits succeed.
+	got, err := verifier.VerifyExpected(token, claims)
+	require.NoError(t, err)
+	require.Equal(t, claims.SandboxUID, got.SandboxUID)
+	got2, err := verifier.VerifyExpected(token, claims)
+	require.NoError(t, err)
+	require.Equal(t, got, got2)
+
+	// Tampered tokens must fail and never pollute the cache.
+	_, err = verifier.Verify(token + "x")
+	require.ErrorIs(t, err, ErrInvalidCredential)
+
+	// Expiry must still be enforced dynamically on cached tokens, honoring leeway.
+	now = now.Add(65 * time.Second)
+	_, err = verifier.VerifyExpected(token, claims)
+	require.ErrorIs(t, err, ErrExpiredCredential)
+	_, err = leewayVerifier.VerifyExpected(token, claims)
+	require.NoError(t, err)
+
+	now = now.Add(10 * time.Second)
+	_, err = leewayVerifier.VerifyExpected(token, claims)
+	require.ErrorIs(t, err, ErrExpiredCredential)
+
+	// Bounded cache shard ring must never grow past verifiedCacheMaxPerShard per shard.
+	for i := range verifiedCacheMaxPerShard + 32 {
+		verifier.cache.put("v2.payload.sig-same-shard-"+string(rune('a'+i%26))+string(rune('0'+i/26)), claims)
+	}
+	for i := range verifier.cache.shards {
+		verifier.cache.shards[i].mu.RLock()
+		require.LessOrEqual(t, len(verifier.cache.shards[i].entries), verifiedCacheMaxPerShard)
+		verifier.cache.shards[i].mu.RUnlock()
+	}
+}
