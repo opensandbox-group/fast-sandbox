@@ -95,6 +95,6 @@ func (f *FakeRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox
 	return nil, nil
 }
 
-func (f *FakeRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (f *FakeRuntime) Recover(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }

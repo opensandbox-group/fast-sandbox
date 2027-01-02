@@ -15,25 +15,22 @@ import (
 const (
 	reasonRuntimeDriverUnsupported = "RuntimeDriverUnsupported"
 	reasonAgentUnavailable         = "AgentUnavailable"
+	reasonOCIRuntimeUnavailable    = "OCIRuntimeUnavailable"
+	reasonRuntimeDraining          = "RuntimeDraining"
 )
 
 type backendOpener func(context.Context, BackendConfig) (AssembledBackend, error)
 
 type Factory struct {
-	catalog     *runtimecatalog.Catalog
 	prober      CapabilityProber
 	openBackend backendOpener
 }
 
-func New(catalog *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
-	if catalog == nil {
-		catalog = runtimecatalog.Builtin()
-	}
+func New(_ *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
 	if prober == nil {
 		prober = NewHostCapabilityProber()
 	}
 	return &Factory{
-		catalog:     catalog,
 		prober:      prober,
 		openBackend: openBackendByDriver,
 	}
@@ -85,11 +82,13 @@ func (f *Factory) OpenBackend(ctx context.Context, cfg BackendConfig) (Assembled
 	}
 	report = assembled.Probe(ctx)
 	if !report.Ready() {
-		// Transient node runtime-agent restarts are handled by Fastlet's
-		// recovery loop and surfaced through RuntimeDiagnostics; exiting here
-		// would crash-loop Fastlet whenever the agent DaemonSet rolls.
-		if report.State == runtimecatalog.CapabilityDegraded && report.Reason == reasonAgentUnavailable {
-			klog.FromContext(ctx).Info("runtime backend assembled while runtime-agent is unavailable; readiness remains gated by recovery",
+		// Transient node runtime-agent/ublkd restarts and preStop drains are
+		// handled by Fastlet's recovery loop and surfaced through
+		// RuntimeDiagnostics; exiting here would crash-loop Fastlet whenever
+		// the runtime DaemonSet rolls.
+		if report.State == runtimecatalog.CapabilityDegraded &&
+			(report.Reason == reasonAgentUnavailable || report.Reason == reasonOCIRuntimeUnavailable || report.Reason == reasonRuntimeDraining) {
+			klog.FromContext(ctx).Info("runtime backend assembled while node runtime is unavailable; readiness remains gated by recovery",
 				"runtime", cfg.Profile.Name, "profileHash", cfg.Profile.ProfileHash,
 				"reason", report.Reason, "message", report.Message)
 			return assembled, report, nil
@@ -150,6 +149,7 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			StateMover:        cfg.StateMover,
 			AgentSocket:       cfg.AgentSocket,
 			BoundedRootfsBoot: cfg.BoundedRootfsBoot,
+			VolumeDriver:      cfg.VolumeDriver,
 		})
 		if err != nil {
 			return AssembledBackend{}, err

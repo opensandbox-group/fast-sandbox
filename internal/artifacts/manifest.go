@@ -1,6 +1,7 @@
 package artifacts
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -23,6 +26,7 @@ const (
 	VMRootfsDrivePath            = "rootfs.dev"
 	MemorySnapshotTypeFull       = "Full"
 	MemorySnapshotTypeDiff       = "Diff"
+	snapshotModeRootfsOnly       = "rootfsOnly"
 	DisableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
 )
 
@@ -87,6 +91,8 @@ type VMMemorySnapshot struct {
 }
 
 type VMMachine struct {
+	// PCIEnabled selects VirtIO-PCI for native and OCI artifacts. Older artifacts used MMIO.
+	PCIEnabled      bool   `json:"pciEnabled,omitempty"`
 	VCPUCount       int    `json:"vcpuCount"`
 	MemoryMiB       int64  `json:"memoryMiB"`
 	RootfsSizeMiB   int64  `json:"rootfsSizeMiB"`
@@ -121,6 +127,16 @@ type CheckpointOwner struct {
 	Namespace  string `json:"namespace"`
 }
 
+// PausedVolumeHandle records the durable identity and epoch of one virtio-blk
+// volume captured during a checkpoint pause and verified on restore.
+type PausedVolumeHandle struct {
+	ClaimName   string `json:"claimName"`
+	FSUUID      string `json:"fsUuid"`
+	ReadOnly    bool   `json:"readOnly,omitempty"`
+	CacheType   string `json:"cacheType,omitempty"`
+	VolumeEpoch uint64 `json:"volumeEpoch"`
+}
+
 type ManifestFile struct {
 	SHA256    string `json:"sha256"`
 	SizeBytes int64  `json:"sizeBytes"`
@@ -142,6 +158,7 @@ type VMPlatform struct {
 	Envs           map[string]string       `json:"envs,omitempty"`
 	EgressMitmCA   *MITMCALineage          `json:"egressMitmCA,omitempty"`
 	Checkpoint     *CheckpointOwner        `json:"checkpoint,omitempty"`
+	PausedVolumes  []PausedVolumeHandle    `json:"pausedVolumes,omitempty"`
 	StateFiles     map[string]ManifestFile `json:"stateFiles,omitempty"`
 }
 
@@ -226,26 +243,53 @@ func (m VMManifest) Validate() error {
 
 // IsRootfsOnly recognizes only the explicit mode; legacy manifests retain Full semantics.
 func (m VMManifest) IsRootfsOnly() bool {
-	return m.Platform != nil && m.Platform.SnapshotMode == "rootfsOnly"
+	return m.Platform != nil && m.Platform.SnapshotMode == snapshotModeRootfsOnly
 }
 
 func validateVMPlatform(platform *VMPlatform) error {
-	if platform != nil {
-		if platform.SnapshotMode != "" && platform.SnapshotMode != "rootfsOnly" {
-			return errors.New("unsupported snapshotMode")
+	if platform == nil {
+		return nil
+	}
+	if platform.SnapshotMode != "" && platform.SnapshotMode != snapshotModeRootfsOnly {
+		return errors.New("unsupported snapshotMode")
+	}
+	if owner := platform.Checkpoint; owner != nil && (strings.TrimSpace(owner.SandboxUID) == "" || strings.TrimSpace(owner.Namespace) == "") {
+		return fmt.Errorf("checkpoint requires sandboxUID and namespace")
+	}
+	if err := validatePausedVolumes(platform); err != nil {
+		return err
+	}
+	for name, file := range platform.StateFiles {
+		if name != "policy.json" && name != "vault.json" {
+			return fmt.Errorf("unsupported platform state file %q", name)
 		}
-		if owner := platform.Checkpoint; owner != nil && (strings.TrimSpace(owner.SandboxUID) == "" || strings.TrimSpace(owner.Namespace) == "") {
-			return fmt.Errorf("checkpoint requires sandboxUID and namespace")
+		decoded, err := hex.DecodeString(file.SHA256)
+		if err != nil || len(decoded) != sha256.Size || strings.ToLower(file.SHA256) != file.SHA256 || file.SizeBytes < 1 {
+			return fmt.Errorf("invalid platform state file %q", name)
 		}
-		for name, file := range platform.StateFiles {
-			if name != "policy.json" && name != "vault.json" {
-				return fmt.Errorf("unsupported platform state file %q", name)
-			}
-			decoded, err := hex.DecodeString(file.SHA256)
-			if err != nil || len(decoded) != sha256.Size || strings.ToLower(file.SHA256) != file.SHA256 || file.SizeBytes < 1 {
-				return fmt.Errorf("invalid platform state file %q", name)
-			}
+	}
+	return nil
+}
+
+func validatePausedVolumes(platform *VMPlatform) error {
+	if len(platform.PausedVolumes) == 0 {
+		return nil
+	}
+	if platform.Checkpoint == nil {
+		return errors.New("pausedVolumes are only valid on checkpoint manifests")
+	}
+	if platform.SnapshotMode == snapshotModeRootfsOnly {
+		return errors.New("pausedVolumes are not valid on rootfsOnly manifests")
+	}
+	seenClaims := make(map[string]struct{}, len(platform.PausedVolumes))
+	for _, h := range platform.PausedVolumes {
+		if strings.TrimSpace(h.ClaimName) == "" || strings.TrimSpace(h.FSUUID) == "" || h.VolumeEpoch == 0 {
+			return fmt.Errorf("invalid paused volume handle %q: claimName, fsUuid, and positive volumeEpoch are required", h.ClaimName)
 		}
+		if _, dup := seenClaims[h.ClaimName]; dup {
+			return fmt.Errorf("duplicate paused volume handle %q", h.ClaimName)
+		}
+		seenClaims[h.ClaimName] = struct{}{}
 	}
 	return nil
 }
@@ -393,14 +437,89 @@ func ImageIndexPayload(image, manifestURI, artifactDigest string, now time.Time)
 	return json.MarshalIndent(document, "", "  ")
 }
 
+const (
+	firecrackerVersionTimeout          = 5 * time.Second
+	maxFirecrackerVersionCacheCapacity = 64
+)
+
+type firecrackerBinaryKey struct {
+	path      string
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtimeNano int64
+}
+
+var (
+	firecrackerVersionMu    sync.RWMutex
+	firecrackerVersionCache = make(map[firecrackerBinaryKey]string)
+)
+
 // FirecrackerVersion reads a Firecracker binary's version (e.g. "1.16.1"),
-// falling back to "unknown".
+// falling back to "unknown". Resolved versions are cached by the binary's stat
+// identity so repeated manifest builds do not fork on the hot path.
 func FirecrackerVersion(binary string) string {
-	output, err := exec.Command(binary, "--version").CombinedOutput()
+	return firecrackerVersionWithTimeout(binary, firecrackerVersionTimeout)
+}
+
+func firecrackerVersionWithTimeout(binary string, timeout time.Duration) string {
+	if strings.TrimSpace(binary) == "" {
+		return unknownProvenanceValue
+	}
+	resolved, err := exec.LookPath(binary)
 	if err != nil {
 		return unknownProvenanceValue
 	}
-	return parseFirecrackerVersion(string(output))
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return unknownProvenanceValue
+	}
+	key, hasKey := firecrackerBinaryStatKey(resolved, info)
+	if hasKey {
+		firecrackerVersionMu.RLock()
+		cached, ok := firecrackerVersionCache[key]
+		firecrackerVersionMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, resolved, "--version").CombinedOutput()
+	if err != nil {
+		return unknownProvenanceValue
+	}
+	version := parseFirecrackerVersion(string(output))
+	if version == unknownProvenanceValue || !hasKey {
+		return version
+	}
+	if afterInfo, statErr := os.Stat(resolved); statErr == nil {
+		if afterKey, ok := firecrackerBinaryStatKey(resolved, afterInfo); ok && afterKey == key {
+			firecrackerVersionMu.Lock()
+			if len(firecrackerVersionCache) >= maxFirecrackerVersionCacheCapacity {
+				for victim := range firecrackerVersionCache {
+					delete(firecrackerVersionCache, victim)
+					break
+				}
+			}
+			firecrackerVersionCache[key] = version
+			firecrackerVersionMu.Unlock()
+		}
+	}
+	return version
+}
+
+func firecrackerBinaryStatKey(path string, info os.FileInfo) (firecrackerBinaryKey, bool) {
+	key := firecrackerBinaryKey{
+		path:      filepath.Clean(path),
+		size:      info.Size(),
+		mtimeNano: info.ModTime().UnixNano(),
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		key.dev = uint64(stat.Dev) //nolint:unconvert // int32 on darwin, uint64 on linux
+		key.ino = uint64(stat.Ino) //nolint:unconvert // uint64 across platforms
+	}
+	return key, true
 }
 
 // parseFirecrackerVersion extracts the version from `firecracker --version`
@@ -462,37 +581,71 @@ func HostCPUIdentity() CPUIdentity {
 // parseCPUIdentity parses the first processor block of /proc/cpuinfo
 // content; unparsable fields stay 0 / "unknown".
 func parseCPUIdentity(payload []byte) CPUIdentity {
-	identity := CPUIdentity{Vendor: unknownProvenanceValue}
+	state := cpuIdentityParseState{
+		identity: CPUIdentity{Vendor: unknownProvenanceValue},
+	}
 	for _, line := range strings.Split(string(payload), "\n") {
+		if strings.TrimSpace(line) == "" {
+			if state.seenAny {
+				break
+			}
+			continue
+		}
 		name, value, found := strings.Cut(line, ":")
 		if !found {
 			continue
 		}
-		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		switch name {
-		case "vendor_id":
-			if identity.Vendor == unknownProvenanceValue {
-				identity.Vendor = value
-			}
-		case "cpu family":
-			if identity.Family == 0 {
-				identity.Family, _ = strconv.Atoi(value)
-			}
-		case "model":
-			if identity.Model == 0 {
-				identity.Model, _ = strconv.Atoi(value)
-			}
-		case "stepping":
-			if identity.Stepping == 0 {
-				identity.Stepping, _ = strconv.Atoi(value)
-			}
-		case "model name":
-			if identity.ModelName == "" {
-				identity.ModelName = value
-			}
+		if state.consumeField(strings.TrimSpace(name), strings.TrimSpace(value)) {
+			break
 		}
 	}
-	return identity
+	return state.identity
+}
+
+type cpuIdentityParseState struct {
+	identity     CPUIdentity
+	seenAny      bool
+	seenFamily   bool
+	seenModel    bool
+	seenStepping bool
+}
+
+func (s *cpuIdentityParseState) consumeField(name, value string) (stop bool) {
+	switch name {
+	case "processor":
+		if s.seenAny {
+			return true
+		}
+		s.seenAny = true
+	case "vendor_id":
+		s.seenAny = true
+		if s.identity.Vendor == unknownProvenanceValue && value != "" {
+			s.identity.Vendor = value
+		}
+	case "cpu family":
+		parseOnceCPUInt(&s.identity.Family, &s.seenFamily, &s.seenAny, value)
+	case "model":
+		parseOnceCPUInt(&s.identity.Model, &s.seenModel, &s.seenAny, value)
+	case "stepping":
+		parseOnceCPUInt(&s.identity.Stepping, &s.seenStepping, &s.seenAny, value)
+	case "model name":
+		s.seenAny = true
+		if s.identity.ModelName == "" {
+			s.identity.ModelName = value
+		}
+	}
+	return false
+}
+
+func parseOnceCPUInt(dst *int, seenField, seenAny *bool, value string) {
+	if *seenField {
+		return
+	}
+	if parsed, err := strconv.Atoi(value); err == nil {
+		*dst = parsed
+		*seenField = true
+		*seenAny = true
+	}
 }
 
 // SnapshotCompatibility mirrors the manifest compatibility block. Zero

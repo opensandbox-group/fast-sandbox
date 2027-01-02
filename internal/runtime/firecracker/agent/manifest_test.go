@@ -29,7 +29,7 @@ func TestObjectStoreRejectsOCIManifestWithoutNativeFiles(t *testing.T) {
 	for name, data := range map[string][]byte{
 		"rootfs.img": []byte("rootfs"), "vmstate.snap": []byte("vmstate"), "memory.snap": []byte("memory"), "manifest.json": raw,
 	} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
 	}
 	ready, err := cacheComplete(dir)
 	require.NoError(t, err)

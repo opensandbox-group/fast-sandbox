@@ -589,3 +589,29 @@ func TestSnapShotName(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareSpecOptsDoesNotMutateCallerCommandBackingArray(t *testing.T) {
+	runtime := newTestContainerdRuntime()
+	backing := []string{"/bin/sh", "CALLER_SENTINEL_1", "CALLER_SENTINEL_2"}
+	command := backing[:1]
+	cfg := &fastletapi.RuntimeSandboxConfig{
+		Identity: fastletapi.SandboxIdentity{SandboxUID: "sb-slice-cap"},
+		Desired: fastletapi.SandboxDesiredSpec{
+			Command: command,
+			Args:    []string{"-c", "echo ok"},
+		},
+	}
+
+	opts, _, err := runtime.prepareSpecOpts(context.Background(), cfg, fastletapi.RuntimeAllocation{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"/bin/sh", "CALLER_SENTINEL_1", "CALLER_SENTINEL_2"}, backing,
+		"prepareSpecOpts must not overwrite spare capacity in caller's Command backing array")
+
+	spec := &oci.Spec{Linux: &specs.Linux{}}
+	// Skip opts[0] (oci.WithImageConfig(nil)) and apply process/resource options.
+	for _, opt := range opts[1:] {
+		require.NoError(t, opt(context.Background(), nil, nil, spec))
+	}
+	require.NotNil(t, spec.Process)
+	require.Equal(t, []string{"/bin/sh", "-c", "echo ok"}, spec.Process.Args)
+}

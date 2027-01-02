@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -116,12 +117,32 @@ func TestBootCompatibilityReusesSelectedVMMVersionWithoutExec(t *testing.T) {
 }
 
 func TestWaitForAPISocketDetectsFastSocketWithinBackoff(t *testing.T) {
-	socketPath := filepath.Join(t.TempDir(), "api.sock")
-	go func() {
-		time.Sleep(3 * time.Millisecond)
-		_ = os.WriteFile(socketPath, nil, 0o600)
-	}()
+	socketPath := testAgentSocketPath(t)
+	ready := make(chan error, 1)
 	started := time.Now()
-	require.NoError(t, waitForAPISocket(context.Background(), socketPath, time.Second))
+	go func() {
+		ready <- waitForAPISocket(t.Context(), socketPath, time.Second)
+	}()
+	time.Sleep(3 * time.Millisecond)
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	defer listener.Close()
+	require.NoError(t, <-ready)
 	require.Less(t, time.Since(started), 18*time.Millisecond, "initial 2ms backoff should detect socket faster than old 20ms poll")
+}
+
+func TestWaitForAPISocketRequiresListener(t *testing.T) {
+	socketPath := testAgentSocketPath(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	require.NoError(t, err)
+	listener.SetUnlinkOnClose(false)
+	require.NoError(t, listener.Close())
+	require.FileExists(t, socketPath)
+
+	err = waitForAPISocket(t.Context(), socketPath, 10*time.Millisecond)
+	require.ErrorContains(t, err, "not ready within")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, waitForAPISocket(ctx, socketPath, time.Second), context.Canceled)
 }

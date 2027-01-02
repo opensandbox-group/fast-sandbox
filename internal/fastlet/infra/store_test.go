@@ -188,6 +188,53 @@ func TestArtifactStoreRewritesRootfsAbsoluteSymlinks(t *testing.T) {
 	require.Equal(t, filepath.Join("..", "usr", "bin", "tool"), target)
 }
 
+func TestArtifactStoreRejectsChainedSymlinkTarEscape(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries []tarEntry
+	}{
+		{
+			name: "parent symlink to root chained with parent traversal symlink",
+			entries: []tarEntry{
+				{name: "dir/sym", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "dir/sym/escape", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "dir/sym/escape/pwned.txt", mode: 0o644, body: "escaped"},
+			},
+		},
+		{
+			name: "multi-hop chained parent symlinks escaping root",
+			entries: []tarEntry{
+				{name: "a/b/sym1", typeflag: tar.TypeSymlink, linkname: "../.."},
+				{name: "a/b/sym1/c/sym2", typeflag: tar.TypeSymlink, linkname: "../.."},
+				{name: "a/b/sym1/c/sym2/pwned.txt", mode: 0o644, body: "escaped"},
+			},
+		},
+		{
+			name: "replacing directory with symlink rejected",
+			entries: []tarEntry{
+				{name: "dir", typeflag: tar.TypeDir, mode: 0o755},
+				{name: "dir", typeflag: tar.TypeSymlink, linkname: "."},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			podRoot := t.TempDir()
+			archive := gzipTar(t, tc.entries)
+			digest := fmt.Sprintf("sha256:%x", sha256.Sum256(archive))
+			store, err := NewArtifactStore(podRoot, "/host/infra")
+			require.NoError(t, err)
+
+			_, err = store.StageTree(context.Background(), digest, true, true, func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(archive)), nil
+			})
+			require.Error(t, err)
+			require.NoFileExists(t, filepath.Join(podRoot, "trees", "sha256", "pwned.txt"))
+			require.NoFileExists(t, filepath.Join(podRoot, "pwned.txt"))
+		})
+	}
+}
+
 type tarEntry struct {
 	name     string
 	mode     int64

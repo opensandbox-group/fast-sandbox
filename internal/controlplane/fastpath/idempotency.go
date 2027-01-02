@@ -34,6 +34,22 @@ func CreateSpecHash(req *fastpathv2.CreateSandboxRequest) (string, error) {
 	normalized := proto.Clone(req).(*fastpathv2.CreateSandboxRequest)
 	normalized.RequestId = ""
 	normalized.Completion = fastpathv2.CreateCompletion_CREATE_COMPLETION_UNSPECIFIED
+	if normalized.PausedRetention != nil &&
+		normalized.PausedRetention.Mode == fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNSPECIFIED &&
+		normalized.PausedRetention.DurationSeconds == 0 {
+		normalized.PausedRetention = nil
+	}
+	if len(normalized.Annotations) == 0 {
+		normalized.Annotations = nil
+	}
+	if len(normalized.Volumes) == 0 {
+		normalized.Volumes = nil
+	}
+	for _, volume := range normalized.Volumes {
+		if volume != nil && volume.CacheMode == fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE {
+			volume.CacheMode = fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED
+		}
+	}
 	if normalized.Namespace == "" {
 		normalized.Namespace = "fast-sandbox"
 	}

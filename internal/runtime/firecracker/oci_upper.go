@@ -166,7 +166,7 @@ func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, po
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName), raw, 0600)
+	return os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName), raw, 0o600)
 }
 
 // copyFrozenUpperFile stages one frozen upper file under its own stage. The
@@ -378,7 +378,7 @@ func writeOCISnapfilesParent(staging string, parent ocitemplate.SnapfilesParent)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(staging, ocitemplate.SnapfilesParentName), raw, 0600)
+	return os.WriteFile(filepath.Join(staging, ocitemplate.SnapfilesParentName), raw, 0o600)
 }
 
 const (
@@ -471,7 +471,7 @@ func copySparseExtentsStrictWithSeek(source, target string, clone func(string, s
 		return err
 	}
 	defer input.Close()
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -572,7 +572,7 @@ func copyFrozenUpperWithReflink(source, target string, policy upperCopyPolicy, c
 		return "", reflinkErr, err
 	}
 	defer input.Close()
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", reflinkErr, err
 	}

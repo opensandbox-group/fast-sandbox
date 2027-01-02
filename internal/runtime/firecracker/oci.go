@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -194,7 +193,7 @@ func prewarmOCIWith(
 	if runFSBVM != nil {
 		output, err = runFSBVM(ctx, args, invocation.input)
 	} else {
-		cmd := exec.CommandContext(ctx, "fsb-vm", args...)
+		cmd := newFSBVMCommand(ctx, args)
 		cmd.Stdin = bytes.NewReader(invocation.input)
 		output, err = cmd.CombinedOutput()
 	}

@@ -16,9 +16,8 @@ Each process writes `<component>.log` under the configured `directory`. Filename
 | `sandbox-proxy` | `sandbox-proxy.log` |
 | `firecracker-runtime` (runtime agent) | `firecracker-runtime.log` |
 | `janitor` | `janitor.log` |
-| `sandboxtemplate-builder` main pipeline | `sandboxtemplate-builder.log` |
 
-Excluded are the `fastctl` and `fsb-vm` CLIs, `sandbox-init`, experimental `fsb-guest-control`, test fixtures, and the builder's snapshot-stage helper (`sandbox-snapshot-stage` or the `snapshot-stage` subcommand). External OverlayBD, containerd, Execd, and Dart processes retain their own logging behavior. The runtime agent's first-party Dart supervisor messages are included in `firecracker-runtime.log`, but the Dart child's stdout/stderr are not. Per-VM Firecracker log files and guest serial files are also outside this policy; rotating `firecracker-runtime.log` does not rotate them.
+Excluded are the `fastctl` and `fsb-vm` CLIs, `sandbox-init`, experimental `fsb-guest-control`, test fixtures, and one-shot template build jobs (`sandboxtemplate-builder` and its `sandbox-snapshot-stage` / `snapshot-stage` helper), which write klog output directly to stderr alongside subprocess output so Kubernetes retains the complete build log for `kubectl logs`. External OverlayBD, containerd, Execd, and Dart processes retain their own logging behavior. The runtime agent's first-party Dart supervisor messages are included in `firecracker-runtime.log`, but the Dart child's stdout/stderr are not. Per-VM Firecracker log files and guest serial files are also outside this policy; rotating `firecracker-runtime.log` does not rotate them.
 
 ## Configure the shared policy
 
@@ -43,7 +42,7 @@ The klog verbosity flags `-v` and `-vmodule` retain their usual behavior across 
 
 The optional ConfigMap is named `fast-sandbox-logging`, with the key `logging.yaml`. The `component-log-config` volume mounts it read-only at `/etc/fast-sandbox/logging`. The samples are `config/logging/configmap.yaml` and `config/logging/kustomization.yaml`; `config/default` includes them, and the `config/dev` and `config/all-in-one` overlays inherit them.
 
-ConfigMaps are namespaced. Use the same name and schema in every namespace containing covered Pods; there is no automatic copying or inheritance from `fast-sandbox-system`. The controller injects logging mounts into dynamically created Fastlet, Fastlet Proxy, and SandboxTemplate builder Pods, but operators must create the ConfigMap in each tenant namespace to apply a configured policy there. Without it, those processes use the built-in defaults.
+ConfigMaps are namespaced. Use the same name and schema in every namespace containing covered Pods; there is no automatic copying or inheritance from `fast-sandbox-system`. The controller injects logging mounts into dynamically created Fastlet and Fastlet Proxy Pods, but operators must create the ConfigMap in each tenant namespace to apply a configured policy there. Without it, those processes use the built-in defaults.
 
 For an existing namespace, create or update the ConfigMap from the standalone YAML above, not from a ConfigMap manifest:
 
@@ -52,7 +51,7 @@ kubectl -n fast-sandbox-system create configmap fast-sandbox-logging \
   --from-file=logging.yaml=/path/to/logging.yaml \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# Repeat for every tenant namespace that runs Fastlet or builder Pods.
+# Repeat for every tenant namespace that runs Fastlet Pods.
 kubectl -n tenant-a create configmap fast-sandbox-logging \
   --from-file=logging.yaml=/path/to/logging.yaml \
   --dry-run=client -o yaml | kubectl apply -f -
@@ -64,7 +63,7 @@ Changing `directory` requires a matching writable volume mount accessible to the
 
 ## Apply changes safely
 
-Each process reads the logging file only at startup. ConfigMap projection updates do not hot-reload logging and do not automatically roll Pods. Restart affected processes using the normal Deployment, DaemonSet, or Pool lifecycle after the desired file is available. Newly started builder pipelines read the current configuration; an existing pipeline keeps its startup configuration.
+Each process reads the logging file only at startup. ConfigMap projection updates do not hot-reload logging and do not automatically roll Pods. Restart affected processes using the normal Deployment, DaemonSet, or Pool lifecycle after the desired file is available.
 
 For example, after planning availability and collecting any logs that must be retained, restart a controller Deployment:
 
@@ -79,7 +78,7 @@ kubectl -n fast-sandbox-system rollout status deployment/fast-sandbox-controller
 
 Use `kubectl exec` against a running container to inspect component files. `kubectl logs` reads container stdout/stderr, not these files: by default it does not show the component application log stream. Set `alsoStderr: true` and restart to mirror that stream to stderr while keeping file logging enabled. Logging initialization and runtime write failures produce stderr diagnostics even when mirroring is disabled; unrelated subprocess output can also appear in container logs.
 
-The following checks use the supplied deployment/container names. Replace `tenant-a`, set `FASTLET_POD` and `BUILDER_POD` to actual Pod names, and adjust the Fastlet container name if your template does not name it `fastlet`. Run only the topology you deploy; the `all` role replaces the separate controller and Fast-Path roles. Deployment and DaemonSet targets select one Pod, so repeat with explicit Pod names to inspect every replica or node. The commands require `sh` and `ls` in the selected running container.
+The following checks use the supplied deployment/container names. Replace `tenant-a`, set `FASTLET_POD` to an actual Pod name, and adjust the Fastlet container name if your template does not name it `fastlet`. Run only the topology you deploy; the `all` role replaces the separate controller and Fast-Path roles. Deployment and DaemonSet targets select one Pod, so repeat with explicit Pod names to inspect every replica or node. The commands require `sh` and `ls` in the selected running container.
 
 ```bash
 # Split control plane.
@@ -100,9 +99,6 @@ kubectl -n fast-sandbox-system exec daemonset/firecracker-runtime -c janitor -- 
 
 # Alternative janitor deployment for containerd-based runtimes.
 kubectl -n fast-sandbox-system exec daemonset/fast-sandbox-janitor -c janitor -- sh -c 'ls -lh /var/log/fast-sandbox/janitor.log'
-
-# Inspect the builder while its main pipeline is still running.
-kubectl -n tenant-a exec "$BUILDER_POD" -c build -- sh -c 'ls -lh /var/log/fast-sandbox/sandboxtemplate-builder.log'
 ```
 
 For recent entries, backups, or logging diagnostics:
@@ -115,7 +111,7 @@ kubectl -n tenant-a logs "$FASTLET_POD" -c fastlet
 kubectl -n tenant-a logs "$FASTLET_POD" -c fastlet --previous
 ```
 
-A completed builder container cannot be inspected with `kubectl exec`; arrange log collection while it runs, before its Pod is cleaned up. Missing files should prompt checks of the selected role, Pod/container, configured directory, mounted file, and stderr diagnostics, not an assumption that logs moved to `kubectl logs`.
+Missing files should prompt checks of the selected role, Pod/container, configured directory, mounted file, and stderr diagnostics, not an assumption that logs moved to `kubectl logs`. One-shot `sandboxtemplate-builder` Pods are outside this policy and are inspected directly with `kubectl logs` during their `BuildTTL` window.
 
 ## Rotation, retention, and disk budget
 

@@ -87,9 +87,9 @@ func TestCaptureJournalInitialFailureDoesNotFence(t *testing.T) {
 	root := t.TempDir()
 	directory := filepath.Join(root, "rootfs-capture")
 	temporary := filepath.Join(root, ".capture-init-failed")
-	require.NoError(t, os.Mkdir(temporary, 0700))
+	require.NoError(t, os.Mkdir(temporary, 0o700))
 	// Force the initial rename to fail after the temporary record was written.
-	require.NoError(t, os.Mkdir(filepath.Join(temporary, "capture.json"), 0700))
+	require.NoError(t, os.Mkdir(filepath.Join(temporary, "capture.json"), 0o700))
 	fixture := &captureFixture{}
 	record := captureRecord{Incarnation: "boot", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: fixture.transaction().Request}
 	_, err := publishInitialCaptureJournal(directory, temporary, record)
@@ -98,7 +98,7 @@ func TestCaptureJournalInitialFailureDoesNotFence(t *testing.T) {
 	require.NoDirExists(t, temporary)
 	// An interrupted initialization has no visible fence; a new attempt succeeds.
 	orphan := filepath.Join(root, ".capture-init-interrupted")
-	require.NoError(t, os.Mkdir(orphan, 0700))
+	require.NoError(t, os.Mkdir(orphan, 0o700))
 	journal, err := newCaptureJournal(directory, record)
 	require.NoError(t, err)
 	loaded, err := loadCaptureJournal(directory)
@@ -108,7 +108,7 @@ func TestCaptureJournalInitialFailureDoesNotFence(t *testing.T) {
 
 func TestCaptureJournalPreservesExistingEmptyFence(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "rootfs-capture")
-	require.NoError(t, os.Mkdir(directory, 0700))
+	require.NoError(t, os.Mkdir(directory, 0o700))
 	fixture := &captureFixture{}
 	_, err := newCaptureJournal(directory, captureRecord{Incarnation: "boot", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: fixture.transaction().Request})
 	require.ErrorIs(t, err, os.ErrExist)
@@ -130,7 +130,7 @@ func TestNativeCaptureJournalVersionAndIdentity(t *testing.T) {
 		mutate(&bad)
 		payload, err := json.Marshal(bad)
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(path, "capture.json"), payload, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(path, "capture.json"), payload, 0o600))
 		_, err = loadCaptureJournal(path)
 		require.Error(t, err)
 	}

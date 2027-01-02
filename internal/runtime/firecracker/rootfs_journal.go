@@ -167,6 +167,7 @@ func (j *captureJournal) Record(next capturePhase) error {
 	}
 	return nil
 }
+
 func (j *captureJournal) Quarantine(cause error) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -176,6 +177,7 @@ func (j *captureJournal) Quarantine(cause error) error {
 	}
 	return j.persist()
 }
+
 func (j *captureJournal) persist() error {
 	raw, err := json.Marshal(j.record)
 	if err != nil {
@@ -202,6 +204,7 @@ func (j *captureJournal) persist() error {
 	}
 	return syncCaptureDirectory(j.directory)
 }
+
 func syncCaptureDirectory(path string) error {
 	f, err := os.Open(path)
 	if err != nil {

@@ -7,6 +7,7 @@ Pure Go and generated-file checks can run on any supported development host. Kub
 ```bash
 make verify
 make test
+make test SCOPE=python
 make test SCOPE=race
 make test SCOPE=network
 ```
@@ -27,6 +28,7 @@ Run one suite:
 make e2e SUITE=controlplane
 make e2e SUITE=proxy
 make e2e SUITE=infra
+make e2e SUITE=sandboxactions
 make e2e SUITE=drain
 make e2e SUITE=quickstart
 ```
@@ -58,12 +60,14 @@ runtime-agent, and driver restore chain. These require root, `/dev/kvm`,
 
 | Suite | Coverage |
 |---|---|
+| `containerd` | Fast-Path-driven containerd lifecycle, ResourceAware cgroup v2 enforcement, Proxy + Execd, unsupported snapshot/pause capability bounds, Fastlet restart survival, and SIGKILL force teardown |
 | `basicvalidation` | CRDs, namespace isolation, private networking, Proxy, Infra |
 | `controlplane` | multi-active Fast-Path, leader election, idempotency, concurrent admission |
 | `lifecycle` | create, delete, and graceful shutdown |
 | `scheduling` | Pool selection, capacity, image affinity, autoscaling |
 | `cliintegration` | fastctl lifecycle, diagnostics, and SDK adapters |
 | `secureruntime` | container, gVisor, Kata (including Kata Firecracker), and direct Firecracker heartbeat gating |
+| `sandboxactions` | Sandbox Actions HTTP and exec handlers, ordered bindings, lifecycle hooks, restart replay, and reverse teardown |
 | `drain` | scale-down, ready surge, and persisted drain |
 | `faultrecovery` | Pod loss and generation fencing |
 | `cleanupjanitor` | orphan cleanup backends |
@@ -96,6 +100,8 @@ make env PROFILE=kata-clh
 make env PROFILE=kata-fc
 make env PROFILE=kata-dragonball
 ```
+
+When running multiple suites against a cluster already prepared by `make env`, set `FAST_SANDBOX_E2E_SKIP_ENSURE=1` to reuse the existing cluster and images instead of rebuilding and redeploying before each suite.
 
 The Kata profiles use the pinned upstream `kata-deploy` image as their artifact
 source. gVisor defaults to the pinned `20260714` release and verifies upstream

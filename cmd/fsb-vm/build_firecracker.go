@@ -2,9 +2,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +36,17 @@ const (
 	buildVMID = "fsb-vm-build"
 )
 
+func (options *buildOptions) kernelCmdline() string {
+	if strings.TrimSpace(options.bootArgs) != "" {
+		return options.bootArgs
+	}
+	args := defaultBootArgs
+	if options.pciEnabled {
+		args = strings.Replace(args, " pci=off", "", 1)
+	}
+	return args + " init=" + options.initPath
+}
+
 // defaultInitScript renders the init script baked into the rootfs for the
 // redis sample: it mounts /proc and /sys, reports guest FPR kernel support,
 // enters the image workdir and execs redis-server. --init-script-file replaces
@@ -52,19 +65,16 @@ exec /usr/local/bin/redis-server --protected-mode no
 // absolute guest path) with mode 0755, syncs and unmounts. The script
 // becomes part of the committed rootfs upper layer. The mount joins the
 // rollback so the device is never detached while still mounted.
-func injectInitScript(rootfsDevPath, mountPoint, initPath string, script []byte, undo *rollback) error {
-	if err := mountReadWrite(rootfsDevPath, mountPoint); err != nil {
+func injectInitScript(ctx context.Context, rootfsDevPath, mountPoint, initPath string, script []byte, undo *rollback) error {
+	mounted, err := mountWritable(rootfsDevPath, mountPoint, mountReadWrite, undo)
+	if err != nil {
 		return err
 	}
-	undo.push("mount "+mountPoint, func() error { return unmount(mountPoint) })
 	if err := writeGuestFile(mountPoint, initPath, script, 0o755); err != nil {
 		return err
 	}
 	syncFilesystem(mountPoint)
-	if err := unmount(mountPoint); err != nil {
-		return err
-	}
-	return nil
+	return mounted.release(ctx)
 }
 
 // validateInitPath requires a clean absolute guest path that can be passed
@@ -148,17 +158,12 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 		return "", "", err
 	}
 
-	bootArgs := options.bootArgs
-	if strings.TrimSpace(bootArgs) == "" {
-		bootArgs = defaultBootArgs + " init=" + options.initPath
-	}
-
 	pinnedKernel := filepath.Join(runtimeDir, "boot-kernel")
 	options.kernelSHA256, err = firecrackerconfig.PinKernel(options.kernel, pinnedKernel)
 	if err != nil {
 		return "", "", err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, runtimeDir, apiSocket, buildVMID, serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, runtimeDir, apiSocket, buildVMID, serialLog, options.pciEnabled)
 	if err != nil {
 		return "", "", err
 	}
@@ -179,12 +184,12 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 	if err := client.waitReady(readyCtx); err != nil {
 		return "", "", err
 	}
-	if err := configureBuildVM(ctx, client, options, pinnedKernel, bootArgs); err != nil {
+	if err := configureBuildVM(ctx, client, options, pinnedKernel); err != nil {
 		return "", "", err
 	}
 
 	progress.start("waiting for guest readiness")
-	if err := waitSerialFor(serialLog, options.readyPattern, options.readyTimeout); err != nil {
+	if err := waitSerialFor(ctx, serialLog, options.readyPattern, options.readyTimeout); err != nil {
 		return "", "", err
 	}
 	freePageReporting, err := firecrackerconfig.ReadFreePageReportingSupport(serialLog)
@@ -223,14 +228,14 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 	return vmstatePath, memfilePath, nil
 }
 
-func configureBuildVM(ctx context.Context, client *firecrackerClient, options *buildOptions, pinnedKernel, bootArgs string) error {
+func configureBuildVM(ctx context.Context, client *firecrackerClient, options *buildOptions, pinnedKernel string) error {
 	vsockPath := ""
 	if options.guestControlPort != 0 {
 		vsockPath = "guest-control.sock"
 	}
 	ops := firecrackerconfig.BuildBoot(firecrackerconfig.BuildBootSpec{
 		KernelPath:    pinnedKernel,
-		BootArgs:      bootArgs,
+		BootArgs:      options.kernelCmdline(),
 		VCPUCount:     options.vcpu,
 		MemoryMiB:     int64(options.memoryMB),
 		RootfsDriveID: options.rootfsDriveID,
@@ -251,24 +256,111 @@ func configureBuildVM(ctx context.Context, client *firecrackerClient, options *b
 	return nil
 }
 
-// waitSerialFor polls the serial log until pattern appears or timeout
-// expires; on timeout the log tail is included in the error for diagnosis.
-func waitSerialFor(logPath, pattern string, timeout time.Duration) error {
+// waitSerialFor polls the serial log incrementally until pattern appears,
+// ctx is canceled, or timeout expires; on timeout the log tail is included in
+// the error for diagnosis.
+func waitSerialFor(ctx context.Context, logPath, pattern string, timeout time.Duration) error {
 	if strings.TrimSpace(pattern) == "" {
 		return fmt.Errorf("ready pattern must not be empty")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	patternBytes := []byte(pattern)
+	overlap := len(patternBytes)
+	var offset int64
+	var previousTail []byte
+
 	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
-		payload, err := os.ReadFile(logPath)
-		if err == nil && strings.Contains(string(payload), pattern) {
-			return nil
+		chunk, newOffset, ok := readSerialSince(logPath, offset)
+		if ok {
+			if newOffset < offset {
+				previousTail = nil
+			}
+			offset = newOffset
+			if len(chunk) > 0 {
+				window := chunk
+				if len(previousTail) > 0 {
+					window = make([]byte, 0, len(previousTail)+len(chunk))
+					window = append(window, previousTail...)
+					window = append(window, chunk...)
+				}
+				if bytes.Contains(window, patternBytes) {
+					return nil
+				}
+				if len(window) >= overlap {
+					previousTail = append(previousTail[:0], window[len(window)-overlap:]...)
+				} else {
+					previousTail = append(previousTail[:0], window...)
+				}
+			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("guest did not report %q within %s; serial log tail:\n%s",
-				pattern, timeout, logTail(payload, 4096))
+				pattern, timeout, readSerialLogTail(logPath, 4096))
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
+}
+
+func readSerialSince(logPath string, offset int64) ([]byte, int64, bool) {
+	file, err := os.Open(logPath)
+	if err != nil {
+		return nil, offset, false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, offset, false
+	}
+	if info.Size() < offset {
+		offset = 0
+	}
+	if info.Size() == offset {
+		return nil, offset, true
+	}
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return nil, offset, false
+	}
+	chunk, err := io.ReadAll(file)
+	if err != nil {
+		return nil, offset, false
+	}
+	return chunk, offset + int64(len(chunk)), true
+}
+
+func readSerialLogTail(logPath string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	file, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	window := int64(limit) + 1
+	if info.Size() > window {
+		if _, err := file.Seek(info.Size()-window, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	payload, err := io.ReadAll(file)
+	if err != nil {
+		return ""
+	}
+	return logTail(payload, limit)
 }
 
 // logTail returns the last limit bytes of payload for error messages.

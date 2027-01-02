@@ -185,11 +185,16 @@ func prepareFSBVMBuildArgs(
 	if err != nil {
 		return nil, err
 	}
-	sizeQuantity, err := resource.ParseQuantity(spec.Output.RootfsSize)
+	rootfsSize := strings.TrimSpace(spec.Output.RootfsSize)
+	if rootfsSize == "" {
+		rootfsSize = "30Gi"
+	}
+	sizeQuantity, err := resource.ParseQuantity(rootfsSize)
 	if err != nil || sizeQuantity.Sign() <= 0 {
 		return nil, fmt.Errorf("rootfsSize must be a positive resource quantity")
 	}
-	bootArgs, err := buildGuestBootArgs(spec)
+	pciEnabled := buildPCIEnabled(spec)
+	bootArgs, err := buildGuestBootArgs(spec, pciEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +228,9 @@ func prepareFSBVMBuildArgs(
 		"--auth-file", authFile,
 		"--guest-control-port", strconv.Itoa(guestControlPort),
 		"--manifest-extra-file", extraFile,
+	}
+	if pciEnabled {
+		args = append(args, "--enable-pci")
 	}
 	if policy.plainHTTP(spec.Image) {
 		args = append([]string{"--plain-http"}, args...)

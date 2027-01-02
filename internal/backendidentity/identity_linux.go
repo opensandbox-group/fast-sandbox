@@ -179,7 +179,7 @@ func Verify(ctx context.Context, socket, expected string) error {
 		return err
 	}
 	if after != actual {
-		return errors.New("backend socket replaced during verification")
+		return errSocketReplaced
 	}
 	return nil
 }

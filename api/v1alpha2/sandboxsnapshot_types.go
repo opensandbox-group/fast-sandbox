@@ -125,6 +125,22 @@ type SandboxSnapshotSpec struct {
 	// +optional
 	// +kubebuilder:default=Full
 	Mode SandboxSnapshotMode `json:"mode,omitempty"`
+
+	// TTLSecondsAfterFinished limits the lifetime of a terminal
+	// (Succeeded or Failed) SandboxSnapshot CR after completion. When nil,
+	// automatic CR expiration is disabled; zero expires immediately after
+	// terminal acknowledgment.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
+
+	// DeleteManifestOnTTL controls whether automatic TTL expiration also
+	// deletes the published remote OCI manifest pair. Defaults to false
+	// when omitted so automatic CR cleanup frees etcd while retaining the
+	// remote artifact for out-of-band lifecycle management (for example via
+	// DeleteSnapshotManifest).
+	// +optional
+	DeleteManifestOnTTL *bool `json:"deleteManifestOnTTL,omitempty"`
 }
 
 // SnapshotTrigger pins the target placement a snapshot was triggered

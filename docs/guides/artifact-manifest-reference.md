@@ -30,6 +30,14 @@
 
 CPU count is a positive integer; memory and disk capacity are positive integer MiB, recorded exactly once. The rootfs drive path is `rootfs.dev` for fsb-vm/OCI and `rootfs.img` for native snapshots, matching the relative path baked into vmstate. `rootfsDriveID` records the logical device ID. `kernel.version`, CPU architecture and a known Firecracker version are required. `cpuTemplate=none` requires a resolved vendor/family/model/stepping identity; `T2` and `T2A` use the supported Firecracker-version allowlists. Restore validates architecture and CPU compatibility; the independent CLI's `--force` only downgrades VMM version mismatches.
 
+Native and OverlayBD/OCI templates default to VirtIO-MMIO (`pci=off`). A missing or false `machine.pciEnabled` selects MMIO. A PCI build records `machine.pciEnabled: true` and starts Firecracker with `--enable-pci`. Fastlet and `fsb-vm create` select the transport from the manifest. Fastlet preserves the running VM's transport and kernel command line in Full and RootfsOnly snapshots and pause checkpoints.
+
+- For standalone `sandboxtemplate-builder` runs, set `FSB_PCI_ENABLED=1` in the builder process for either format. The existing `FSB_NATIVE_PCI_ENABLED=1` independently enables PCI for native object-store builds only. Guest environment variables have no effect. On PCI builds, `sandbox-init` checks that the PCI bus can be rescanned and that the root disk uses the virtio block and virtio-pci drivers.
+- For in-cluster builds, set the `SandboxTemplate` annotation `sandbox.fast.io/pci-enabled: "true"`. The controller sets `FSB_PCI_ENABLED=1` for OverlayBD/OCI builds and keeps `FSB_NATIVE_PCI_ENABLED=1` for native builds. Upgrade the builder and Fastlets before opting in to OCI PCI. Older builders ignore the new flag and older Fastlets reject OCI PCI manifests.
+- For direct OverlayBD builds, run `fsb-vm build` with `--enable-pci`. This removes `pci=off` from the default kernel command line. A nonempty `--boot-args` override is used verbatim, so omit `pci=off` when supplying your own PCI boot arguments.
+
+For a staged rollout, deploy PCI-aware Fastlets first and publish the PCI build under a separate template tag. For RootfsOnly templates, verify that each node’s boot kernel supports PCI and virtio-pci.
+
 The fixed OCI snapshot paths are `/vmstate.bin`, `/memfile` and `/manifest.json`. Native object storage publishes `rootfs.ext4`, `vmstate.snap`, `memory.snap`, `manifest.json` and `SHA256SUMS`. VM state and memory reside in those binary files, not in the JSON document.
 
 ## Complete annotated reference
@@ -43,6 +51,7 @@ All current fields are shown below using a native/S3 checkpoint. Values are illu
   "schemaVersion": 1,
   "runtime": "firecracker",
   "machine": { // Captured VM configuration.
+    "pciEnabled": true, // Optional. Omitted for MMIO.
     "vcpuCount": 2,
     "memoryMiB": 1024,
     "rootfsSizeMiB": 20480, // Virtual capacity, not compressed layer size.

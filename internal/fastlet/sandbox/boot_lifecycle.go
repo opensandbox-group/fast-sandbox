@@ -18,6 +18,7 @@ import (
 
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -35,6 +36,7 @@ const (
 type imageBootWorker struct {
 	metadata *SandboxMetadata
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // deliveryForCreate selects the asynchronous artifact-delivery path of one
@@ -44,6 +46,14 @@ type imageBootWorker struct {
 // fall back to the synchronous path exactly as before.
 func (m *SandboxManager) deliveryForCreate(input *fastletapi.EnsureSandboxInput) (func(context.Context) (ImageDeliveryStatus, error), bool) {
 	if input == nil {
+		return nil, false
+	}
+	if input.Sandbox.Desired.LocalOnly {
+		// Hard-affinity Publishing consumption must resolve strictly from
+		// the node-local cache: skip the async remote pull and take the
+		// synchronous boot path, whose local-only resolution fails
+		// deterministically with ErrorLocalArtifactUnavailable on a miss
+		// instead of parking the Sandbox on a doomed background transfer.
 		return nil, false
 	}
 	if restore := input.Sandbox.Desired.Restore; restore != nil {
@@ -82,9 +92,8 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed before image delivery parked", true), admission)
 	}
 	if placeholder.Phase == sandboxStateTerminating {
-		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
-		go m.asyncDelete(ctx, sandboxUID, placeholder)
+		go m.asyncDelete(observability.DetachRequest(ctx), sandboxUID, placeholder)
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while image delivery was starting", false), admission)
 	}
@@ -111,6 +120,11 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 	uid := metadata.Config.Identity.SandboxUID
 	ctx, cancel := context.WithCancel(observability.InheritTrace(observability.DetachRequest(ctx), ctx))
 	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
 	if existing, found := m.imageBootWorkers[uid]; found {
 		if existing.metadata == metadata {
 			m.mu.Unlock()
@@ -119,13 +133,15 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 		}
 		existing.cancel()
 	}
-	m.imageBootWorkers[uid] = imageBootWorker{metadata: metadata, cancel: cancel}
+	done := make(chan struct{})
+	m.imageBootWorkers[uid] = imageBootWorker{metadata: metadata, cancel: cancel, done: done}
 	m.mu.Unlock()
 
 	reqCopy := *req
 	reqCopy.ActionBindings = append([]fastletapi.ActionBindingInput(nil), req.ActionBindings...)
 	inputCopy := *input
 	go func() {
+		defer close(done)
 		defer cancel()
 		m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
 	}()
@@ -138,7 +154,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 	uid := metadata.Config.Identity.SandboxUID
 	deliver, ok := m.deliveryForCreate(input)
 	if !ok {
-		m.markCreateFailed(metadata, ErrUnsupportedRuntime)
+		m.markCreateFailed(metadata, sandboxStateCreateFailed, ErrUnsupportedRuntime, metadata.Config.Desired.Restore != nil)
 		return
 	}
 	defer func() {
@@ -147,12 +163,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 			delete(m.imageBootWorkers, uid)
 		}
 		terminating := m.sandboxes[uid] == metadata && metadata.Phase == sandboxStateTerminating
-		if terminating {
-			delete(m.createDeletePending, uid)
-		}
 		m.mu.Unlock()
 		if terminating {
-			go m.asyncDelete(ctx, uid, metadata)
+			go m.asyncDelete(observability.DetachRequest(ctx), uid, metadata)
 		}
 	}()
 
@@ -172,9 +185,12 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 
 		status, err := deliver(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			failures++
 			if failures >= imageDeliveryFailLimit {
-				m.markCreateFailed(metadata, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err))
+				m.markCreateFailed(metadata, sandboxStateCreateFailed, fmt.Errorf("deliver sandbox artifacts for %q: %w", uid, err), metadata.Config.Desired.Restore != nil)
 				return
 			}
 			if !sleepImageBootPoll(ctx, pollDelay) {
@@ -197,8 +213,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		// hooks, data-plane reconciliation, and readiness observations stay
 		// the same regardless of the delivery path.
 		klog.InfoS("sandbox artifacts delivered; booting runtime", "sandboxID", uid, "image", input.Sandbox.Desired.Image)
+		bootStarted := time.Now()
 		bootCtx, cancel := context.WithTimeout(ctx, imageBootTimeout)
-		sandbox, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
+		result, ensureErr := m.ensureRuntimeForCreate(m.withEarlyActionHooks(bootCtx, metadata, req), bootStarted, input)
 		cancel()
 		if ensureErr != nil {
 			if errors.Is(ensureErr, ErrImageNotReady) {
@@ -207,12 +224,13 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 				pollDelay = initialImageBootPoll
 				continue
 			}
-			m.markCreateFailed(metadata, ensureErr)
-			return
-		}
-		result := recordFromRuntimeSandbox(sandbox)
-		if result == nil {
-			m.markCreateFailed(metadata, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized))
+			m.mu.RLock()
+			shuttingDown := m.closing
+			m.mu.RUnlock()
+			if shuttingDown && ctx.Err() != nil {
+				return
+			}
+			m.failImageBoot(ctx, metadata, ensureErr)
 			return
 		}
 		m.mu.Lock()
@@ -231,29 +249,51 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		m.recordRuntimeReadyAndDispatchHooks(observability.DetachRequest(ctx), result, req, dataPlaneReady)
 		// The Create request returned when it parked the Sandbox, so the
 		// convergence after the boot is not part of its trace.
-		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, started, dataPlaneReady)
+		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, bootStarted, dataPlaneReady)
 		return
 	}
 }
 
-// markCreateFailed projects the terminal create-failed observation of a cold
-// Sandbox whose background boot cannot converge. The Sandbox stays managed so
-// the Controller observes the failure; it does not occupy admission capacity
-// and is removed by the regular delete path.
-func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, cause error) {
+// failImageBoot cleans up a failed boot attempt before reporting it. The
+// Sandbox stays image-pending during cleanup, so it keeps its admission
+// capacity and a concurrent Delete waits for the worker. If cleanup fails, the
+// capacity stays charged until Delete reclaims the runtime.
+func (m *SandboxManager) failImageBoot(ctx context.Context, metadata *SandboxMetadata, cause error) {
+	m.mu.RLock()
+	pending := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata && metadata.Phase == sandboxStateImagePending
+	m.mu.RUnlock()
+	if !pending {
+		return
+	}
+	phase := sandboxStateCreateFailed
+	checkpointPreserved := metadata.Config.Desired.Restore != nil && errors.Is(cause, runtimecontract.ErrCheckpointPreserved)
+	if err := m.cleanupFailedCreate(ctx, metadata); err != nil {
+		phase = sandboxStateCreateCleanupFailed
+		checkpointPreserved = false
+		cause = fmt.Errorf("%w; cleanup failed: %w", cause, err)
+	}
+	m.markCreateFailed(metadata, phase, cause, checkpointPreserved)
+}
+
+// markCreateFailed reports a cold Sandbox whose background boot cannot
+// converge. The Sandbox stays managed so the Controller observes the failure,
+// and the regular delete path removes it. Only create-failed releases its
+// admission capacity; create-cleanup-failed keeps it.
+func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, phase string, cause error, checkpointPreserved bool) {
 	uid := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sandboxes[uid] != metadata {
 		return
 	}
-	if metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting {
+	if metadata.Phase == sandboxStateTerminating {
 		return
 	}
-	m.setCommitmentPhaseLocked(metadata, sandboxStateCreateFailed)
+	metadata.CheckpointPreserved = checkpointPreserved
+	m.setCommitmentPhaseLocked(metadata, phase)
 	m.runtimeMessages[uid] = cause.Error()
 	m.cacheProtection.ProtectHotUntil(metadata.Config.Desired.Image, m.clock.Now().Add(time.Hour))
-	m.recordDiagnosticLocked(uid, "error", "runtime", sandboxStateCreateFailed, cause.Error())
+	m.recordDiagnosticLocked(uid, "error", "runtime", phase, cause.Error())
 	klog.ErrorS(cause, "cold Sandbox create failed", "sandboxID", uid, "image", metadata.Config.Desired.Image)
 }
 

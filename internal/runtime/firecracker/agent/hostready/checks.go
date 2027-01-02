@@ -44,6 +44,8 @@ type Probes struct {
 	Arch func() string
 	// MemAvailable returns the available memory in bytes.
 	MemAvailable func() (int64, error)
+	// MaxMapCount returns the host vm.max_map_count limit.
+	MaxMapCount func() (int64, error)
 	// ReflinkProbe attempts a FICLONE inside dir and reports whether the
 	// filesystem supports copy-on-write reflinks.
 	ReflinkProbe func(dir string) (bool, error)
@@ -61,6 +63,7 @@ func DefaultProbes() Probes {
 		CPUFlags:      cpuFlags,
 		Arch:          func() string { return runtime.GOARCH },
 		MemAvailable:  memAvailable,
+		MaxMapCount:   maxMapCount,
 		ReflinkProbe:  reflinkProbe,
 		VerifyBinary:  verifyBinary,
 	}
@@ -93,6 +96,10 @@ type CheckConfig struct {
 const (
 	DefaultMinFreeBytes = int64(10) << 30 // 10GiB
 	DefaultMinMemBytes  = int64(2) << 30  // 2GiB
+	// DefaultMinMaxMapCount is the recommended vm.max_map_count floor for
+	// File-backed (MAP_PRIVATE) snapshot restores under FPR or L1 balloon
+	// reclamation, where non-contiguous discards split VMAs via MAP_FIXED.
+	DefaultMinMaxMapCount int64 = 262144
 	// DefaultOCICheckTimeout matches overlaybd-node's default startup recovery
 	// + pool prewarm window (60s recovery timeout + 30s headroom) so a rolling
 	// restart does not strip node scheduling labels while ublkd is recovering.
@@ -134,6 +141,7 @@ func runChecks(parent context.Context, config CheckConfig, probes Probes) Report
 	checkNested(&report, probes)
 	checkDevice(&report, probes, "net-tun", "/dev/net/tun")
 	checkMemory(&report, probes, config)
+	checkMaxMapCount(&report, probes)
 	checkStateRootDirs(&report, config)
 	checkStateRootFS(&report, probes, config)
 	checkAssets(&report, config, probes)
@@ -174,6 +182,9 @@ func withDefaults(probes Probes) Probes {
 	}
 	if probes.MemAvailable == nil {
 		probes.MemAvailable = fallback.MemAvailable
+	}
+	if probes.MaxMapCount == nil {
+		probes.MaxMapCount = fallback.MaxMapCount
 	}
 	if probes.ReflinkProbe == nil {
 		probes.ReflinkProbe = fallback.ReflinkProbe
@@ -219,7 +230,7 @@ func checkKernel(report *Report, probes Probes) {
 }
 
 // parseKernelRelease extracts the (major, minor) prefix of a kernel
-// release string, tolerating vendor suffixes ("6.1.176-fast-sandbox").
+// release string, tolerating vendor and RC suffixes ("6.1.176-fast-sandbox", "6.12-rc1").
 func parseKernelRelease(release string) (int, int, bool) {
 	parts := strings.SplitN(release, ".", 3)
 	if len(parts) < 2 {
@@ -229,7 +240,14 @@ func parseKernelRelease(release string) (int, int, bool) {
 	if err != nil {
 		return 0, 0, false
 	}
-	minor, err := strconv.Atoi(parts[1])
+	minorPart := parts[1]
+	for i := 0; i < len(minorPart); i++ {
+		if minorPart[i] < '0' || minorPart[i] > '9' {
+			minorPart = minorPart[:i]
+			break
+		}
+	}
+	minor, err := strconv.Atoi(minorPart)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -284,6 +302,23 @@ func checkMemory(report *Report, probes Probes, config CheckConfig) {
 		return
 	}
 	report.pass("memory-available", detail)
+}
+
+// checkMaxMapCount warns when vm.max_map_count is below the recommended floor
+// for File-backed snapshot restores with balloon/FPR VMA splitting. It stays
+// non-blocking so nodes with the Linux default (65530) remain schedulable while
+// surfacing the tuning recommendation.
+func checkMaxMapCount(report *Report, probes Probes) {
+	limit, err := probes.MaxMapCount()
+	if err != nil {
+		report.warn("vm-max-map-count", "vm.max_map_count unavailable: "+err.Error())
+		return
+	}
+	if limit < DefaultMinMaxMapCount {
+		report.warn("vm-max-map-count", fmt.Sprintf("%d (recommended >= %d for File-backed snapshot restore with balloon/FPR)", limit, DefaultMinMaxMapCount))
+		return
+	}
+	report.pass("vm-max-map-count", fmt.Sprintf("%d (recommended >= %d)", limit, DefaultMinMaxMapCount))
 }
 
 // checkStateRootDirs materializes the StateRoot layout (the storage
@@ -370,9 +405,15 @@ func ParseBytes(value string) (int64, error) {
 		suffix string
 		shift  uint
 	}{
-		{"gib", 30}, {"mib", 20}, {"kib", 10},
-		{"gb", 30}, {"mb", 20}, {"kb", 10},
-		{"g", 30}, {"m", 20}, {"k", 10},
+		{"gib", 30},
+		{"mib", 20},
+		{"kib", 10},
+		{"gb", 30},
+		{"mb", 20},
+		{"kb", 10},
+		{"g", 30},
+		{"m", 20},
+		{"k", 10},
 	}
 	lower := strings.ToLower(value)
 	for _, multiplier := range multipliers {
@@ -399,7 +440,7 @@ func CheckOCI(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("OCI tool %s: %w", name, err)
 		}
-		if info.Mode()&0111 == 0 {
+		if info.Mode()&0o111 == 0 {
 			return fmt.Errorf("OCI tool %s is not executable", name)
 		}
 	}

@@ -5,7 +5,7 @@ package firecracker
 // misc minor (10:232, firecracker src/jailer/src/env.rs DEV_KVM_MINOR) and
 // fails with EEXIST when the inode pre-exists, so the real numbers cannot be
 // provided before launch. Vendor KVM stacks register the misc device with a
-// runtime-assigned minor (Alibaba kvm_c786a0c: 10:125) and may not expose
+// runtime-assigned minor (for example, 10:125 on custom vendor kernels) and may not expose
 // the upstream sysfs path, so the jailed inode can point at a driver that
 // does not exist: the jailed Firecracker then fails its first KVM object
 // creation with a confusing ENODEV ("No such device (os error 19)") that is

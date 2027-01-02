@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -73,7 +74,8 @@ func TestRootfsSnapshotWorkerRejectsReplacedSandbox(t *testing.T) {
 	req := snapshotRequest("stale")
 	task := &snapshotTask{identity: req.Identity, mode: fastletapi.SnapshotModeRootfsOnly, phase: fastletapi.SnapshotPhasePending}
 	manager.sandboxes["uid-a"].Config.Identity.RuntimeInstanceID = "replacement"
-	manager.runSnapshotWorker(context.Background(), runtime, task)
+	workerCtx, cancel := manager.prepareSnapshotWorkerLocked(context.Background(), task)
+	manager.runSnapshotWorker(workerCtx, cancel, runtime, task)
 	require.Zero(t, runtime.createCalls)
 	require.Equal(t, fastletapi.SnapshotPhaseFailed, task.phase)
 }
@@ -148,7 +150,8 @@ func TestRootfsSnapshotFailureWithdrawsReadinessAndRetriesRecovery(t *testing.T)
 			req := snapshotRequest("recovery")
 			task := &snapshotTask{identity: req.Identity, snapshotID: "recovery", phase: fastletapi.SnapshotPhasePending}
 			m.snapshots[req.Identity.SnapshotUID] = task
-			m.runSnapshotWorker(context.Background(), r, task)
+			workerCtx, cancel := m.prepareSnapshotWorkerLocked(context.Background(), task)
+			m.runSnapshotWorker(workerCtx, cancel, r, task)
 			require.Equal(t, fastletapi.SnapshotPhaseFailed, task.phase)
 			require.True(t, meta.RecoveryRequired)
 			require.Zero(t, r.recoveryCalls, "worker observes failure; it must not hide it by immediate recovery")
@@ -244,6 +247,18 @@ func TestRootfsRecoveryRestoresRealProxyRoute(t *testing.T) {
 	}
 }
 
+func shortSandboxSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	base := ""
+	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "fsbsock-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 func testRecoveryRestoresRealProxyRoute(t *testing.T, boot bool) {
 	r := &recoverySnapshotRuntime{snapshotRuntime: newSnapshotRuntime(), boot: boot}
 	m := newSnapshotManager(t, r)
@@ -251,7 +266,7 @@ func testRecoveryRestoresRealProxyRoute(t *testing.T, boot bool) {
 	r.identity = meta.Config.Identity
 	r.admissionRuntime.sandboxes["uid-a"] = &SandboxMetadata{Config: meta.Config}
 	store := fastletproxy.NewStore()
-	socket := filepath.Join(t.TempDir(), "proxy.sock")
+	socket := shortSandboxSocketPath(t, "proxy.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- (&fastletproxy.ControlServer{Store: store, SocketPath: socket}).Serve(ctx) }()

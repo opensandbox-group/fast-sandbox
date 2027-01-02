@@ -3,6 +3,8 @@ package containerd
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestEnsureContainerdSandboxAbsentAlreadyAbsent(t *testing.T) {
@@ -306,7 +309,7 @@ func TestDeleteSandboxFailureConvergesThroughRestartRecovery(t *testing.T) {
 
 	require.ErrorContains(t, runtime.DeleteSandbox(context.Background(), identity), "release network slot")
 
-	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil))
 	require.Equal(t, 0, manager.Snapshot().Destroying, "recovery must converge the recorded teardown")
 	anchor, err := store.load(identity.SandboxUID)
 	require.NoError(t, err)
@@ -663,4 +666,89 @@ func (t *fakeContainerdDeleteTask) Delete(context.Context) error {
 		t.deleteBeforeExitWait = true
 	}
 	return t.deleteErr
+}
+
+func TestEnsureSandboxCreateHooksOnNetworkAllocatedAndBeforeNetworkRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		retireErr error
+	}{
+		{name: "retires before slot release"},
+		{name: "keeps slot and anchor pinned on retire error", retireErr: errors.New("early set_binding still in flight")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newNetworkManagerOfCapacity(t, 1, nil)
+			runtime := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+			runtime.registryProvider = failingRegistryProvider{}
+			store := runtime.anchorStore()
+
+			var order []string
+			var gotAlloc fastletapi.NetworkAllocation
+			var boundAtRetire int
+			ctx := runtimecontract.WithCreateHooks(context.Background(), runtimecontract.CreateHooks{
+				OnNetworkAllocated: func(alloc fastletapi.NetworkAllocation) {
+					order = append(order, "OnNetworkAllocated")
+					gotAlloc = alloc
+				},
+				BeforeNetworkRelease: func(context.Context) error {
+					order = append(order, "BeforeNetworkRelease")
+					boundAtRetire = manager.Snapshot().Bound
+					return tc.retireErr
+				},
+			})
+
+			identity := anchoredIdentity("sb-containerd-hooks", 1, 1)
+			sb, err := runtime.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+				Sandbox: fastletapi.RuntimeSandboxConfig{
+					Identity: identity,
+					Desired:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+				},
+			})
+			require.Nil(t, sb)
+			require.Error(t, err)
+			require.Equal(t, []string{"OnNetworkAllocated", "BeforeNetworkRelease"}, order)
+			require.NotEmpty(t, gotAlloc.IP)
+			require.Equal(t, 1, boundAtRetire, "network slot must still be bound when BeforeNetworkRelease runs")
+
+			anchor, anchorErr := store.load(identity.SandboxUID)
+			require.NoError(t, anchorErr)
+			if tc.retireErr == nil {
+				require.Equal(t, 0, manager.Snapshot().Bound, "slot must be released after BeforeNetworkRelease succeeds")
+				require.Nil(t, anchor, "owner anchor must be removed after clean rollback")
+			} else {
+				require.ErrorIs(t, err, tc.retireErr)
+				require.Equal(t, 1, manager.Snapshot().Bound, "slot must remain bound when BeforeNetworkRelease fails")
+				require.NotNil(t, anchor, "owner anchor must remain intact when BeforeNetworkRelease fails")
+			}
+		})
+	}
+}
+
+func TestDeleteSandboxClosesTrackedLogFileAndRemovesLogOnDisk(t *testing.T) {
+	runtime, _, _ := newAnchoredDeleteFixture(t)
+	runtime.logDir = t.TempDir()
+	slot, ok := runtime.networkManager.Lookup(recoverTestSandboxUID)
+	require.True(t, ok)
+	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	identity.RouteGeneration = 1
+	require.NoError(t, runtime.anchorStore().save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocationFromSlot(slot),
+	}))
+
+	logPath := filepath.Join(runtime.logDir, identity.SandboxUID+".log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	require.NoError(t, err)
+	_, err = logFile.WriteString("sandbox stdout\n")
+	require.NoError(t, err)
+	runtime.trackSandboxLogFile(identity.SandboxUID, logFile)
+
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), identity))
+	_, writeErr := logFile.WriteString("after delete")
+	require.ErrorIs(t, writeErr, os.ErrClosed, "tracked logFile FD must be closed after task deletion")
+	require.NoFileExists(t, logPath, "sandbox log file must be removed on delete")
+	runtime.logFilesMu.Lock()
+	_, tracked := runtime.logFiles[identity.SandboxUID]
+	runtime.logFilesMu.Unlock()
+	require.False(t, tracked)
 }

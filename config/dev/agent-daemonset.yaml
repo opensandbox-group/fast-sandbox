@@ -82,7 +82,7 @@ rules:
 - apiGroups: ["sandbox.fast.io"]
   resources: ["sandboxes"]
   # Janitor revalidates the Sandbox assignment before cleaning its resources.
-  verbs: ["get", "list"]
+  verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -180,12 +180,10 @@ spec:
               fieldPath: metadata.uid
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "false"
-        # Keep in sync with overlaybd-ublkd so readiness waits through the full
-        # startup recovery window when OVERLAYBD_RECOVERY_TIMEOUT is customized.
+        # Keep in sync with overlaybd-ublkd ("off" or "auto") so readiness waits
+        # through the fixed 60s startup recovery window when recovery is enabled.
         - name: OVERLAYBD_RECOVERY_MODE
           value: "auto"
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: "60"
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
         # Node readiness: spec.nodeName enables the host-check loop (the
@@ -203,6 +201,15 @@ spec:
               fieldPath: status.podIP
         securityContext:
           privileged: true
+        # Announce node-runtime drain before SIGTERM closes runtime.sock so
+        # Fastlets fence new unpinned creates while sockets are still live.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - 'mkdir -p /run/fast-sandbox/firecracker; touch /run/fast-sandbox/firecracker/draining; if [ "$FAST_SANDBOX_OCI_ENABLED" = true ] && [ -d /run/fast-sandbox/overlaybd ]; then touch /run/fast-sandbox/overlaybd/draining; fi; sleep 5'
         readinessProbe:
           exec:
             # $POD_UID must expand inside sh (double quotes): a single-quoted
@@ -259,6 +266,8 @@ spec:
           value: /var/lib/fast-sandbox/firecracker
         - name: OVERLAYBD_CACHE_SIZE_GB
           value: "16"
+        - name: OVERLAYBD_CACHE_REFILL_SIZE
+          value: "1048576"
         # Warm pool: LOW=0 disables it. SIZE_GB must equal the template
         # rootfsSize in whole GiB (2Gi -> 2; default 30Gi -> 30): larger or
         # smaller values miss on every acquire. Keep LOW+HIGH within ublks_max
@@ -270,15 +279,23 @@ spec:
         - name: OVERLAYBD_POOL_SIZE_GB
           value: "30"
         # UBLK_F_USER_RECOVERY: "auto" preserves live /dev/ublkbN devices across
-        # overlaybd-ublkd restarts/crashes and requires Linux >= 6.6 with
-        # UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE (fails fast on
-        # unsupported kernels; set "off" on pre-6.6 nodes).
+        # overlaybd-ublkd restarts/crashes using a fixed 60s startup recovery
+        # window and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY |
+        # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set
+        # "off" on pre-6.6 nodes).
         - name: OVERLAYBD_RECOVERY_MODE
           value: "auto"
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: "60"
         securityContext:
           privileged: true
+        # Hold off SIGTERM for the preStop drain window so ublkd.sock stays
+        # live while Fastlets observe the drain marker and stop new creates.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then mkdir -p /run/fast-sandbox/overlaybd; touch /run/fast-sandbox/overlaybd/draining; sleep 5; fi'
         readinessProbe:
           exec:
             command: ["/bin/sh", "-ec", 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping; fi']
@@ -313,6 +330,11 @@ spec:
           containerPort: 9092
         securityContext:
           privileged: true
+        # Keep the node-cleanup socket alive through the preStop drain window.
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-ec", "sleep 5"]
         env:
         - name: NODE_NAME
           valueFrom:

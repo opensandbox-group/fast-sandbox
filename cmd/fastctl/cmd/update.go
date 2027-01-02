@@ -49,79 +49,14 @@ Examples:
 		namespace := viper.GetString("namespace")
 		klog.V(4).InfoS("CLI update command started", "sandboxName", sandboxName, "namespace", namespace)
 
+		req, err := buildUpdateSandboxRequest(cmd, sandboxName, namespace)
+		if err != nil {
+			exitWithError(err)
+		}
+
 		client, conn := getClient()
 		if conn != nil {
 			defer conn.Close()
-		}
-
-		req := &fastpathv2.UpdateSandboxRequest{
-			Sandbox:        fastPathSandboxReference(sandboxName, namespace),
-			MetadataUpsert: make(map[string]string),
-		}
-
-		if cmd.Flags().Changed("expire-time") {
-			seconds, err := parseExpireTime(updateExpireTime)
-			if err != nil {
-				klog.ErrorS(err, "Invalid expire-time value", "expireTime", updateExpireTime)
-				exitWithErrorf("invalid expire-time: %v", err)
-			}
-			klog.V(4).InfoS("updating expire-time", "sandboxName", sandboxName, "expireTime", seconds)
-			req.Update = &fastpathv2.UpdateSandboxRequest_ExpiresAtUnixSeconds{
-				ExpiresAtUnixSeconds: seconds,
-			}
-		}
-
-		if cmd.Flags().Changed("failure-policy") {
-			policy, err := parseFailurePolicy(updateFailurePolicy)
-			if err != nil {
-				klog.ErrorS(err, "Invalid failure-policy value", "failurePolicy", updateFailurePolicy)
-				exitWithErrorf("invalid failure-policy: %v", err)
-			}
-			klog.V(4).InfoS("updating failure-policy", "sandboxName", sandboxName, "failurePolicy", policy)
-			req.Update = &fastpathv2.UpdateSandboxRequest_FailurePolicy{
-				FailurePolicy: policy,
-			}
-		}
-
-		if cmd.Flags().Changed("recovery-timeout") {
-			klog.V(4).InfoS("updating recovery-timeout", "sandboxName", sandboxName, "recoveryTimeout", updateRecoveryTimeout)
-			req.Update = &fastpathv2.UpdateSandboxRequest_RecoveryTimeoutSeconds{
-				RecoveryTimeoutSeconds: updateRecoveryTimeout,
-			}
-		}
-
-		if cmd.Flags().Changed("action") || clearActionBindings {
-			if cmd.Flags().Changed("action") && clearActionBindings {
-				exitWithErrorf("--action and --clear-actions cannot be used together")
-			}
-			bindings, err := parseActionBindings(updateActionBindings)
-			if err != nil {
-				exitWithError(err)
-			}
-			items := make([]*fastpathv2.ActionBinding, 0, len(bindings))
-			for _, binding := range bindings {
-				items = append(items, &fastpathv2.ActionBinding{Handler: binding.Handler, Input: binding.Input})
-			}
-			req.Update = &fastpathv2.UpdateSandboxRequest_ActionBindings{
-				ActionBindings: &fastpathv2.ReplaceActionBindings{Items: items},
-			}
-		}
-
-		if len(updateMetadata) > 0 {
-			klog.V(4).InfoS("updating metadata", "sandboxName", sandboxName, "metadata", updateMetadata)
-			for _, item := range updateMetadata {
-				parts := strings.SplitN(item, "=", 2)
-				if len(parts) != 2 {
-					exitWithErrorf("invalid metadata format '%s', expected key=value", item)
-				}
-				req.MetadataUpsert[parts[0]] = parts[1]
-			}
-		}
-		req.MetadataDeleteKeys = append(req.MetadataDeleteKeys, deleteMetadata...)
-
-		if req.Update == nil && len(req.MetadataUpsert) == 0 && len(req.MetadataDeleteKeys) == 0 {
-			klog.ErrorS(nil, "No update field specified")
-			exitWithErrorf("at least one update field must be specified (--expire-time, --failure-policy, --recovery-timeout, --action, --clear-actions, --metadata, or --delete-metadata)")
 		}
 
 		klog.V(4).InfoS("sending UpdateSandbox request", "sandboxName", sandboxName)
@@ -135,6 +70,101 @@ Examples:
 		fmt.Printf("✓ Sandbox %s update committed\n", sandboxName)
 		fmt.Printf("  Committed generation: %d\n", resp.CommittedGeneration)
 	},
+}
+
+func buildUpdateSandboxRequest(cmd *cobra.Command, sandboxName, namespace string) (*fastpathv2.UpdateSandboxRequest, error) {
+	if cmd.Flags().Changed("action") && clearActionBindings {
+		return nil, fmt.Errorf("--action and --clear-actions cannot be used together")
+	}
+	var selectedUpdates []string
+	if cmd.Flags().Changed("expire-time") {
+		selectedUpdates = append(selectedUpdates, "--expire-time")
+	}
+	if cmd.Flags().Changed("failure-policy") {
+		selectedUpdates = append(selectedUpdates, "--failure-policy")
+	}
+	if cmd.Flags().Changed("recovery-timeout") {
+		selectedUpdates = append(selectedUpdates, "--recovery-timeout")
+	}
+	if cmd.Flags().Changed("action") {
+		selectedUpdates = append(selectedUpdates, "--action")
+	} else if clearActionBindings {
+		selectedUpdates = append(selectedUpdates, "--clear-actions")
+	}
+	if len(selectedUpdates) > 1 {
+		return nil, fmt.Errorf(
+			"only one of --expire-time, --failure-policy, --recovery-timeout, --action, or --clear-actions may be specified per update (got %s)",
+			strings.Join(selectedUpdates, ", "),
+		)
+	}
+
+	req := &fastpathv2.UpdateSandboxRequest{
+		Sandbox:        fastPathSandboxReference(sandboxName, namespace),
+		MetadataUpsert: make(map[string]string),
+	}
+
+	if cmd.Flags().Changed("expire-time") {
+		seconds, err := parseExpireTime(updateExpireTime)
+		if err != nil {
+			klog.ErrorS(err, "Invalid expire-time value", "expireTime", updateExpireTime)
+			return nil, fmt.Errorf("invalid expire-time: %w", err)
+		}
+		klog.V(4).InfoS("updating expire-time", "sandboxName", sandboxName, "expireTime", seconds)
+		req.Update = &fastpathv2.UpdateSandboxRequest_ExpiresAtUnixSeconds{
+			ExpiresAtUnixSeconds: seconds,
+		}
+	}
+
+	if cmd.Flags().Changed("failure-policy") {
+		policy, err := parseFailurePolicy(updateFailurePolicy)
+		if err != nil {
+			klog.ErrorS(err, "Invalid failure-policy value", "failurePolicy", updateFailurePolicy)
+			return nil, fmt.Errorf("invalid failure-policy: %w", err)
+		}
+		klog.V(4).InfoS("updating failure-policy", "sandboxName", sandboxName, "failurePolicy", policy)
+		req.Update = &fastpathv2.UpdateSandboxRequest_FailurePolicy{
+			FailurePolicy: policy,
+		}
+	}
+
+	if cmd.Flags().Changed("recovery-timeout") {
+		klog.V(4).InfoS("updating recovery-timeout", "sandboxName", sandboxName, "recoveryTimeout", updateRecoveryTimeout)
+		req.Update = &fastpathv2.UpdateSandboxRequest_RecoveryTimeoutSeconds{
+			RecoveryTimeoutSeconds: updateRecoveryTimeout,
+		}
+	}
+
+	if cmd.Flags().Changed("action") || clearActionBindings {
+		bindings, err := parseActionBindings(updateActionBindings)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]*fastpathv2.ActionBinding, 0, len(bindings))
+		for _, binding := range bindings {
+			items = append(items, &fastpathv2.ActionBinding{Handler: binding.Handler, Input: binding.Input})
+		}
+		req.Update = &fastpathv2.UpdateSandboxRequest_ActionBindings{
+			ActionBindings: &fastpathv2.ReplaceActionBindings{Items: items},
+		}
+	}
+
+	if len(updateMetadata) > 0 {
+		klog.V(4).InfoS("updating metadata", "sandboxName", sandboxName, "metadata", updateMetadata)
+		for _, item := range updateMetadata {
+			parts := strings.SplitN(item, "=", 2)
+			if len(parts) != 2 {
+				return nil, fmt.Errorf("invalid metadata format '%s', expected key=value", item)
+			}
+			req.MetadataUpsert[parts[0]] = parts[1]
+		}
+	}
+	req.MetadataDeleteKeys = append(req.MetadataDeleteKeys, deleteMetadata...)
+
+	if req.Update == nil && len(req.MetadataUpsert) == 0 && len(req.MetadataDeleteKeys) == 0 {
+		klog.ErrorS(nil, "No update field specified")
+		return nil, fmt.Errorf("at least one update field must be specified (--expire-time, --failure-policy, --recovery-timeout, --action, --clear-actions, --metadata, or --delete-metadata)")
+	}
+	return req, nil
 }
 
 func init() {

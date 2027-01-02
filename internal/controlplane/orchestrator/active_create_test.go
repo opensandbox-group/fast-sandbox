@@ -74,3 +74,38 @@ func TestActivePauseTrackerConcurrentRelease(t *testing.T) {
 	require.False(t, o.FastPathPauseActive(key))
 	require.Empty(t, o.activePauses)
 }
+
+func TestActiveResumeTrackerIsScopedAndReferenceCounted(t *testing.T) {
+	o := &Orchestrator{}
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-a"}
+	first := o.BeginFastPathResume(key)
+	second := o.BeginFastPathResume(key)
+	require.True(t, o.FastPathResumeActive(key))
+	require.False(t, o.FastPathCreateActive(key), "resume tracker must be independent from create tracker")
+	require.False(t, o.FastPathPauseActive(key), "resume tracker must be independent from pause tracker")
+	require.False(t, o.FastPathResumeActive(types.NamespacedName{Namespace: "other", Name: key.Name}))
+	first()
+	first()
+	require.True(t, o.FastPathResumeActive(key))
+	second()
+	require.False(t, o.FastPathResumeActive(key))
+	require.Empty(t, o.activeResumes)
+}
+
+func TestActiveResumeTrackerConcurrentRelease(t *testing.T) {
+	o := &Orchestrator{}
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-a"}
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			release := o.BeginFastPathResume(key)
+			_ = o.FastPathResumeActive(key)
+			release()
+		}()
+	}
+	wg.Wait()
+	require.False(t, o.FastPathResumeActive(key))
+	require.Empty(t, o.activeResumes)
+}

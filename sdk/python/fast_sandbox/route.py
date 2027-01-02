@@ -22,6 +22,8 @@ class ResolvedRoute:
 
     def url(self, path: str, query: Mapping[str, str] | None = None) -> str:
         """Build a component URL, preserving existing percent escapes in the path."""
+        if path == "":
+            path = "/"
         if not path.startswith("/"):
             raise ValueError("Infra Component path must be absolute")
         parsed = urlsplit(self.endpoint)

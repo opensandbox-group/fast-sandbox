@@ -157,7 +157,7 @@ func installPrewarmCLI(t *testing.T, action string) string {
 set -eu
 printf '%s\n' "$@" > "$TEST_PREWARM_CAPTURE/args"
 cat > "$TEST_PREWARM_CAPTURE/stdin"
-`+action+"\n"), 0755))
+`+action+"\n"), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return capture
 }
@@ -194,8 +194,8 @@ func TestDisabledOCIRejectsCreateResumeAndWarmPull(t *testing.T) {
 			}
 			if cached {
 				file := cachedManifestPath(stateRoot, image)
-				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0750))
-				require.NoError(t, os.WriteFile(file, []byte(`{"oci":{"rootfs":"r.example/ns/t@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","snapfiles":"r.example/ns/t@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`), 0600))
+				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+				require.NoError(t, os.WriteFile(file, []byte(`{"oci":{"rootfs":"r.example/ns/t@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","snapfiles":"r.example/ns/t@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`), 0o600))
 				require.NoError(t, verifyRestorableImage(stateRoot, image))
 			}
 			_, err = assembled.Backend.Runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{Sandbox: spec})
@@ -278,9 +278,9 @@ func TestOCIMetadataComesOnlyFromMountedManifest(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "sandboxes", "sb")
 	mount := filepath.Join(home, "mnt")
-	require.NoError(t, os.MkdirAll(mount, 0750))
-	require.NoError(t, os.WriteFile(filepath.Join(mount, "manifest.json"), mustPreparedManifest(t), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(home, "manifest.json"), []byte(`{"compatibility":{"firecrackerVersion":"wrong"}}`), 0600))
+	require.NoError(t, os.MkdirAll(mount, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mount, "manifest.json"), mustPreparedManifest(t), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "manifest.json"), []byte(`{"compatibility":{"firecrackerVersion":"wrong"}}`), 0o600))
 	raw, err := readPreparedOCIManifest(root, "sb")
 	require.NoError(t, err)
 	require.Contains(t, string(raw), "1.16.1")

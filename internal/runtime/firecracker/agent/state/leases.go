@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,7 +41,11 @@ const (
 )
 
 // JournalFileName is the append-only journal under the StateRoot.
-const JournalFileName = "journal.log"
+const (
+	JournalFileName      = "journal.log"
+	maxCompletedRequests = 4096
+	checkpointRefPrefix  = "checkpoint:"
+)
 
 // Sentinel errors the server maps onto protocol error codes.
 var (
@@ -52,8 +57,9 @@ var (
 
 // Options configures the state for tests.
 type Options struct {
-	Now  func() time.Time
-	UUID func() (string, error)
+	Now          func() time.Time
+	UUID         func() (string, error)
+	CompletedCap int
 }
 
 // Option is a functional state option.
@@ -69,6 +75,11 @@ func WithUUID(uuid func() (string, error)) Option {
 	return func(options *Options) { options.UUID = uuid }
 }
 
+// WithCompletedCap overrides the maximum number of retained completed request IDs.
+func WithCompletedCap(limit int) Option {
+	return func(options *Options) { options.CompletedCap = limit }
+}
+
 // imageRefs tracks how many independent references keep an image cached.
 type imageRefs struct {
 	pinCount   int
@@ -79,6 +90,7 @@ type imageRefs struct {
 type completed struct {
 	op        Op
 	podUID    string
+	pinImage  string
 	pinDigest string
 	lease     *agentprotocol.Lease
 }
@@ -86,23 +98,28 @@ type completed struct {
 // inflight deduplicates concurrent calls with the same request id: the
 // first caller runs the side effect, the rest wait for its outcome.
 type inflight struct {
-	done   chan struct{}
-	result any
-	err    error
+	done     chan struct{}
+	op       Op
+	podUID   string
+	pinImage string
+	result   any
+	err      error
 }
 
 // State owns the lease table, the image reference counts, and the journal.
 type State struct {
-	mu         sync.Mutex
-	now        func() time.Time
-	uuid       func() (string, error)
-	journal    *journal
-	leases     map[string]agentprotocol.Lease
-	bySandbox  map[string]string
-	sandboxKey map[string]*sync.Mutex
-	images     map[string]*imageRefs
-	completed  map[string]completed
-	inflight   map[string]*inflight
+	mu             sync.Mutex
+	now            func() time.Time
+	uuid           func() (string, error)
+	journal        *journal
+	leases         map[string]agentprotocol.Lease
+	bySandbox      map[string]string
+	sandboxKey     map[string]*sync.Mutex
+	images         map[string]*imageRefs
+	completed      map[string]completed
+	completedOrder []string
+	completedCap   int
+	inflight       map[string]*inflight
 }
 
 // New loads (or creates) the journal under stateRoot and rebuilds the lease
@@ -123,11 +140,16 @@ func New(stateRoot string, options ...Option) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	completedCap := config.CompletedCap
+	if completedCap <= 0 {
+		completedCap = maxCompletedRequests
+	}
 	state := &State{
 		now: config.Now, uuid: config.UUID, journal: journal,
 		leases: make(map[string]agentprotocol.Lease), bySandbox: make(map[string]string),
 		sandboxKey: make(map[string]*sync.Mutex), images: make(map[string]*imageRefs),
-		completed: make(map[string]completed), inflight: make(map[string]*inflight),
+		completed: make(map[string]completed), completedCap: completedCap,
+		inflight: make(map[string]*inflight),
 	}
 	if err := state.recover(); err != nil {
 		_ = journal.close()
@@ -206,6 +228,7 @@ func (s *State) UnpinImage(id agentprotocol.Identity, image string) error {
 			if refs.pinCount < 0 {
 				refs.pinCount = 0
 			}
+			s.pruneZeroRefCheckpointLocked(image)
 		}
 	})
 	return err
@@ -301,6 +324,7 @@ func (s *State) ReleaseDevices(id agentprotocol.Identity, leaseID string) error 
 			if refs.leaseCount < 0 {
 				refs.leaseCount = 0
 			}
+			s.pruneZeroRefCheckpointLocked(lease.Image)
 		}
 	})
 	return err
@@ -326,6 +350,11 @@ func (s *State) GetLease(leaseID string) (agentprotocol.Lease, bool) {
 // under a fresh lease id, and the in-memory counts die with the process.
 // The failed caller still sees an error and can retry.
 func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, error), apply func(result any)) (any, error) {
+	// Only pin replays can restore cache data based on the original image.
+	var pinImage string
+	if pin, ok := args.(pinImageArgs); ok {
+		pinImage = pin.Image
+	}
 	s.mu.Lock()
 	if entry, ok := s.completed[id.RequestID]; ok {
 		s.mu.Unlock()
@@ -335,10 +364,22 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		if entry.podUID != id.PodUID {
 			return nil, conflictf("request id %q was committed by pod %s", id.RequestID, entry.podUID)
 		}
+		if op == OpPinImage && entry.pinImage != pinImage {
+			return nil, conflictf("request id %q was committed for image %q", id.RequestID, entry.pinImage)
+		}
 		return entry.result(), nil
 	}
 	if pending, ok := s.inflight[id.RequestID]; ok {
 		s.mu.Unlock()
+		if pending.op != op {
+			return nil, conflictf("request id %q is in flight as %s", id.RequestID, pending.op)
+		}
+		if pending.podUID != id.PodUID {
+			return nil, conflictf("request id %q is in flight for pod %s", id.RequestID, pending.podUID)
+		}
+		if op == OpPinImage && pending.pinImage != pinImage {
+			return nil, conflictf("request id %q is pinning image %q", id.RequestID, pending.pinImage)
+		}
 		<-pending.done
 		return pending.result, pending.err
 	}
@@ -349,7 +390,7 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		s.mu.Unlock()
 		return nil, fmt.Errorf("journal %s intent: %w", op, err)
 	}
-	pending := &inflight{done: make(chan struct{})}
+	pending := &inflight{done: make(chan struct{}), op: op, podUID: id.PodUID, pinImage: pinImage}
 	s.inflight[id.RequestID] = pending
 	s.mu.Unlock()
 
@@ -368,9 +409,9 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		}
 	}()
 	apply(result)
-	entry := completed{op: op, podUID: id.PodUID}
+	entry := completed{op: op, podUID: id.PodUID, pinImage: pinImage}
 	entry.setResult(result)
-	s.completed[id.RequestID] = entry
+	s.recordCompletedLocked(id.RequestID, entry)
 	resultPayload := mustJSON(result)
 	if result == nil {
 		resultPayload = emptyResultJSON
@@ -406,13 +447,49 @@ func (s *State) rememberCompleted(id agentprotocol.Identity, op Op, lease *agent
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.completed[id.RequestID]; ok {
+		if existing.op != op {
+			return conflictf("request id %q was already committed as %s", id.RequestID, existing.op)
+		}
 		if existing.podUID != id.PodUID {
 			return conflictf("request id %q was committed by pod %s", id.RequestID, existing.podUID)
 		}
 		return nil
 	}
-	s.completed[id.RequestID] = completed{op: op, podUID: id.PodUID, lease: lease}
+	s.recordCompletedLocked(id.RequestID, completed{op: op, podUID: id.PodUID, lease: lease})
 	return nil
+}
+
+func (s *State) recordCompletedLocked(requestID string, entry completed) {
+	if _, exists := s.completed[requestID]; exists {
+		s.completed[requestID] = entry
+		return
+	}
+	limit := s.completedCap
+	if limit <= 0 {
+		limit = maxCompletedRequests
+	}
+	for len(s.completedOrder) >= limit {
+		oldest := s.completedOrder[0]
+		s.completedOrder[0] = ""
+		s.completedOrder = s.completedOrder[1:]
+		delete(s.completed, oldest)
+	}
+	if cap(s.completedOrder) > limit*2 {
+		compacted := make([]string, len(s.completedOrder), limit)
+		copy(compacted, s.completedOrder)
+		s.completedOrder = compacted
+	}
+	s.completed[requestID] = entry
+	s.completedOrder = append(s.completedOrder, requestID)
+}
+
+func (s *State) pruneZeroRefCheckpointLocked(image string) {
+	if !strings.HasPrefix(image, checkpointRefPrefix) {
+		return
+	}
+	if refs := s.images[image]; refs != nil && refs.pinCount <= 0 && refs.leaseCount <= 0 {
+		delete(s.images, image)
+	}
 }
 
 // recover replays the journal in file order: an intent line with a
@@ -421,7 +498,7 @@ func (s *State) rememberCompleted(id agentprotocol.Identity, op Op, lease *agent
 // trailing partial line (crash mid-append) truncates the log.
 func (s *State) recover() error {
 	intents := make(map[string]journalEntry)
-	truncateLength, err := s.journal.replay(func(entry journalEntry) error {
+	completeLength, tornTail, err := s.journal.replay(func(entry journalEntry) error {
 		if len(entry.Result) == 0 {
 			if entry.RequestID == "" {
 				return nil
@@ -439,11 +516,11 @@ func (s *State) recover() error {
 	if err != nil {
 		return err
 	}
-	if truncateLength > 0 {
+	if tornTail {
 		// A crash-torn journal tail changes which intents replay; recovery
 		// decisions must be auditable.
-		klog.InfoS("recovered agent lease journal; truncating torn tail", "truncateLength", truncateLength)
-		if err := s.journal.truncate(truncateLength); err != nil {
+		klog.InfoS("recovered agent lease journal; truncating torn tail", "truncateLength", completeLength)
+		if err := s.journal.truncate(completeLength); err != nil {
 			return fmt.Errorf("truncate agent journal tail: %w", err)
 		}
 	}
@@ -468,6 +545,7 @@ func (s *State) replayApply(intent, result journalEntry) error {
 			return fmt.Errorf("journal: decode %s result: %w", op, err)
 		}
 		completed.pinDigest = response.ManifestDigest
+		completed.pinImage = args.Image
 	case OpUnpinImage:
 		var args unpinImageArgs
 		if err := json.Unmarshal(intent.Args, &args); err != nil {
@@ -499,12 +577,16 @@ func (s *State) replayApply(intent, result journalEntry) error {
 			delete(s.bySandbox, lease.SandboxID)
 			if refs := s.images[lease.Image]; refs != nil {
 				refs.leaseCount--
+				if refs.leaseCount < 0 {
+					refs.leaseCount = 0
+				}
+				s.pruneZeroRefCheckpointLocked(lease.Image)
 			}
 		}
 	default:
 		return fmt.Errorf("journal: unknown op %q", op)
 	}
-	s.completed[intent.RequestID] = completed
+	s.recordCompletedLocked(intent.RequestID, completed)
 	return nil
 }
 
@@ -516,6 +598,9 @@ func (s *State) bumpPin(image string, delta int) error {
 	}
 	refs := s.images[image]
 	if refs == nil {
+		if delta <= 0 && strings.HasPrefix(image, checkpointRefPrefix) {
+			return nil
+		}
 		refs = &imageRefs{}
 		s.images[image] = refs
 	}
@@ -523,6 +608,7 @@ func (s *State) bumpPin(image string, delta int) error {
 	if refs.pinCount < 0 {
 		refs.pinCount = 0
 	}
+	s.pruneZeroRefCheckpointLocked(image)
 	return nil
 }
 

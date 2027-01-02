@@ -31,7 +31,7 @@
 #   CHAIN_IMAGE          image reference addressed end to end (default chain-test:v1)
 #   CHAIN_MACHINE_VCPU   builder machine vcpu (default 1; must fit the E2E spec)
 #   CHAIN_MACHINE_MEM    builder machine memory (default 512Mi)
-#   CHAIN_ROOTFS_SIZE    builder rootfsSize (default 10Gi)
+#   CHAIN_ROOTFS_SIZE    builder rootfsSize (default 2Gi)
 #   MINIO_IMAGE          minio/minio image tag (default minio/minio:latest)
 #   MINIO_PORT           MinIO API port on the host (default 9000)
 #   MINIO_AK / MINIO_SK  MinIO root credentials (default chain-test / chain-test-secret)
@@ -63,12 +63,12 @@ MINIO_BUCKET="sandbox-images"
 MINIO_CONTAINER="chain-e2e-minio"
 BUILDER_IMAGE="${SANDBOX_TEMPLATE_BUILDER_IMAGE:-sandboxtemplate-builder:chain-e2e}"
 
-FC_VERSION="${FC_VERSION:-v1.16.1}"
-FC_BINARY="${FC_BINARY:-$BIN_DIR/firecracker}"
-FC_JAILER="${FC_JAILER:-$BIN_DIR/jailer}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
+FC_BINARY="${FC_BINARY:-$BIN_DIR/$FC_VERSION/firecracker}"
+FC_JAILER="${FC_JAILER:-$BIN_DIR/$FC_VERSION/jailer}"
 FC_KERNEL="${FC_KERNEL:-$ART_DIR/vmlinux.bin}"
 FC_ROOTFS="${FC_ROOTFS:-$ART_DIR/bionic.rootfs.ext4}"
-FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root}"
+FC_STATE_ROOT="${FC_STATE_ROOT:-$WORK/state-root-$FC_VERSION}"
 AGENT_SOCKET="$WORK/runtime.sock"
 AGENT_BIN="$WORK/firecracker-runtime"
 REGISTRY_FILE="$WORK/registry.json"
@@ -238,7 +238,7 @@ docker info >/dev/null 2>&1 || die "docker is not usable (daemon running?)"
 # command substitution (e.g. a curl that could not connect) exits silently.
 trap 'echo "[chain-e2e] ERROR: line $LINENO: $BASH_COMMAND" >&2' ERR
 
-mkdir -p "$BIN_DIR" "$ART_DIR" "$WORK/input" "$STATE_ROOT_DIR" /run/netns /run/fast-sandbox/netns
+mkdir -p "$(dirname "$FC_BINARY")" "$(dirname "$FC_JAILER")" "$ART_DIR" "$WORK/input" "$STATE_ROOT_DIR" /run/netns /run/fast-sandbox/netns
 
 # --- artifacts (firecracker binary + snapshot-prep inputs for the driver E2E)
 download() { # url target
@@ -268,7 +268,7 @@ if [[ ! -x "$FC_JAILER" ]]; then
     cp "$found" "$FC_JAILER" && chmod +x "$FC_JAILER"
     rm -rf "$WORK/extract"
 fi
-[[ -f "$FC_KERNEL" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176" "$FC_KERNEL"
+[[ -f "$FC_KERNEL" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36" "$FC_KERNEL"
 [[ -f "$FC_ROOTFS" ]] || download "https://s3.amazonaws.com/spec.ccfc.min/img/quickstart_guide/x86_64/rootfs/bionic.rootfs.ext4" "$FC_ROOTFS"
 
 # --- MinIO -------------------------------------------------------------------
@@ -763,4 +763,4 @@ echo "disk: $(df -h "$WORK" 2>/dev/null | tail -1 | awk '{print "free="$4" of "$
 log "component logs: $WORK/builder.log, $WORK/agent.log, $WORK/driver-e2e.log, MinIO: docker logs $MINIO_CONTAINER"
 
 log "full chain E2E passed: publish -> MinIO -> agent pull -> driver restore -> reachability -> cleanup"
-log "artifacts under $WORK (builder.log, agent.log, state-root/images/$CHAIN_IMAGE)"
+log "artifacts under $WORK (builder.log, agent.log, state-root-$FC_VERSION/images/$CHAIN_IMAGE)"

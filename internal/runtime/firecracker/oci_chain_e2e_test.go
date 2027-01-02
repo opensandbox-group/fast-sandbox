@@ -200,9 +200,11 @@ func ociChainSpec(podUID string) *fastletapi.RuntimeSandboxConfig {
 			RuntimeProfileHash: "e2e-profile", ResourceProfileHash: "e2e-resource",
 		},
 		Limits: fastletapi.SandboxRuntimeLimits{CPU: "1", Memory: "512Mi"},
-		Identity: fastletapi.SandboxIdentity{SandboxUID: ociChainSandboxID, Name: ociChainSandboxID, Namespace: "e2e",
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: ociChainSandboxID, Name: ociChainSandboxID, Namespace: "e2e",
 			InstanceGeneration: 1, RuntimeInstanceID: "oci-chain-ri", AssignmentAttempt: 1,
-			FastletPodUID: podUID},
+			FastletPodUID: podUID,
+		},
 	}
 }
 

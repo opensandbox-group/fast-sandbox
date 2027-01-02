@@ -100,6 +100,19 @@ func TestLaunchInvokesRunnerAtomicallyInSandboxCgroup(t *testing.T) {
 	require.Equal(t, "/usr/local/bin/firecracker", runner.started[0][0])
 }
 
+func TestBuildArgvDeviceTransport(t *testing.T) {
+	for _, jailer := range []string{"", "/usr/local/bin/jailer"} {
+		cfg := launchConfig{SandboxID: "sandbox", JailerPath: jailer}
+		require.NotContains(t, cfg.buildArgv(), "--enable-pci")
+		cfg.PCIEnabled = true
+		args := cfg.buildArgv()
+		require.Contains(t, args, "--enable-pci")
+		if jailer != "" {
+			require.Greater(t, argvIndex(args, "--enable-pci"), argvIndex(args, "--"))
+		}
+	}
+}
+
 func TestBuildArgvJailer(t *testing.T) {
 	argv := (launchConfig{
 		BinaryPath: "/usr/local/bin/firecracker", JailerPath: "/usr/local/bin/jailer",
@@ -141,8 +154,10 @@ func TestLaunchJailerValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Len(t, runner.started, 1)
 
-	_, err = launch(ctx, runner, launchConfig{JailerPath: "/usr/local/bin/jailer", BinaryPath: "/usr/local/bin/firecracker",
-		ChrootBase: "/jails", SandboxID: "sandbox-1", APIAddress: "/run/api.sock"})
+	_, err = launch(ctx, runner, launchConfig{
+		JailerPath: "/usr/local/bin/jailer", BinaryPath: "/usr/local/bin/firecracker",
+		ChrootBase: "/jails", SandboxID: "sandbox-1", APIAddress: "/run/api.sock",
+	})
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Len(t, runner.started, 1)
 }

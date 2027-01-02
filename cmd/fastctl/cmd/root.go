@@ -123,7 +123,7 @@ func initConfig() {
 	}
 
 	if err := viper.ReadInConfig(); err == nil {
-		fmt.Println("Using config file:", viper.ConfigFileUsed())
+		klog.V(2).InfoS("using config file", "path", viper.ConfigFileUsed())
 	}
 }
 

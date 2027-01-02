@@ -2,6 +2,7 @@ package fastpath
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -29,6 +31,7 @@ import (
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
+	routeauth "fast-sandbox/internal/dataplane/auth"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
@@ -149,14 +152,6 @@ func TestCanonicalCPUOverride(t *testing.T) {
 type recordedFeedback struct {
 	id       placement.FastletID
 	feedback placement.LocalFeedback
-}
-
-func (r *fastpathRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
-	selected, err := r.SelectCandidates(request, k)
-	if err != nil {
-		return nil
-	}
-	return selected
 }
 
 func (r *fastpathRegistry) SelectCandidates(request placement.CandidateRequest, k int) ([]placement.FastletInfo, error) {
@@ -311,8 +306,10 @@ func boolToInt(value bool) int {
 }
 
 func capacityRejection() error {
-	return &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
-		Failure: &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true}}
+	return &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true},
+	}
 }
 
 func TestCandidateRefreshIsBoundedAndRollsBackRejectedIntent(t *testing.T) {
@@ -381,7 +378,7 @@ func (r *fastpathRegistry) RecordFeedback(id placement.FastletID, feedback place
 	r.feedback = append(r.feedback, recordedFeedback{id: id, feedback: feedback})
 }
 
-func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, demand placement.ResourceDemand) bool {
+func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, _ string, demand placement.ResourceDemand) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.reserve != nil {
@@ -390,7 +387,7 @@ func (r *fastpathRegistry) ReserveLocal(id placement.FastletID, demand placement
 	return true
 }
 
-func (r *fastpathRegistry) ReleaseLocal(placement.FastletID, placement.ResourceDemand) {}
+func (r *fastpathRegistry) ReleaseLocal(placement.FastletID, string, placement.ResourceDemand) {}
 
 type fastpathFastlet struct {
 	mu                      sync.Mutex
@@ -640,17 +637,26 @@ func (f *fastpathFastlet) SandboxDiagnostics(context.Context, string, *fastletap
 
 type countingUIDClient struct {
 	client.Client
-	mu         sync.Mutex
-	creates    int
-	gets       int
-	lists      int
-	patches    int
-	patchError error
+	mu          sync.Mutex
+	creates     int
+	gets        int
+	lists       int
+	patches     int
+	createError error
+	createFn    func(context.Context, client.Object, ...client.CreateOption) error
+	getError    error
+	patchError  error
 }
 
 func (c *countingUIDClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
 	c.mu.Lock()
 	c.creates++
+	createFn := c.createFn
+	createErr := c.createError
+	if createFn == nil && createErr != nil {
+		c.mu.Unlock()
+		return createErr
+	}
 	if sandbox, ok := object.(*apiv1alpha2.Sandbox); ok {
 		if sandbox.UID == "" {
 			sandbox.UID = types.UID("uid-" + sandbox.Name)
@@ -663,13 +669,20 @@ func (c *countingUIDClient) Create(ctx context.Context, object client.Object, op
 		snapshot.UID = types.UID("snapshot-uid-" + snapshot.Name)
 	}
 	c.mu.Unlock()
+	if createFn != nil {
+		return createFn(ctx, object, options...)
+	}
 	return c.Client.Create(ctx, object, options...)
 }
 
 func (c *countingUIDClient) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
 	c.mu.Lock()
 	c.gets++
+	getErr := c.getError
 	c.mu.Unlock()
+	if getErr != nil {
+		return getErr
+	}
 	return c.Client.Get(ctx, key, object, options...)
 }
 
@@ -915,7 +928,7 @@ func TestIdempotentRetryAssignsPreexistingUnassignedIntent(t *testing.T) {
 	request := createRequest("pending-retry")
 	createSpecHash, err := CreateSpecHash(request)
 	require.NoError(t, err)
-	persistedIntent := newSandboxCRD(request, nil, nil, createSpecHash)
+	persistedIntent := newSandboxCRD(request, nil, nil, nil, nil, createSpecHash)
 	require.NoError(t, k8sClient.Create(context.Background(), persistedIntent))
 
 	candidate := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
@@ -1188,6 +1201,69 @@ func TestSandboxReferenceExpectedUIDFencesAllMutatingAndRoutingAPIs(t *testing.T
 	require.Equal(t, codes.Aborted, status.Code(err))
 }
 
+func TestUpdateSandboxResetRevisionIsMonotonic(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+
+	const first = "2026-12-20T12:00:00.000000001Z"
+	const second = "2026-12-20T12:00:00.000000002Z"
+	for _, step := range []struct{ revision, want string }{
+		{first, first},
+		{second, second},
+		{"2026-12-20T07:00:00.000000002-05:00", second},
+		{"2026-12-20T13:00:00.000000001+01:00", second},
+		{first, second},
+	} {
+		_, err := server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+			Sandbox: expectedReference(key.Name, key.Namespace),
+			Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: step.revision},
+		})
+		require.NoError(t, err)
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+		require.NotNil(t, persisted.Spec.ResetRevision)
+		require.Equal(t, step.want, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano), step.revision)
+	}
+}
+
+func TestUpdateSandboxKeepsNewerResetRevisionOnConflict(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "default", Name: "sandbox-a"}
+	_, err := server.CreateSandbox(ctx, createRequest(key.Name))
+	require.NoError(t, err)
+	var stale apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &stale))
+
+	const newer = "2026-12-20T12:00:01Z"
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox: expectedReference(key.Name, key.Namespace),
+		Update:  &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: newer},
+	})
+	require.NoError(t, err)
+
+	// A cache hit at the original resource version forces a conflict on the first write.
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(&stale).Build()
+	_, getsBefore, _, _ := k8sClient.counts()
+	_, err = server.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+		Sandbox:        expectedReference(key.Name, key.Namespace),
+		Update:         &fastpathv2.UpdateSandboxRequest_ResetRevision{ResetRevision: "2026-12-20T12:00:00Z"},
+		MetadataUpsert: map[string]string{"team": "runtime"},
+	})
+	require.NoError(t, err)
+	_, getsAfter, _, _ := k8sClient.counts()
+	require.Greater(t, getsAfter, getsBefore, "retry must read the latest Sandbox")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, key, &persisted))
+	require.NotNil(t, persisted.Spec.ResetRevision)
+	require.Equal(t, newer, persisted.Spec.ResetRevision.UTC().Format(time.RFC3339Nano))
+	require.Equal(t, "runtime", persisted.Labels[metadataLabelKey("team")])
+}
+
 func TestMetadataUpdateDoesNotChangeSpecGeneration(t *testing.T) {
 	server, k8sClient, _, _ := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))
@@ -1272,6 +1348,33 @@ func TestPoolInfoExposesResourceAwareRequestsAndLimits(t *testing.T) {
 	require.Equal(t, int64(256), info.SandboxResourceProfile.Pids)
 }
 
+func TestGetSandboxDiagnosticsAfterPause(t *testing.T) {
+	server, _, _, fastlet := newV2Server(t)
+	fastlet.createSnapFn = succeededCheckpointFn("sandbox-a")
+	ctx := t.Context()
+	ref := expectedReference("sandbox-a", "default")
+	_, err := server.CreateSandbox(ctx, createRequest("sandbox-a"))
+	require.NoError(t, err)
+	_, err = server.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	got, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, got.Sandbox.GetRuntime().GetState())
+	require.NotEmpty(t, got.Sandbox.GetCheckpoint().GetCheckpointId())
+
+	diagnostics, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{SandboxName: "sandbox-a", Namespace: "default"})
+	require.NoError(t, err)
+	require.Equal(t, "unassigned", diagnostics.AssignmentState)
+	require.False(t, diagnostics.FastletReachable)
+	require.Equal(t, "Sandbox has no durable assignment", diagnostics.FastletError)
+	require.Empty(t, diagnostics.Events)
+	require.NotNil(t, diagnostics.Sandbox)
+	require.Equal(t, got.Sandbox.GetIdentity().GetUid(), diagnostics.Sandbox.GetIdentity().GetUid())
+	require.Equal(t, got.Sandbox.GetRuntime().GetState(), diagnostics.Sandbox.GetRuntime().GetState())
+	require.Equal(t, got.Sandbox.GetCheckpoint().GetCheckpointId(), diagnostics.Sandbox.GetCheckpoint().GetCheckpointId())
+	require.False(t, diagnostics.Sandbox.GetReady())
+}
+
 func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	server, _, _, fastlet := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-a"))
@@ -1284,6 +1387,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, diagnostics.FastletReachable)
 	require.Equal(t, "status-projection-pending", diagnostics.AssignmentState)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, diagnostics.Sandbox.GetRuntime().GetState())
 	require.Equal(t, "ready", diagnostics.Events[0].Message)
 
 	fastlet.diagnostics, fastlet.diagnosticsErr = nil, errors.New("connection refused")
@@ -1291,6 +1395,7 @@ func TestGetSandboxDiagnosticsUsesAnnotationAndDegrades(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, diagnostics.FastletReachable)
 	require.Contains(t, diagnostics.FastletError, "connection refused")
+	require.Empty(t, diagnostics.Events)
 }
 
 func newV2Server(t *testing.T) (*Server, *countingUIDClient, *fastpathRegistry, *fastpathFastlet) {
@@ -1304,7 +1409,7 @@ func newV2Server(t *testing.T) (*Server, *countingUIDClient, *fastpathRegistry, 
 	registry := &fastpathRegistry{candidates: []placement.FastletInfo{candidate}, fastlets: map[placement.FastletID]placement.FastletInfo{candidate.ID: candidate}}
 	fastlet := &fastpathFastlet{}
 	orchestrator := &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet}
-	return &Server{K8sClient: k8sClient, RouteCache: baseClient, Orchestrator: orchestrator, DiagnosticsClient: fastlet}, k8sClient, registry, fastlet
+	return &Server{K8sClient: k8sClient, RouteCache: baseClient, Orchestrator: orchestrator, DiagnosticsClient: fastlet, VolumeClaimTracker: NewVolumeClaimTracker()}, k8sClient, registry, fastlet
 }
 
 func discoveryPool(name, namespace string) *apiv1alpha2.SandboxPool {
@@ -1327,14 +1432,18 @@ func discoveryPool(name, namespace string) *apiv1alpha2.SandboxPool {
 }
 
 func testCandidate(name, uid, ip string) placement.FastletInfo {
-	return placement.FastletInfo{ID: placement.FastletID(name), PodName: name, PodUID: uid, PodIP: ip, NodeName: "node-a",
+	return placement.FastletInfo{
+		ID: placement.FastletID(name), PodName: name, PodUID: uid, PodIP: ip, NodeName: "node-a",
 		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "runtime-hash", ResourceProfileHash: "resource-hash",
-		InfraRevision: "infra-hash", InfraReady: true}
+		InfraRevision: "infra-hash", InfraReady: true,
+	}
 }
 
 func createRequest(requestID string) *fastpathv2.CreateSandboxRequest {
-	return &fastpathv2.CreateSandboxRequest{Image: "alpine:latest", PoolRef: "pool-a", Namespace: "default", RequestId: requestID,
-		Envs: map[string]string{"A": "B"}, WorkingDir: "/workspace", Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_READY}
+	return &fastpathv2.CreateSandboxRequest{
+		Image: "alpine:latest", PoolRef: "pool-a", Namespace: "default", RequestId: requestID,
+		Envs: map[string]string{"A": "B"}, WorkingDir: "/workspace", Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
+	}
 }
 
 func expectedReference(name, namespace string) *fastpathv2.SandboxReference {
@@ -1345,7 +1454,7 @@ func TestSandboxFromCreateRequestUsesCanonicalFields(t *testing.T) {
 	request := createRequest("request-a")
 	bindings, err := apiActionBindings(request.ActionBindings)
 	require.NoError(t, err)
-	sandbox := sandboxFromCreateRequest(request, bindings, nil, "create-hash")
+	sandbox := sandboxFromCreateRequest(request, bindings, nil, nil, nil, "create-hash")
 	require.Equal(t, request.RequestId, sandbox.Name)
 	require.Equal(t, request.Image, sandbox.Spec.Image)
 	require.Equal(t, request.PoolRef, sandbox.Spec.PoolRef)
@@ -1391,7 +1500,7 @@ func TestPauseSandboxPersistsDesiredStateIdempotently(t *testing.T) {
 }
 
 func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
-	server, k8sClient, _, _ := newV2Server(t)
+	server, k8sClient, _, fastlet := newV2Server(t)
 	sandbox := &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "paused-a", Namespace: "default", UID: types.UID("uid-paused-a")},
 		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
@@ -1423,10 +1532,21 @@ func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, response.Sandbox.State)
-	require.NotNil(t, response.Sandbox.Checkpoint, "the checkpoint is reported while the resume is pending")
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, response.Sandbox.Runtime.State)
+	require.True(t, response.Sandbox.Ready)
+	require.Nil(t, response.Sandbox.Checkpoint, "synchronous Ready resume must clear the one-shot checkpoint")
 
 	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "paused-a"}, &current))
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.Nil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, "fastlet-a", current.Status.Placement.FastletName)
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 1)
+	require.Equal(t, fastletapi.CreateCompletionReady, fastlet.createRequests[0].Completion)
+	require.NotNil(t, fastlet.createRequests[0].Sandbox.Restore)
+	require.Equal(t, "deadbeef", fastlet.createRequests[0].Sandbox.Restore.ArtifactDigest)
+	fastlet.mu.Unlock()
 }
 
 func TestFastPathPersistsCleanupFinalizerBeforeRuntimeCreate(t *testing.T) {
@@ -1532,6 +1652,230 @@ func TestGetSandboxRunningInspectFailuresRemainUnavailable(t *testing.T) {
 	}
 }
 
+func TestGetSandboxRecordsIdentityAttributesAcrossAllPaths(t *testing.T) {
+	const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandbox"
+	assertIdentity := func(t *testing.T, spans *observabilitytest.Recorder, wantNamespace, wantName, wantUID string) {
+		t.Helper()
+		recorded := spans.Named(spanName)
+		require.NotEmpty(t, recorded)
+		span := recorded[len(recorded)-1]
+		ns, ok := observabilitytest.Attribute(span, "fast_sandbox.namespace")
+		require.True(t, ok, "missing fast_sandbox.namespace")
+		require.Equal(t, wantNamespace, ns)
+		name, ok := observabilitytest.Attribute(span, "fast_sandbox.sandbox_name")
+		require.True(t, ok, "missing fast_sandbox.sandbox_name")
+		require.Equal(t, wantName, name)
+		uid, ok := observabilitytest.Attribute(span, "fast_sandbox.sandbox_uid")
+		if wantUID == "" {
+			require.False(t, ok, "unexpected fast_sandbox.sandbox_uid")
+		} else {
+			require.True(t, ok, "missing fast_sandbox.sandbox_uid")
+			require.Equal(t, wantUID, uid)
+		}
+	}
+
+	t.Run("not-found-with-expected-uid", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Name: "missing-sb"},
+				ExpectedUid:    "uid-expected",
+			},
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		assertIdentity(t, spans, server.defaultNamespace(), "missing-sb", "uid-expected")
+	})
+
+	t.Run("paused-early-return", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-paused"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-paused"}, &current))
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+		fastlet.inspectCalls = 0
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-paused", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		require.Zero(t, fastlet.inspectCalls)
+		assertIdentity(t, spans, "default", "sandbox-paused", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("unassigned-early-return", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-unassigned"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-unassigned"}, &current))
+		delete(current.Annotations, assignment.AnnotationAssignment)
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+		fastlet.inspectCalls = 0
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-unassigned", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		require.Zero(t, fastlet.inspectCalls)
+		assertIdentity(t, spans, "default", "sandbox-unassigned", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("generation-floor-error", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-gen"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+			Sandbox:            expectedReference("sandbox-gen", "default"),
+			ExpectedGeneration: created.Generation + 10,
+		})
+		rpc.End()
+		require.Equal(t, codes.Aborted, status.Code(err))
+		assertIdentity(t, spans, "default", "sandbox-gen", created.Sandbox.Identity.Uid)
+	})
+
+	t.Run("assigned-running", func(t *testing.T) {
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-running"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{Sandbox: expectedReference("sandbox-running", "default")})
+		rpc.End()
+		require.NoError(t, err)
+		assertIdentity(t, spans, "default", "sandbox-running", created.Sandbox.Identity.Uid)
+	})
+}
+
+func TestResolveEndpointAndDiagnosticsRecordIdentityAttributes(t *testing.T) {
+	t.Run("resolve-endpoint-not-found", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/ResolveEndpoint"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.ResolveEndpoint(ctx, &fastpathv2.ResolveEndpointRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Name: "missing-ep"},
+				ExpectedUid:    "uid-missing",
+			},
+			Target: &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, server.defaultNamespace(), ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "missing-ep", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, "uid-missing", uid)
+	})
+
+	t.Run("resolve-endpoint-resolved-records-uid-and-port", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/ResolveEndpoint"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		_, privateKey, err := ed25519.GenerateKey(nil)
+		require.NoError(t, err)
+		issuer, err := routeauth.NewIssuer(privateKey, time.Minute, time.Now)
+		require.NoError(t, err)
+		server.CredentialIssuer = issuer
+		server.SandboxProxyBaseURL = "https://proxy.example.test"
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-ep"))
+		require.NoError(t, err)
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err = server.ResolveEndpoint(ctx, &fastpathv2.ResolveEndpointRequest{
+			Sandbox: expectedReference("sandbox-ep", "default"),
+			Target:  &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},
+		})
+		rpc.End()
+		require.NoError(t, err)
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, "default", ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "sandbox-ep", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, created.Sandbox.Identity.Uid, uid)
+		port, ok := observabilitytest.IntAttribute(recorded[0], "fast_sandbox.target_port")
+		require.True(t, ok)
+		require.Equal(t, int64(8080), port)
+	})
+
+	t.Run("diagnostics-not-found", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandboxDiagnostics"
+		spans := observabilitytest.Install(t)
+		server, _, _, _ := newV2Server(t)
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		_, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{
+			SandboxName: "missing-diag",
+		})
+		rpc.End()
+		require.Equal(t, codes.NotFound, status.Code(err))
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, server.defaultNamespace(), ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "missing-diag", name)
+		_, ok = observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.False(t, ok)
+	})
+
+	t.Run("diagnostics-unassigned-early-return", func(t *testing.T) {
+		const spanName = "grpc.server /fastpath.v2.FastPathService/GetSandboxDiagnostics"
+		spans := observabilitytest.Install(t)
+		server, k8sClient, _, _ := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-diag"))
+		require.NoError(t, err)
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-diag"}, &current))
+		delete(current.Annotations, assignment.AnnotationAssignment)
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+
+		ctx, rpc := observability.Start(t.Context(), spanName)
+		resp, err := server.GetSandboxDiagnostics(ctx, &fastpathv2.SandboxDiagnosticsRequest{
+			Namespace:   "default",
+			SandboxName: "sandbox-diag",
+		})
+		rpc.End()
+		require.NoError(t, err)
+		require.Equal(t, "unassigned", resp.AssignmentState)
+		recorded := spans.Named(spanName)
+		require.Len(t, recorded, 1)
+		ns, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.namespace")
+		require.True(t, ok)
+		require.Equal(t, "default", ns)
+		name, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_name")
+		require.True(t, ok)
+		require.Equal(t, "sandbox-diag", name)
+		uid, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.sandbox_uid")
+		require.True(t, ok)
+		require.Equal(t, created.Sandbox.Identity.Uid, uid)
+	})
+}
+
 func (*fastpathRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
 	return nil
 }
@@ -1555,6 +1899,7 @@ func newAffinityTestServer(t *testing.T, objects ...client.Object) (*Server, *co
 	allObjects := append([]client.Object{pool}, objects...)
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotTemplateNameIndex, reconciler.SnapshotTemplateNameIndexValues).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
 		WithObjects(allObjects...).
 		Build()
@@ -1660,6 +2005,354 @@ func TestCreateSandboxPublishingSnapshotUsesHardAffinityAndLocalOnly(t *testing.
 	require.Equal(t, assignment.PlacementAffinityModeRequired, pinned.Mode)
 	require.Equal(t, "fastlet-b", pinned.FastletName)
 	require.Equal(t, "pod-b", pinned.FastletPodUID)
+}
+
+func TestCreateSandboxNativePublishingSnapshotUsesHardAffinityByTemplateName(t *testing.T) {
+	// Native snapshots are consumed by template name (CreateSandbox with
+	// image=<TemplateName>), not by a manifestRef digest identity.
+	nativeSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-nat-pub", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "nat-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/publish/abcd1234abcd1234/manifest.json",
+			ArtifactDigest:  strings.Repeat("4", 64),
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, nativeSnap)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	req := createRequest("sb-native-pub")
+	req.Image = "nat-tpl"
+	resp, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "native Publishing snapshot must pin the create to its producing fastlet")
+	require.Len(t, fastlet.createRequests, 1)
+	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly, "hard-affinity native create must set LocalOnly=true")
+	fastlet.mu.Unlock()
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-native-pub"}, &persisted))
+	pinned, err := assignment.PlacementAffinityFromAnnotation(&persisted)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	require.Equal(t, assignment.PlacementAffinityModeRequired, pinned.Mode)
+	require.Equal(t, "fastlet-b", pinned.FastletName)
+
+	// Once the snapshot Succeeds, the template name soft-affinities to the
+	// producing fastlet without LocalOnly and falls back when it is full.
+	succeeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-nat-done", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "nat-done"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/beef5678beef5678/manifest.json",
+			ArtifactDigest: strings.Repeat("5", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), succeeded))
+	server2, k8sClient2, registry2, fastlet2 := newAffinityTestServer(t, nativeSnap, succeeded)
+	require.NoError(t, k8sClient2.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry2, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry2, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	req2 := createRequest("sb-native-done")
+	req2.Image = "nat-done"
+	_, err = server2.CreateSandbox(t.Context(), req2)
+	require.NoError(t, err)
+	fastlet2.mu.Lock()
+	require.Equal(t, []string{"10.0.0.1"}, fastlet2.createIPs, "Succeeded native snapshot must soft-affinity to its producing fastlet")
+	require.False(t, fastlet2.createRequests[0].Sandbox.LocalOnly)
+	fastlet2.mu.Unlock()
+
+	// An unknown template name carries no snapshot affinity and schedules freely.
+	req3 := createRequest("sb-native-unknown")
+	req3.Image = "unrelated-template"
+	_, err = server2.CreateSandbox(t.Context(), req3)
+	require.NoError(t, err)
+	fastlet2.mu.Lock()
+	require.Len(t, fastlet2.createIPs, 2)
+	require.False(t, fastlet2.createRequests[1].Sandbox.LocalOnly)
+	fastlet2.mu.Unlock()
+}
+
+func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
+	// Native template names are mutable aliases: when a newer locally
+	// consumable Publishing snapshot reuses the template name of an older
+	// Succeeded snapshot, the create must pin to the NEW producer (Required)
+	// instead of soft-affiniting to the stale artifact's node.
+	oldSucceeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-old", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour))},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "alias-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/0000000000000000/manifest.json",
+			ArtifactDigest: strings.Repeat("6", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	newPublishing := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-new", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now())},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/alias-tpl:v1"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/publish/ffffffffffffffff/manifest.json",
+			ArtifactDigest:  strings.Repeat("7", 64),
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, oldSucceeded, newPublishing)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	// Path-qualified template names are part of the native grammar and
+	// resolve through the same affinity lookup.
+	req := createRequest("sb-alias-new")
+	req.Image = "team/alias-tpl:v1"
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "the newer publishing alias must win over the older succeeded snapshot")
+	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly)
+	fastlet.mu.Unlock()
+
+	// Native template-name affinity is Firecracker-only: the same string as
+	// a container image on a container pool must not inherit the snapshot's
+	// producer pin.
+	containerAffinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeContainer)
+	require.Equal(t, placement.AffinityNone, containerAffinity.Mode, "non-Firecracker pools must not resolve native template-name affinity")
+
+	// The authoritative APIServer fallback (used when another FastPath
+	// replica's informer has not synced the Publishing status yet) resolves
+	// the native publishing snapshot by template name while it is the
+	// current alias (newer than any succeeded sibling).
+	fallbackSnapshot, fallbackAffinity, fallbackOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeFirecracker)
+	require.True(t, fallbackOK, "the authoritative fallback must find the publishing native snapshot")
+	require.Equal(t, "snap-alias-new", fallbackSnapshot.Name)
+	require.Equal(t, placement.AffinityRequired, fallbackAffinity.Mode)
+	require.Equal(t, "fastlet-b", fallbackAffinity.FastletName)
+
+	// Non-Firecracker pools must not match native snapshots via the 404 fallback.
+	nonFCFallback, _, nonFCOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeContainer)
+	require.False(t, nonFCOK, "non-Firecracker pools must not rescue native template snapshots")
+	require.Nil(t, nonFCFallback)
+
+	// Once the newer alias also reaches Succeeded, soft affinity must target
+	// the NEWEST artifact's producer (not the first matching object), so a
+	// create issued after a republication boots the republished rootfs.
+	newerSucceeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-new-done", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now())},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/alias-tpl:v1"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/ffffffffffffffff/manifest.json",
+			ArtifactDigest: strings.Repeat("7", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), newerSucceeded))
+	require.NoError(t, k8sClient.Status().Update(t.Context(), newerSucceeded))
+	sel := selectSnapshotAffinityResult(
+		[]apiv1alpha2.SandboxSnapshot{*oldSucceeded, *newerSucceeded}, "team/alias-tpl:v1", true)
+	require.True(t, sel.hasSucceeded)
+	require.Equal(t, placement.AffinityPreferred, sel.affinity.Mode)
+	require.Equal(t, "fastlet-b", sel.affinity.FastletName, "the newest succeeded alias must provide the soft affinity")
+	require.Empty(t, sel.staleNames)
+
+	// With the newer alias Succeeded, the publishing snapshot is superseded:
+	// the fallback correctly stands down (the S3 index is already written).
+	rescued, _, stillOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeFirecracker)
+	require.False(t, stillOK, "a superseded publishing snapshot must not be rescued")
+	require.Nil(t, rescued)
+
+	// The fallback gate accepts native template names on Firecracker pools
+	// alongside oci:// refs, but only for pre-side-effects not-found pulls:
+	// an unknown outcome (e.g. a reset after the first Fastlet booted the VM)
+	// must never trigger a reroute that could double-execute the Sandbox.
+	nativeNotFound := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "native artifact set not found in the store"},
+	}
+	accepted := &acceptedCreate{
+		sandbox:     &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}},
+		poolRuntime: apiv1alpha2.RuntimeFirecracker,
+	}
+	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false))
+	require.False(t, shouldTryManifest404Fallback(accepted, nil, false), "unknown outcomes must not trigger the native fallback")
+	unknownOutcome := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionUnknown,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "connection reset after boot"},
+	}
+	require.False(t, shouldTryManifest404Fallback(accepted, unknownOutcome, false))
+	containerAccepted := &acceptedCreate{
+		sandbox:     &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}},
+		poolRuntime: apiv1alpha2.RuntimeContainer,
+	}
+	require.False(t, shouldTryManifest404Fallback(containerAccepted, nativeNotFound, false), "non-Firecracker pools must not fall back on native template names")
+	accepted.sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("8", 64)
+	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false), "the fence is provider-agnostic: an oci ref with a pre-side-effects not-found pull also falls back")
+	containerAccepted.sandbox.Spec.Image = accepted.sandbox.Spec.Image
+	require.True(t, shouldTryManifest404Fallback(containerAccepted, nativeNotFound, false), "oci digest fallback remains available across runtimes")
+}
+
+func TestNativeTemplateRepublicationHotMapAndRecencyTieBreakers(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unseen-republishing-hot-map-survives-older-succeeded-in-routecache", func(t *testing.T) {
+		oldSucceeded := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-s1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0)},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "repub-tpl"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef:    "s3://bucket/publish/1111111111111111/manifest.json",
+				ArtifactDigest: strings.Repeat("1", 64),
+				Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-old", FastletPodUID: "pod-old"},
+			},
+		}
+		server, k8sClient, _, _ := newAffinityTestServer(t, oldSucceeded)
+
+		// S2 is recorded in recentSnapshots before RouteCache's informer syncs it.
+		newPublishing := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-s2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0.Add(time.Minute))},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "repub-tpl"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/2222222222222222/manifest.json",
+				ArtifactDigest:  strings.Repeat("2", 64),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-new", FastletPodUID: "pod-new"},
+			},
+		}
+		server.recordPublishingSnapshot(newPublishing)
+
+		// First lookup: RouteCache only has S1 (Succeeded); S2 must not be evicted and must win.
+		aff, src := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityRequired, aff.Mode)
+		require.Equal(t, "fastlet-new", aff.FastletName)
+		require.Equal(t, "snap-s2", src)
+
+		// Second lookup confirms S2 was retained in recentSnapshots, not deleted on the first hit.
+		aff2, src2 := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityRequired, aff2.Mode)
+		require.Equal(t, "snap-s2", src2)
+
+		// Once S2 reaches Succeeded in RouteCache, recentSnapshots is evicted and RouteCache's soft affinity wins.
+		s2Done := newPublishing.DeepCopy()
+		s2Done.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+		require.NoError(t, k8sClient.Create(t.Context(), s2Done))
+		require.NoError(t, k8sClient.Status().Update(t.Context(), s2Done))
+
+		aff3, src3 := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityPreferred, aff3.Mode)
+		require.Equal(t, "fastlet-new", aff3.FastletName)
+		require.Empty(t, src3)
+		_, _, stillHot := server.lookupRecentPublishingSnapshot("default", "repub-tpl", nil, nil)
+		require.False(t, stillHot, "settled S2 must be evicted from recentSnapshots")
+	})
+
+	t.Run("same-second-republication-and-multiple-publishing-use-immutable-tie-breakers", func(t *testing.T) {
+		// Unrelated label/annotation updates bump ResourceVersion on an older
+		// Succeeded snapshot; recency must ignore mutable ResourceVersion and
+		// use immutable fields (CreationTimestamp, StartedAt/CompletedAt, Name).
+		sameSecSucceeded := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "9999"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef: "s3://bucket/publish/1111/manifest.json",
+				StartedAt:   &metav1.Time{Time: t0},
+				CompletedAt: &metav1.Time{Time: t0},
+				Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-1", FastletPodUID: "pod-1"},
+			},
+		}
+		sameSecPubOlder := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "12"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/2222/manifest.json",
+				StartedAt:       &metav1.Time{Time: t0},
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-2", FastletPodUID: "pod-2"},
+			},
+		}
+		sameSecPubNewer := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-3", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "15"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/3333/manifest.json",
+				StartedAt:       &metav1.Time{Time: t0.Add(time.Second)},
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-3", FastletPodUID: "pod-3"},
+			},
+		}
+
+		// Regardless of slice order or high ResourceVersion on the older Succeeded
+		// object, the newest Publishing snapshot wins.
+		sel := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{sameSecPubOlder, sameSecSucceeded, sameSecPubNewer}, "same-sec", true)
+		require.False(t, sel.hasSucceeded)
+		require.Equal(t, placement.AffinityRequired, sel.affinity.Mode)
+		require.Equal(t, "fastlet-3", sel.affinity.FastletName)
+		require.Equal(t, "snap-3", sel.sourceSnapshotName)
+
+		// Among multiple Succeeded snapshots in the same second, a high
+		// ResourceVersion from an unrelated metadata edit on snap-1 must NOT
+		// beat the newer snap-2.
+		sameSecSucceededNewer := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "12"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef: "s3://bucket/publish/2222/manifest.json",
+				StartedAt:   &metav1.Time{Time: t0},
+				CompletedAt: &metav1.Time{Time: t0.Add(time.Second)},
+				Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-2", FastletPodUID: "pod-2"},
+			},
+		}
+		selSucc := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{sameSecSucceeded, sameSecSucceededNewer}, "same-sec", true)
+		require.True(t, selSucc.hasSucceeded)
+		require.Equal(t, placement.AffinityPreferred, selSucc.affinity.Mode)
+		require.Equal(t, "fastlet-2", selSucc.affinity.FastletName)
+
+		// When a Succeeded snapshot started strictly after a same-second
+		// Publishing snapshot, Succeeded supersedes Publishing.
+		laterStartedSucc := sameSecSucceeded
+		laterStartedSucc.Status.StartedAt = &metav1.Time{Time: t0.Add(2 * time.Second)}
+		selSuccNewer := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{laterStartedSucc, sameSecPubNewer}, "same-sec", true)
+		require.True(t, selSuccNewer.hasSucceeded)
+		require.Equal(t, placement.AffinityPreferred, selSuccNewer.affinity.Mode)
+		require.Equal(t, "fastlet-1", selSuccNewer.affinity.FastletName)
+	})
+
+	t.Run("404-fallback-ignores-oci-snapshot-sharing-template-name", func(t *testing.T) {
+		ociSharingName := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-oci-same-name", Namespace: "default", CreationTimestamp: metav1.NewTime(t0)},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "shared-name"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("a", 64),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+			},
+		}
+		server, _, _, _ := newAffinityTestServer(t, ociSharingName)
+		matched, _, ok := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "shared-name", apiv1alpha2.RuntimeFirecracker)
+		require.False(t, ok, "an OCI snapshot carrying spec.templateName must never match native 404 fallback")
+		require.Nil(t, matched)
+	})
 }
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {
@@ -1928,7 +2621,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 		},
 	}
 	server.recordPublishingSnapshot(snap)
-	got, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	got, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, got.Mode)
 	require.Equal(t, "fastlet-a", got.FastletName)
 
@@ -1938,7 +2631,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	failed.Status.LocalConsumable = false
 	require.NoError(t, k8sClient.Create(t.Context(), failed))
 	require.NoError(t, k8sClient.Status().Update(t.Context(), failed))
-	got, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	got, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, got.Mode)
 
 	// Re-record under a fresh digest and verify TTL expiration.
@@ -1949,10 +2642,10 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	snap2.Status.ManifestRef = manifestRef2
 	snap2.Status.ArtifactDigest = digest2
 	server.recordPublishingSnapshot(snap2)
-	got2, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	got2, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, got2.Mode)
 	now = now.Add(31 * time.Second)
-	got2, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	got2, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, got2.Mode)
 }
 
@@ -1982,7 +2675,7 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 	req.Image = manifestRef
 	specHash, err := CreateSpecHash(req)
 	require.NoError(t, err)
-	preExisting := sandboxFromCreateRequest(req, nil, nil, specHash)
+	preExisting := sandboxFromCreateRequest(req, nil, nil, nil, nil, specHash)
 	require.NoError(t, assignment.SetAssignmentAnnotation(preExisting, assignment.AssignmentEnvelope{
 		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
 		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial",
@@ -2030,7 +2723,7 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 	reqFull.Image = manifestRef
 	specHashFull, err := CreateSpecHash(reqFull)
 	require.NoError(t, err)
-	preExistingFull := sandboxFromCreateRequest(reqFull, nil, nil, specHashFull)
+	preExistingFull := sandboxFromCreateRequest(reqFull, nil, nil, nil, nil, specHashFull)
 	require.NoError(t, assignment.SetAssignmentAnnotation(preExistingFull, assignment.AssignmentEnvelope{
 		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
 		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial-full",
@@ -2159,4 +2852,794 @@ func TestCreateSandboxCrossReplicaManifest404FallsBackToPublishingFastlet(t *tes
 	require.Equal(t, "10.0.0.2", fastlet.createIPs[2])
 	require.True(t, fastlet.createRequests[2].Sandbox.LocalOnly)
 	fastlet.mu.Unlock()
+}
+
+func TestCreateSandboxPrunesRollingNodeCandidatesAndFailsFastWhenAllRolling(t *testing.T) {
+	registerOnNode := func(t *testing.T, registry *placement.InMemoryRegistry, pool *apiv1alpha2.SandboxPool, name, podUID, ip, nodeName string, used int) {
+		t.Helper()
+		id := placement.NewFastletID(pool.Namespace, name)
+		cpuCap := resource.MustParse("8")
+		memCap := resource.MustParse("8Gi")
+		cpuUsed := resource.MustParse(fmt.Sprintf("%d", used))
+		memUsed := resource.MustParse(fmt.Sprintf("%dMi", used*512))
+		registry.UpsertPod(placement.FastletInfo{
+			ID:                  id,
+			Namespace:           pool.Namespace,
+			PoolName:            pool.Name,
+			PoolUID:             string(pool.UID),
+			PodName:             name,
+			PodUID:              podUID,
+			PodIP:               ip,
+			NodeName:            nodeName,
+			PodReady:            true,
+			RuntimeName:         pool.Spec.Runtime,
+			RuntimeProfileHash:  "runtime-hash",
+			ResourceProfileHash: pool.Spec.SandboxResources.Hash(),
+			InfraRevision:       "infra-hash",
+			ResourceCapacity:    placement.ResourceDemand{CPU: cpuCap, Memory: memCap},
+		})
+		require.NoError(t, registry.ApplyHeartbeat(id, podUID, &fastletapi.HeartbeatResponse{
+			FastletStatus: fastletapi.FastletStatus{
+				FastletPodUID:       podUID,
+				RuntimeReady:        true,
+				InfraReady:          true,
+				RuntimeProfileHash:  "runtime-hash",
+				ResourceProfileHash: pool.Spec.SandboxResources.Hash(),
+				InfraRevision:       "infra-hash",
+				Admission: fastletapi.AdmissionStatus{
+					Capacity: 8,
+					Used:     used,
+					Resources: &fastletapi.ResourceAdmissionStatus{
+						Version:   "v2",
+						Epoch:     "epoch-1",
+						Revision:  1,
+						State:     fastletapi.AdmissionStateOpen,
+						Capacity:  fastletapi.SandboxResourceVector{CPU: cpuCap.String(), Memory: memCap.String()},
+						Committed: fastletapi.SandboxResourceVector{CPU: cpuUsed.String(), Memory: memUsed.String()},
+					},
+				},
+			},
+			Sequence: 1,
+		}, time.Now()))
+	}
+
+	nodeUnavailableErr := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure: &fastletapi.FastletError{
+			Code:      fastletapi.ErrorRuntimeUnavailable,
+			Reason:    fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+			Message:   "node runtime is draining (/run/fast-sandbox/firecracker/draining)",
+			Retryable: true,
+		},
+	}
+
+	t.Run("skips_sibling_on_rolling_node_and_fails_over_to_healthy_node", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newAffinityTestServer(t)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+		// Place two lightly loaded Fastlets on rolling node-a and one busier Fastlet on healthy node-b
+		// so initial TopK ranks both node-a Fastlets ahead of node-b.
+		registerOnNode(t, registry, &pool, "fastlet-a1", "pod-a1", "10.0.0.1", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-a2", "pod-a2", "10.0.0.2", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-b1", "pod-b1", "10.0.0.3", "node-b", 4)
+
+		fastlet.createFailures = map[string]error{
+			"10.0.0.1": nodeUnavailableErr,
+			"10.0.0.2": nodeUnavailableErr,
+		}
+
+		resp, err := server.CreateSandbox(t.Context(), createRequest("sb-rollout-failover"))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.createIPs, 2, "must skip sibling Fastlet on rolling node-a after first rejection")
+		require.Contains(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs[0])
+		require.Equal(t, "10.0.0.3", fastlet.createIPs[1])
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("fails_fast_with_resource_exhausted_when_all_nodes_rolling", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newAffinityTestServer(t)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+		registerOnNode(t, registry, &pool, "fastlet-a1", "pod-a1", "10.0.0.1", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-a2", "pod-a2", "10.0.0.2", "node-a", 0)
+
+		fastlet.createFailures = map[string]error{
+			"10.0.0.1": nodeUnavailableErr,
+			"10.0.0.2": nodeUnavailableErr,
+		}
+
+		req := createRequest("sb-all-rolling")
+		_, err := server.CreateSandbox(t.Context(), req)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.createIPs, 1, "must prune remaining candidates on node-a and fail fast")
+		fastlet.mu.Unlock()
+
+		var persisted apiv1alpha2.Sandbox
+		getErr := k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req.RequestId}, &persisted)
+		require.True(t, apierrors.IsNotFound(getErr) || persisted.DeletionTimestamp != nil, "rejected Sandbox CR must be rolled back")
+	})
+}
+
+func testProtoVolume(claimName string, readOnly bool) *fastpathv2.SandboxVolume {
+	return &fastpathv2.SandboxVolume{
+		Name:      "vol-" + claimName,
+		ClaimName: claimName,
+		SizeBytes: apiv1alpha2.MinSandboxVolumeSize,
+		ReadOnly:  readOnly,
+		CacheMode: fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE,
+		Mounts:    []*fastpathv2.SandboxVolumeMount{{MountPath: "/mnt/" + claimName}},
+	}
+}
+
+func TestCreateSandboxVolumeValidation(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+
+	invalid := &fastpathv2.SandboxVolume{
+		Name:      "workspace",
+		ClaimName: "ws-1",
+		SizeBytes: 1024, // below 64 MiB minimum
+		Mounts:    []*fastpathv2.SandboxVolumeMount{{MountPath: "/mnt/workspace"}},
+	}
+	req := createRequest("sb-invalid-vol")
+	req.Volumes = []*fastpathv2.SandboxVolume{invalid}
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	var list apiv1alpha2.SandboxList
+	require.NoError(t, k8sClient.List(t.Context(), &list))
+	require.Empty(t, list.Items)
+	fastlet.mu.Lock()
+	require.Empty(t, fastlet.createRequests)
+	fastlet.mu.Unlock()
+}
+
+func TestCreateSandboxVolumeAdmissionDeleteWaitAndReconcilerRelease(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	server.VolumeClaimTracker.ReleaseWaitTimeout = 2 * time.Second
+
+	// 1. Create first RWO sandbox; verify Volumes persisted on CR, sent to Fastlet, and returned in SandboxInfo.
+	req1 := createRequest("sb-vol-1")
+	req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-1", false)}
+	resp1, err := server.CreateSandbox(t.Context(), req1)
+	require.NoError(t, err)
+	require.Len(t, resp1.Sandbox.Volumes, 1)
+	require.Equal(t, "ws-1", resp1.Sandbox.Volumes[0].ClaimName)
+
+	var persisted1 apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-vol-1"}, &persisted1))
+	require.Len(t, persisted1.Spec.Volumes, 1)
+	require.Equal(t, "ws-1", persisted1.Spec.Volumes[0].ClaimName)
+
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 1)
+	require.Len(t, fastlet.createRequests[0].Sandbox.Volumes, 1)
+	require.Equal(t, "ws-1", fastlet.createRequests[0].Sandbox.Volumes[0].ClaimName)
+	fastlet.mu.Unlock()
+
+	// 2. Conflicting RWO and ROX creates fail fast before CR persistence or Fastlet call.
+	reqConflictRWO := createRequest("sb-vol-conflict-rwo")
+	reqConflictRWO.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-1", false)}
+	_, err = server.CreateSandbox(t.Context(), reqConflictRWO)
+	requireVolumeInUseError(t, err, "ws-1")
+
+	reqConflictROX := createRequest("sb-vol-conflict-rox")
+	reqConflictROX.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-1", true)}
+	_, err = server.CreateSandbox(t.Context(), reqConflictROX)
+	requireVolumeInUseError(t, err, "ws-1")
+
+	var list apiv1alpha2.SandboxList
+	require.NoError(t, k8sClient.List(t.Context(), &list))
+	require.Len(t, list.Items, 1, "conflicting creates must not persist Sandbox CRs")
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 1)
+	fastlet.mu.Unlock()
+
+	// 3. Idempotent retry of sb-vol-1 succeeds re-entrantly; conflicting same-name intent returns AlreadyExists without releasing ws-1.
+	replayResp, err := server.CreateSandbox(t.Context(), req1)
+	require.NoError(t, err)
+	require.Equal(t, resp1.Sandbox.Identity.Uid, replayResp.Sandbox.Identity.Uid)
+
+	conflictingSameName := createRequest("sb-vol-1")
+	conflictingSameName.Image = "ubuntu:latest"
+	conflictingSameName.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-1", false)}
+	_, err = server.CreateSandbox(t.Context(), conflictingSameName)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// ws-1 must still be held by sb-vol-1.
+	_, err = server.CreateSandbox(t.Context(), reqConflictRWO)
+	requireVolumeInUseError(t, err, "ws-1")
+
+	// 4. DeleteSandbox returns immediately (non-blocking) and transitions claim to Releasing.
+	_, err = server.DeleteSandbox(t.Context(), &fastpathv2.DeleteRequest{
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sb-vol-1"},
+		},
+	})
+	require.NoError(t, err)
+
+	// 5. Immediate CreateSandbox on the same claimName waits until finalizer removal releases the Releasing channel.
+	rec := &reconciler.SandboxReconciler{
+		Client:                    k8sClient,
+		Orchestrator:              server.Orchestrator,
+		OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+	}
+	create2Done := make(chan struct {
+		resp *fastpathv2.CreateSandboxResponse
+		err  error
+	}, 1)
+	go func() {
+		req2 := createRequest("sb-vol-2")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-1", false)}
+		r, e := server.CreateSandbox(t.Context(), req2)
+		create2Done <- struct {
+			resp *fastpathv2.CreateSandboxResponse
+			err  error
+		}{resp: r, err: e}
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-vol-1"}})
+	require.NoError(t, err)
+
+	select {
+	case res := <-create2Done:
+		require.NoError(t, res.err)
+		require.Equal(t, "sb-vol-2", res.resp.Sandbox.Identity.Name)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CreateSandbox to wake after finalizer removal")
+	}
+}
+
+func TestCreateSandboxVolumeRollbackOnCRCreateAndFastletFailures(t *testing.T) {
+	t.Run("CR create failure immediately releases pending reservation", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		k8sClient.mu.Lock()
+		k8sClient.createError = errors.New("etcd unavailable")
+		k8sClient.mu.Unlock()
+
+		req1 := createRequest("sb-cr-fail")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-cr", false)}
+		_, err := server.CreateSandbox(t.Context(), req1)
+		require.Error(t, err)
+
+		k8sClient.mu.Lock()
+		k8sClient.createError = nil
+		k8sClient.mu.Unlock()
+
+		// Claim must be immediately free with no Releasing wait.
+		req2 := createRequest("sb-cr-ok")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-cr", false)}
+		_, err = server.CreateSandbox(t.Context(), req2)
+		require.NoError(t, err)
+	})
+
+	t.Run("transient Fastlet Unavailable retains Active claim reservation", func(t *testing.T) {
+		server, _, _, fastlet := newV2Server(t)
+		fastlet.createFailure = errors.New("connection reset by peer")
+
+		req1 := createRequest("sb-fl-unavailable")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-retain", false)}
+		_, err := server.CreateSandbox(t.Context(), req1)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+
+		// Because the Sandbox CR remains persisted for Controller recovery, the claim must remain Active.
+		fastlet.createFailure = nil
+		req2 := createRequest("sb-fl-conflict")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-retain", false)}
+		_, err = server.CreateSandbox(t.Context(), req2)
+		requireVolumeInUseError(t, err, "ws-retain")
+	})
+
+	t.Run("definitive Fastlet VolumeInUse fails without candidate retries and transitions to Releasing", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newV2Server(t)
+		second := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
+		registry.candidates = append(registry.candidates, second)
+		registry.fastlets[second.ID] = second
+
+		fastlet.createFailure = &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			Failure: &fastletapi.FastletError{
+				Code:    fastletapi.ErrorVolumeInUse,
+				Message: "data-plane lock held",
+			},
+		}
+
+		req1 := createRequest("sb-fl-vol-in-use")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-dp", false)}
+		_, err := server.CreateSandbox(t.Context(), req1)
+		requireVolumeInUseError(t, err, "")
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.createRequests, 1, "VolumeInUse must not retry other Fastlet candidates")
+		fastlet.mu.Unlock()
+
+		// CR was marked for deletion with CleanupFinalizer; once finalizer is removed, a new create succeeds.
+		var deleting apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-fl-vol-in-use"}, &deleting))
+		require.NotNil(t, deleting.DeletionTimestamp)
+
+		fastlet.createFailure = nil
+		rec := &reconciler.SandboxReconciler{
+			Client:                    k8sClient,
+			Orchestrator:              server.Orchestrator,
+			OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+		}
+		_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-fl-vol-in-use"}})
+		require.NoError(t, err)
+
+		req2 := createRequest("sb-fl-vol-retry")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-dp", false)}
+		_, err = server.CreateSandbox(t.Context(), req2)
+		require.NoError(t, err)
+	})
+
+	t.Run("FailedNeedsCleanup volume errors roll back CR and release claims", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			fastletCode    fastletapi.FastletErrorCode
+			expectedCode   codes.Code
+			expectedReason string
+		}{
+			{
+				name:           "VolumeNotFound",
+				fastletCode:    fastletapi.ErrorVolumeNotFound,
+				expectedCode:   codes.NotFound,
+				expectedReason: fastpathv2.ReasonVolumeNotFound,
+			},
+			{
+				name:           "VolumeCapacityMismatch",
+				fastletCode:    fastletapi.ErrorVolumeCapacityMismatch,
+				expectedCode:   codes.InvalidArgument,
+				expectedReason: fastpathv2.ReasonVolumeCapacityMismatch,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server, k8sClient, _, fastlet := newV2Server(t)
+				fastlet.createFailure = &fastletapi.CreateCallError{
+					Disposition: fastletapi.CreateDispositionFailedNeedsCleanup,
+					Failure: &fastletapi.FastletError{
+						Code:    tc.fastletCode,
+						Message: "volume attach failed on second drive",
+					},
+				}
+
+				req1 := createRequest("sb-cleanup-" + strings.ToLower(tc.name))
+				req1.Volumes = []*fastpathv2.SandboxVolume{
+					testProtoVolume("ws-good", false),
+					testProtoVolume("ws-bad", false),
+				}
+				_, err := server.CreateSandbox(t.Context(), req1)
+				requireVolumeStatusError(t, err, tc.expectedCode, tc.expectedReason, "")
+
+				var deleting apiv1alpha2.Sandbox
+				require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req1.RequestId}, &deleting))
+				require.NotNil(t, deleting.DeletionTimestamp, "FailedNeedsCleanup volume error must mark newly created CR for deletion")
+
+				fastlet.createFailure = nil
+				rec := &reconciler.SandboxReconciler{
+					Client:                    k8sClient,
+					Orchestrator:              server.Orchestrator,
+					OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+				}
+				_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: req1.RequestId}})
+				require.NoError(t, err)
+
+				req2 := createRequest("sb-after-cleanup-" + strings.ToLower(tc.name))
+				req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-good", false)}
+				_, err = server.CreateSandbox(t.Context(), req2)
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("required affinity volume error with FailedNeedsCleanup rolls back CR and returns structured error", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newV2Server(t)
+		registry.candidates[0].Capabilities = []string{fastletapi.CapabilityRootfsBootCreate}
+		registry.fastlets[registry.candidates[0].ID] = registry.candidates[0]
+
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+		pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+		pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(resource.MustParse("1"), resource.MustParse("4Gi"), resource.MustParse("1"), resource.MustParse("1"), 128)
+		require.NoError(t, k8sClient.Update(t.Context(), &pool))
+
+		snap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "snap-pub-vol"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "catalog-key"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				Mode:            apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+				ManifestRef:     "s3://test/key/manifest.json",
+				ArtifactDigest:  fmt.Sprintf("%064x", 9),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+				ResourceLimits:  &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "1Gi"},
+			},
+		}
+		require.NoError(t, k8sClient.Create(t.Context(), snap))
+
+		fastlet.createFailure = &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionFailedNeedsCleanup,
+			Failure: &fastletapi.FastletError{
+				Code:    fastletapi.ErrorVolumeNotFound,
+				Message: "missing volume claim",
+			},
+		}
+
+		req := &fastpathv2.CreateRootfsSandboxRequest{
+			Create: createRequest("sb-req-aff-vol"),
+			Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-pub-vol"},
+		}
+		req.Create.Image = "catalog-key"
+		req.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-aff", false)}
+
+		_, err := server.CreateRootfsSandbox(t.Context(), req)
+		requireVolumeStatusError(t, err, codes.NotFound, fastpathv2.ReasonVolumeNotFound, "")
+
+		var deleting apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-req-aff-vol"}, &deleting))
+		require.NotNil(t, deleting.DeletionTimestamp)
+
+		fastlet.createFailure = nil
+		rec := &reconciler.SandboxReconciler{
+			Client:                    k8sClient,
+			Orchestrator:              server.Orchestrator,
+			OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+		}
+		_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-req-aff-vol"}})
+		require.NoError(t, err)
+
+		nextReq := createRequest("sb-after-aff")
+		nextReq.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-aff", false)}
+		_, err = server.CreateSandbox(t.Context(), nextReq)
+		require.NoError(t, err)
+	})
+}
+
+func TestCreateRootfsSandboxConflictingReplayPreservesLiveRWOClaim(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	registry.candidates[0].Capabilities = []string{fastletapi.CapabilityRootfsBootCreate}
+	registry.fastlets[registry.candidates[0].ID] = registry.candidates[0]
+
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(resource.MustParse("1"), resource.MustParse("4Gi"), resource.MustParse("1"), resource.MustParse("1"), 128)
+	require.NoError(t, k8sClient.Update(t.Context(), &pool))
+
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "snap-rootfs-vol"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "catalog-key"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			Mode:           apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+			ManifestRef:    "s3://test/key/manifest.json",
+			ArtifactDigest: fmt.Sprintf("%064x", 11),
+			ResourceLimits: &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "1Gi"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), snap))
+
+	reqLive := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("sb-live"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-rootfs-vol"},
+	}
+	reqLive.Create.Image = "catalog-key"
+	reqLive.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-live", false)}
+	liveResp, err := server.CreateRootfsSandbox(t.Context(), reqLive)
+	require.NoError(t, err)
+
+	// Valid idempotent replay succeeds without disrupting ws-live.
+	replayResp, err := server.CreateRootfsSandbox(t.Context(), reqLive)
+	require.NoError(t, err)
+	require.Equal(t, liveResp.Sandbox.Identity.Uid, replayResp.Sandbox.Identity.Uid)
+
+	// Conflicting replay with same RequestId/Source/Resources but different Volumes must fail with AlreadyExists
+	// and must NEVER evict or orphan ws-live from VolumeClaimTracker.
+	reqConflict := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("sb-live"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-rootfs-vol"},
+	}
+	reqConflict.Create.Image = "catalog-key"
+	reqConflict.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-other", false)}
+	_, err = server.CreateRootfsSandbox(t.Context(), reqConflict)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// A second RWO writer on ws-live MUST still be blocked with ReasonVolumeInUse.
+	reqSecondWriter := createRequest("sb-second-writer")
+	reqSecondWriter.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-live", false)}
+	_, err = server.CreateSandbox(t.Context(), reqSecondWriter)
+	requireVolumeInUseError(t, err, "ws-live")
+
+	// ws-other must remain free (pending token was canceled cleanly).
+	reqOther := createRequest("sb-other-ok")
+	reqOther.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-other", false)}
+	_, err = server.CreateSandbox(t.Context(), reqOther)
+	require.NoError(t, err)
+}
+
+func TestCreateSandboxAmbiguousCRCreateRetainsReservationUntilReconciled(t *testing.T) {
+	t.Run("committed CR with lost response and expired caller ctx promotes to Active", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		defer server.VolumeClaimTracker.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		k8sClient.mu.Lock()
+		k8sClient.createFn = func(createCtx context.Context, obj client.Object, opts ...client.CreateOption) error {
+			// Persist the CR as if apiserver committed it, then drop response and expire caller ctx.
+			if err := k8sClient.Client.Create(context.Background(), obj, opts...); err != nil {
+				return err
+			}
+			cancel()
+			return context.DeadlineExceeded
+		}
+		k8sClient.mu.Unlock()
+
+		// Wrap Get to respect caller ctx cancellation while letting detached background probe succeed.
+		origClient := k8sClient.Client
+		k8sClient.Client = &ctxAwareGetClient{Client: origClient}
+
+		req1 := createRequest("sb-ambig-committed")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-ambig", false)}
+		_, err := server.CreateSandbox(ctx, req1)
+		require.Error(t, err)
+
+		// Reset create hook; a second RWO writer MUST still be blocked with ReasonVolumeInUse.
+		k8sClient.mu.Lock()
+		k8sClient.createFn = nil
+		k8sClient.mu.Unlock()
+
+		req2 := createRequest("sb-ambig-conflict")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-ambig", false)}
+		_, err = server.CreateSandbox(t.Context(), req2)
+		requireVolumeInUseError(t, err, "ws-ambig")
+	})
+
+	t.Run("ambiguous write with temporary apiserver outage retains hold until NotFound is confirmed", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		server.VolumeClaimTracker.ambiguousPollInterval = 15 * time.Millisecond
+		defer server.VolumeClaimTracker.Close()
+
+		k8sClient.mu.Lock()
+		k8sClient.createFn = func(context.Context, client.Object, ...client.CreateOption) error {
+			// Do not persist CR; simulate network failure on both Create and Get.
+			k8sClient.mu.Lock()
+			k8sClient.getError = errors.New("apiserver temporarily unreachable")
+			k8sClient.mu.Unlock()
+			return errors.New("connection reset by peer")
+		}
+		k8sClient.mu.Unlock()
+
+		req1 := createRequest("sb-ambig-outage")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+		_, err := server.CreateSandbox(t.Context(), req1)
+		require.Error(t, err)
+
+		// While apiserver read-back is failing, the pending hold MUST stay in place.
+		k8sClient.mu.Lock()
+		k8sClient.createFn = nil
+		k8sClient.mu.Unlock()
+
+		// Use RouteCache (not affected by getError) for getPool; Reserve must fail fast with ReasonVolumeInUse.
+		reqConflict := createRequest("sb-outage-conflict")
+		reqConflict.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+		_, err = server.CreateSandbox(t.Context(), reqConflict)
+		requireVolumeInUseError(t, err, "ws-outage")
+
+		// Restore apiserver connectivity; background probe confirms NotFound and releases the hold.
+		k8sClient.mu.Lock()
+		k8sClient.getError = nil
+		k8sClient.mu.Unlock()
+
+		require.Eventually(t, func() bool {
+			reqRetry := createRequest("sb-outage-recovered")
+			reqRetry.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+			_, retryErr := server.CreateSandbox(t.Context(), reqRetry)
+			return retryErr == nil
+		}, 2*time.Second, 20*time.Millisecond)
+	})
+}
+
+type ctxAwareGetClient struct {
+	client.Client
+}
+
+func (c *ctxAwareGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestDeleteSandboxProactivelyDispatchesFastletRuntimeDelete(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(t.Context(), createRequest("sb-proactive-del"))
+	require.NoError(t, err)
+
+	var sandbox apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Client.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "sb-proactive-del"}, &sandbox))
+	sandbox.Finalizers = []string{"sandbox.fast.io/cleanup"}
+	// Simulate unprojected status in RouteCache to verify proactive dispatch
+	// still resolves the authoritative assignment annotation.
+	sandbox.Status.Placement = apiv1alpha2.PlacementStatus{}
+	require.NoError(t, k8sClient.Client.Status().Update(t.Context(), &sandbox))
+	require.NoError(t, k8sClient.Client.Update(t.Context(), &sandbox))
+
+	doneCh := make(chan error, 1)
+	server.proactiveDeleteDone = func(key types.NamespacedName, delErr error) {
+		if key.Name == "sb-proactive-del" {
+			doneCh <- delErr
+		}
+	}
+
+	_, err = server.DeleteSandbox(t.Context(), &fastpathv2.DeleteRequest{
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Name: "sb-proactive-del", Namespace: "default"},
+			ExpectedUid:    created.Sandbox.GetIdentity().GetUid(),
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case delErr := <-doneCh:
+		require.NoError(t, delErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proactive Fastlet runtime delete")
+	}
+
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.deleteReqs, 1)
+	require.Equal(t, created.Sandbox.GetIdentity().GetUid(), fastlet.deleteReqs[0].Identity.SandboxUID)
+	require.False(t, fastlet.deleteReqs[0].ReleasePaused)
+	require.Zero(t, fastlet.deleteReqs[0].WaitMillis)
+	fastlet.mu.Unlock()
+}
+
+func TestNativeTemplateHotSnapshotRevalidatedWhenOlderSucceededRemainsInRouteCache(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	older := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-old",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{TemplateName: "native-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: "s3://bucket/native-tpl/old.json",
+			Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-old", FastletPodUID: "uid-old"},
+		},
+	}
+	server, _, _, _ := newAffinityTestServer(t, older)
+	server.now = func() time.Time { return now }
+
+	// Record a newer durable Publishing snapshot in the hot map, then simulate TTL deletion
+	// so K8sClient returns NotFound while RouteCache still holds snap-old.
+	newer := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-ttl-gone",
+			Namespace:         "default",
+			UID:               "uid-snap-ttl-gone",
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Second)),
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{TemplateName: "native-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/native-tpl/new.json",
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-gone", FastletPodUID: "uid-gone"},
+		},
+	}
+	server.recordPublishingSnapshot(newer)
+
+	affinity, source, _, err := server.resolveSnapshotAffinity(t.Context(), "default", "native-tpl", apiv1alpha2.RuntimeFirecracker)
+	require.NoError(t, err)
+	require.NotEqual(t, placement.AffinityRequired, affinity.Mode, "TTL-deleted snapshot must not stay hard-pinned")
+	require.Empty(t, source)
+	_, _, stillHot := server.lookupRecentPublishingSnapshot("default", "native-tpl", nil, nil)
+	require.False(t, stillHot)
+}
+
+func TestValidateCreateRequestUsesServerClock(t *testing.T) {
+	server, _, _, _ := newV2Server(t)
+	fixedNow := time.Unix(1_700_000_000, 0).UTC()
+	server.now = func() time.Time { return fixedNow }
+
+	req := createRequest("clock-sb")
+	req.ExpiresAtUnixSeconds = fixedNow.Add(10 * time.Second).Unix()
+	require.NoError(t, server.validateCreateRequest(req))
+
+	req.ExpiresAtUnixSeconds = fixedNow.Unix()
+	require.Error(t, server.validateCreateRequest(req))
+}
+
+func TestLoadExistingCreateIntentHonorsPersistedRequiredAffinity(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	pinned := testCandidate("pinned", "pinned", "10.0.0.9")
+	other := testCandidate("other", "other", "10.0.0.2")
+	registry.candidates = []placement.FastletInfo{other, pinned}
+	registry.fastlets[pinned.ID] = pinned
+	registry.fastlets[other.ID] = other
+
+	req := createRequest("sb-pinned-replay")
+	specHash, err := CreateSpecHash(req)
+	require.NoError(t, err)
+	existing := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       req.RequestId,
+			Namespace:  "default",
+			UID:        "uid-pinned",
+			Finalizers: []string{assignment.CleanupFinalizer},
+			Annotations: map[string]string{
+				assignment.AnnotationRequestID:      req.RequestId,
+				assignment.AnnotationCreateSpecHash: specHash,
+			},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: req.Image, PoolRef: req.PoolRef},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(existing, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   pinned.PodName,
+		FastletPodUID: pinned.PodUID,
+	}))
+	require.NoError(t, k8sClient.Create(t.Context(), existing))
+
+	otherEnv, err := orchestration.AssignmentForCandidate(other, 1, 1, 1, "rt-other")
+	require.NoError(t, err)
+	plan := plannedCreate{
+		sandbox:    existing.DeepCopy(),
+		candidates: []placement.FastletInfo{other},
+		assignment: otherEnv,
+		parameters: orchestration.RuntimeParameters{
+			RuntimeName:         other.RuntimeName,
+			RuntimeProfileHash:  other.RuntimeProfileHash,
+			ResourceProfileHash: other.ResourceProfileHash,
+			InfraRevision:       other.InfraRevision,
+		},
+		poolRuntime: apiv1alpha2.RuntimeContainer,
+	}
+	accepted, found, err := server.loadExistingCreateIntent(t.Context(), plan)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pinned.PodName, accepted.assignment.FastletName)
+	require.Equal(t, pinned.PodUID, accepted.assignment.FastletPodUID)
+}
+
+func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest) error {
+	_, err := s.parseCreateRequest(request)
+	return err
+}
+
+func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool) {
+	aff, name, _, ok := s.lookupRecentPublishingSnapshotEntry(namespace, reference, staleNames, supersededBy)
+	return aff, name, ok
+}
+
+func TestDeleteRecentPublishingSnapshotDoesNotEvictNewerSnapshot(t *testing.T) {
+	server, _, _, _ := newV2Server(t)
+	newer := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-new", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "shared-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/shared-tpl/v2/manifest.json",
+			Triggered: &apiv1alpha2.SnapshotTrigger{
+				FastletName:   "fastlet-b",
+				FastletPodUID: "pod-b",
+			},
+		},
+	}
+	server.recordPublishingSnapshot(newer)
+	server.deleteRecentPublishingSnapshot("default", "shared-tpl", "snap-old")
+
+	aff, name, ok := server.lookupRecentPublishingSnapshot("default", "shared-tpl", nil, nil)
+	require.True(t, ok, "conditional delete for snap-old must not evict snap-new")
+	require.Equal(t, "snap-new", name)
+	require.Equal(t, "fastlet-b", aff.FastletName)
 }

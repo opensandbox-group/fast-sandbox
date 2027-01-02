@@ -10,8 +10,9 @@ Fast Sandbox supports runtime profiles with different isolation boundaries. The 
 | `gvisor` | runsc user-space kernel | runsc shim and configuration | Validated |
 | `kata-qemu` | QEMU virtual machine | KVM and Kata installation | Validated |
 | `kata-clh` | Cloud Hypervisor virtual machine | KVM and Kata installation | Validated |
-| `kata-fc` | Firecracker virtual machine | KVM, compatible kernel, block snapshotter | Validated; environment-sensitive latency |
-| `kata-dragonball` | Dragonball microVM | KVM and Kata Rust runtime installation | Validated; compatibility binding required |
+| `kata-fc` | Firecracker virtual machine (via Kata) | KVM, compatible kernel, block snapshotter | Validated; environment-sensitive latency |
+| `kata-dragonball` | Dragonball microVM (via Kata Rust) | KVM and Kata Rust runtime installation | Validated; compatibility binding required |
+| `firecracker` | Direct Firecracker microVM (`DirectVM` + jailer) | KVM, `firecracker-runtime` DaemonSet, XFS reflink (`native`) or `ublk` (`overlaybd` OCI) | Validated; snapshot restore, `RootfsOnly`, pause/resume, live snapshots, `spec.volumes` |
 
 See [Runtime support](../reference/runtime-support.md) for the canonical capability matrix.
 

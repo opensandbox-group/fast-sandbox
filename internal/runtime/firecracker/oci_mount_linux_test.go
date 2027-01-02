@@ -19,9 +19,9 @@ func TestOCIInstanceBindsSnapshotSpillBeforeLaunch(t *testing.T) {
 	profile.Firecracker.JailerPath = "/usr/bin/jailer"
 	spill := t.TempDir()
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", spill)
-	require.NoError(t, os.WriteFile(filepath.Join(spill, "visible-before-launch"), []byte("spill"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(spill, "visible-before-launch"), []byte("spill"), 0o600))
 	jail := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(profile.Firecracker.BinaryPath), truncatedSandboxID("test-oci-spill"))
-	require.NoError(t, os.MkdirAll(jail, 0750))
+	require.NoError(t, os.MkdirAll(jail, 0o750))
 	defer func() {
 		_ = removeJailRootDir(stateRoot, profile.Firecracker.BinaryPath, profile.Firecracker.JailerPath, "test-oci-spill")
 	}()

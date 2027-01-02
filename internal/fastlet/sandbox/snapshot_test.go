@@ -14,7 +14,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/fastletsettings"
-	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -201,20 +200,6 @@ func TestCreateSnapshotRejectsRuntimeWithoutSnapshotter(t *testing.T) {
 	var failure *fastletapi.FastletError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, fastletapi.ErrorSnapshotUnsupported, failure.Code)
-}
-
-func TestCreateSnapshotRejectsActionsV2BeforeSnapshotter(t *testing.T) {
-	runtime := newSnapshotRuntime()
-	manager := newSnapshotManager(t, runtime)
-	manager.sandboxes["uid-a"].Config.ActionsAPIVersion = actionapi.APIVersionV2
-
-	_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-v2"))
-	require.Error(t, err)
-	var failure *fastletapi.FastletError
-	require.ErrorAs(t, err, &failure)
-	require.Equal(t, fastletapi.ErrorSnapshotUnsupported, failure.Code)
-	require.Zero(t, runtime.createCalls, "strict snapshot admission must fail before runtime snapshot effects")
-	require.Empty(t, manager.snapshots)
 }
 
 func TestCreateSnapshotAdmitsRunsAndObserves(t *testing.T) {
@@ -801,7 +786,7 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 		require.NoError(t, <-done)
 	})
 
-	t.Run("rejects-publishing-template", func(t *testing.T) {
+	t.Run("cancels-publishing-template", func(t *testing.T) {
 		runtime := newSnapshotRuntime()
 		runtime.block = make(chan struct{})
 		runtime.blockBeforePublishing = true
@@ -817,19 +802,30 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 		require.NoError(t, err)
 		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
 
+		// Without CancelPublishing, deletion still waits for terminal.
 		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
 			Identity:         snapshotIdentityFor("tpl-publishing"),
-			CancelPublishing: true,
+			CancelPublishing: false,
 		})
 		var failure *fastletapi.FastletError
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
+
+		// With CancelPublishing=true, the background template upload is canceled.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("tpl-publishing"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
 		select {
 		case <-runtime.ctxCanceled:
-			t.Fatal("Publishing template snapshot must never be canceled by CancelPublishing")
-		case <-time.After(30 * time.Millisecond):
+		case <-time.After(2 * time.Second):
+			t.Fatal("Publishing template upload context was not canceled")
 		}
-		close(runtime.block)
+		require.Eventually(t, func() bool {
+			inspected, inspectErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("tpl-publishing")})
+			return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseFailed && !inspected.Snapshot.LocalConsumable
+		}, 2*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("cancels-publishing-checkpoint", func(t *testing.T) {
@@ -875,6 +871,38 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 			return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseFailed && !inspected.Snapshot.LocalConsumable
 		}, 2*time.Second, 10*time.Millisecond)
 	})
+}
+
+type drainNotifierPinRuntime struct {
+	*snapshotRuntime
+	mu           sync.Mutex
+	drainHistory []bool
+}
+
+func (r *drainNotifierPinRuntime) HasRetainedPublishingPin(string) bool { return false }
+
+func (r *drainNotifierPinRuntime) SetPublishingDraining(draining bool) {
+	r.mu.Lock()
+	r.drainHistory = append(r.drainHistory, draining)
+	r.mu.Unlock()
+}
+
+func TestSetDrainingNotifiesSnapshotPublishDrainController(t *testing.T) {
+	rt := &drainNotifierPinRuntime{snapshotRuntime: newSnapshotRuntime()}
+	manager := newSnapshotManager(t, rt)
+
+	_, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+		Draining: true, DrainID: "drain-notify-1", FastletPodUID: "pod-a",
+	})
+	require.NoError(t, err)
+	_, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+		Draining: false, DrainID: "drain-notify-1", FastletPodUID: "pod-a",
+	})
+	require.NoError(t, err)
+
+	rt.mu.Lock()
+	require.Equal(t, []bool{true, false}, rt.drainHistory)
+	rt.mu.Unlock()
 }
 
 func TestEarlyReleasedCheckpointDetachesFromWorkerTimeoutAndReportsDrainTasks(t *testing.T) {
@@ -1065,6 +1093,86 @@ func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
 		cur, curErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-live")})
 		return curErr == nil && cur.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestRecoverPublishingTaskPreservesOptimizeOnReplay(t *testing.T) {
+	optTrue := true
+	base := newSnapshotRuntime()
+	rec := &stubPublishRecovererRuntime{
+		snapshotRuntime: base,
+		resumeCh:        make(chan string, 2),
+		resumeBlock:     make(chan struct{}),
+		recovered: []RecoveredPublishingTask{
+			{
+				Identity:        snapshotIdentityFor("uid-opt-true"),
+				SnapshotID:      "snap-opt-true",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				Optimize:        &optTrue,
+				LocalConsumable: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-opt-true",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					ArtifactDigest: "1111111111111111111111111111111111111111111111111111111111111111",
+					SizeBytes:      4096,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+			{
+				Identity:        snapshotIdentityFor("uid-opt-legacy"),
+				SnapshotID:      "snap-opt-legacy",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				Optimize:        nil, // legacy .publish-task.json without persisted Optimize
+				LocalConsumable: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-opt-legacy",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+					ArtifactDigest: "2222222222222222222222222222222222222222222222222222222222222222",
+					SizeBytes:      4096,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+		},
+	}
+	t.Cleanup(func() { close(rec.resumeBlock) })
+
+	manager, err := newTestSandboxManagerWithConfig(rec, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, manager.Recover(t.Context()))
+
+	// Replay with Optimize=true adopts the recovered Publishing task instead of failing with ErrorConflict.
+	replayTrue := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-true",
+		Identity:  snapshotIdentityFor("uid-opt-true"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: true},
+	}
+	resp, err := manager.CreateSnapshot(t.Context(), replayTrue)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionExisting, resp.Disposition)
+	require.Equal(t, "snap-opt-true", resp.Snapshot.SnapshotID)
+
+	// Replay with mismatched Optimize=false still conflicts when persisted Optimize is known.
+	replayMismatch := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-mismatch",
+		Identity:  snapshotIdentityFor("uid-opt-true"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: false},
+	}
+	_, err = manager.CreateSnapshot(t.Context(), replayMismatch)
+	requireFastletCode(t, err, fastletapi.ErrorConflict)
+
+	// Legacy recovered task (Optimize==nil) remains compatible with an Optimize=true replay.
+	replayLegacy := &fastletapi.CreateSnapshotRequest{
+		RequestID: "req-opt-legacy",
+		Identity:  snapshotIdentityFor("uid-opt-legacy"),
+		Snapshot:  fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, Optimize: true},
+	}
+	legacyResp, err := manager.CreateSnapshot(t.Context(), replayLegacy)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionExisting, legacyResp.Disposition)
+	require.Equal(t, "snap-opt-legacy", legacyResp.Snapshot.SnapshotID)
 }
 
 type pinObserverStubRuntime struct {
@@ -1598,6 +1706,45 @@ func TestCreateSnapshotSetsKeepPausedOnlyForCheckpoints(t *testing.T) {
 		require.NotNil(t, runtime.lastInput)
 		require.False(t, runtime.lastInput.KeepPaused)
 		runtime.mu.Unlock()
+	})
+
+	t.Run("checkpoint_forwards_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-true")
+		req.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		runtime.mu.Lock()
+		require.NotNil(t, runtime.lastInput)
+		require.True(t, runtime.lastInput.Optimize)
+		runtime.mu.Unlock()
+	})
+
+	t.Run("checkpoint_replay_rejects_mismatched_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-replay")
+		req.Snapshot.Optimize = false
+		first, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+
+		sameReplay, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, sameReplay.Disposition)
+
+		mismatch := checkpointRequest("ckpt-optimize-replay")
+		mismatch.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), mismatch)
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorConflict, failure.Code)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
 	})
 }
 
@@ -2498,7 +2645,7 @@ type scopedRecoveredPublishRuntime struct {
 	reconcileScoped    func(context.Context, fastletapi.SandboxIdentity, string) error
 }
 
-func (r *scopedRecoveredPublishRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r *scopedRecoveredPublishRuntime) Recover(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return r.recoveredSandboxes, nil
 }
 
@@ -2518,4 +2665,352 @@ func (r *scopedRecoveredPublishRuntime) ReconcileCheckpointPause(ctx context.Con
 		return r.reconcileScoped(ctx, id, checkpointID)
 	}
 	return nil
+}
+
+type shutdownObservingSnapshotRuntime struct {
+	*snapshotRuntime
+	onCreate func(context.Context, *RuntimeSnapshotInput) (*SnapshotResult, error)
+}
+
+func (r *shutdownObservingSnapshotRuntime) CreateSnapshot(ctx context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+	if r.onCreate != nil {
+		return r.onCreate(ctx, input)
+	}
+	return r.snapshotRuntime.CreateSnapshot(ctx, input)
+}
+
+func TestSandboxManagerCloseWaitsForCanceledPublishingWorkers(t *testing.T) {
+	t.Run("live snapshot publishing worker unwinds before Close returns", func(t *testing.T) {
+		causeCh := make(chan error, 1)
+		allowExit := make(chan struct{})
+		base := newSnapshotRuntime()
+		rt := &shutdownObservingSnapshotRuntime{
+			snapshotRuntime: base,
+			onCreate: func(ctx context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://r.example/ns/ckpt@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+						ArtifactDigest:  "1111111111111111111111111111111111111111111111111111111111111111",
+						SizeBytes:       2048,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				<-ctx.Done()
+				causeCh <- context.Cause(ctx)
+				<-allowExit
+				return nil, ctx.Err()
+			},
+		}
+		manager := newSnapshotManager(t, rt)
+		req := snapshotRequest("snap-close-live")
+		req.Snapshot.Kind = fastletapi.SnapshotKindCheckpoint
+		req.Snapshot.TemplateName = ""
+
+		resp, err := manager.CreateSnapshot(context.Background(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- manager.Close()
+		}()
+
+		select {
+		case cause := <-causeCh:
+			require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for publishing worker to receive ErrFastletShutdown")
+		}
+
+		select {
+		case closeErr := <-closeDone:
+			t.Fatalf("Close returned before canceled publishing worker unwound: %v", closeErr)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowExit)
+
+		select {
+		case closeErr := <-closeDone:
+			require.NoError(t, closeErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close after publishing worker unwound")
+		}
+
+		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, inspected.Snapshot.Phase,
+			"shutdown cancellation must preserve Publishing phase rather than marking the task Failed")
+	})
+
+	t.Run("recovered publishing worker unwinds before Close returns", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		causeCh := make(chan error, 1)
+		allowExit := make(chan struct{})
+		base := newSnapshotRuntime()
+		rec := &scopedRecoveredPublishRuntime{
+			stubPublishRecovererRuntime: &stubPublishRecovererRuntime{
+				snapshotRuntime: base,
+				recovered: []RecoveredPublishingTask{
+					{
+						Identity:        snapshotIdentityFor("uid-close-recovered"),
+						SnapshotID:      "snap-close-recovered",
+						Kind:            fastletapi.SnapshotKindCheckpoint,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+						Result: SnapshotResult{
+							SnapshotID:     "snap-close-recovered",
+							ManifestRef:    "oci://r.example/ns/ckpt@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+							ArtifactDigest: "3333333333333333333333333333333333333333333333333333333333333333",
+							SizeBytes:      4096,
+							Mode:           fastletapi.SnapshotModeFull,
+						},
+					},
+				},
+			},
+			resumeFn: func(ctx context.Context, _ string) (*SnapshotResult, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				causeCh <- context.Cause(ctx)
+				<-allowExit
+				return nil, ctx.Err()
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rec,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:               rec,
+					SnapshotPublishRecovery: rec,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a", RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+		require.NoError(t, manager.Recover(context.Background()))
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for recovered publishing worker to start")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- manager.Close()
+		}()
+
+		select {
+		case cause := <-causeCh:
+			require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for recovered publishing worker to receive ErrFastletShutdown")
+		}
+
+		select {
+		case closeErr := <-closeDone:
+			t.Fatalf("Close returned before recovered publishing worker unwound: %v", closeErr)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowExit)
+
+		select {
+		case closeErr := <-closeDone:
+			require.NoError(t, closeErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close after recovered publishing worker unwound")
+		}
+	})
+
+	t.Run("bounded grace timeout prevents wedged publishing worker from hanging Close", func(t *testing.T) {
+		origGrace := snapshotShutdownGraceTimeout
+		snapshotShutdownGraceTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { snapshotShutdownGraceTimeout = origGrace })
+
+		wedged := make(chan struct{})
+		t.Cleanup(func() { close(wedged) })
+		base := newSnapshotRuntime()
+		rt := &shutdownObservingSnapshotRuntime{
+			snapshotRuntime: base,
+			onCreate: func(_ context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://r.example/ns/ckpt@sha256:4444444444444444444444444444444444444444444444444444444444444444",
+						ArtifactDigest:  "4444444444444444444444444444444444444444444444444444444444444444",
+						SizeBytes:       1024,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				<-wedged
+				return nil, errors.New("unblocked on cleanup")
+			},
+		}
+		manager := newSnapshotManager(t, rt)
+		req := snapshotRequest("snap-close-wedged")
+		req.Snapshot.Kind = fastletapi.SnapshotKindCheckpoint
+		req.Snapshot.TemplateName = ""
+
+		_, err := manager.CreateSnapshot(context.Background(), req)
+		require.NoError(t, err)
+
+		started := time.Now()
+		require.NoError(t, manager.Close())
+		require.Less(t, time.Since(started), time.Second, "Close must honor bounded snapshotShutdownGraceTimeout")
+	})
+}
+
+func TestCreateSnapshotDrainingAndShutdownPolicy(t *testing.T) {
+	t.Run("draining allows checkpoint on running sandbox while rejecting new creates and template snapshots", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:     "oci://r.example/ns/ckpt@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+			ArtifactDigest:  "5555555555555555555555555555555555555555555555555555555555555555",
+			SizeBytes:       2048,
+			Mode:            fastletapi.SnapshotModeFull,
+			LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+
+		drainResp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.True(t, drainResp.Draining)
+		require.Zero(t, drainResp.ActivePublishingTasks)
+
+		createResp, err := manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID: "req-new-sandbox",
+			Identity: fastletapi.SandboxIdentity{
+				SandboxUID: "uid-b", Namespace: "default", Name: "sandbox-b",
+				InstanceGeneration: 1, RuntimeInstanceID: "runtime-b", AssignmentAttempt: 1, FastletPodUID: "pod-a",
+			},
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			SpecGeneration: 1,
+		})
+		requireFastletCode(t, err, fastletapi.ErrorDraining)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, createResp.Disposition)
+
+		tmplResp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-draining-template"))
+		requireFastletCode(t, err, fastletapi.ErrorDraining)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, tmplResp.Disposition)
+		require.Zero(t, runtime.createCalls)
+
+		ckptResp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-draining-pause"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, ckptResp.Disposition)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, ckptResp.Snapshot.Phase)
+		require.True(t, ckptResp.Snapshot.LocalConsumable)
+
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, drainResp.ActivePublishingTasks)
+
+		close(runtime.block)
+		require.Eventually(t, func() bool {
+			obs, obsErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-draining-pause")})
+			return obsErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+		}, 2*time.Second, 10*time.Millisecond)
+
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("ckpt-draining-pause")})
+		require.NoError(t, err)
+
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Zero(t, drainResp.ActivePublishingTasks)
+	})
+
+	t.Run("draining preserves idempotent replay of already-admitted template snapshot", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:     "oci://r.example/ns/snap@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+			ArtifactDigest:  "6666666666666666666666666666666666666666666666666666666666666666",
+			SizeBytes:       1024,
+			Mode:            fastletapi.SnapshotModeFull,
+			LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+		req := snapshotRequest("snap-pre-drain")
+
+		first, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+
+		_, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-replay", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+
+		replay, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, replay.Disposition)
+		require.Equal(t, first.Snapshot.SnapshotID, replay.Snapshot.SnapshotID)
+
+		close(runtime.block)
+		require.Eventually(t, func() bool {
+			obs, obsErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+			return obsErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("closing rejects checkpoint admission before and across CheckSnapshot", func(t *testing.T) {
+		manager := newSnapshotManager(t, newSnapshotRuntime())
+		require.NoError(t, manager.Close())
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-after-close"))
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, failure.Code)
+		require.True(t, failure.Retryable)
+		require.Contains(t, failure.Message, "shutting down")
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+
+		checkEntered := make(chan struct{})
+		unblockCheck := make(chan struct{})
+		rt := newCheckingSnapshotRuntime(func(_ context.Context, _ *RuntimeSnapshotInput) error {
+			close(checkEntered)
+			<-unblockCheck
+			return nil
+		})
+		raceManager := newSnapshotManager(t, rt)
+		_, err = raceManager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-close-race", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+
+		type createOutcome struct {
+			resp *fastletapi.CreateSnapshotResponse
+			err  error
+		}
+		done := make(chan createOutcome, 1)
+		go func() {
+			r, callErr := raceManager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-close-race"))
+			done <- createOutcome{resp: r, err: callErr}
+		}()
+
+		<-checkEntered
+		require.NoError(t, raceManager.Close())
+		close(unblockCheck)
+
+		outcome := <-done
+		var raceFailure *fastletapi.FastletError
+		require.ErrorAs(t, outcome.err, &raceFailure)
+		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, raceFailure.Code)
+		require.True(t, raceFailure.Retryable)
+		require.Contains(t, raceFailure.Message, "shutting down")
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, outcome.resp.Disposition)
+		require.Zero(t, rt.createCalls)
+		require.Empty(t, raceManager.snapshots)
+	})
 }

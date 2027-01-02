@@ -291,8 +291,7 @@ Kubernetes Pod cgroup
         └── Firecracker VMM-B
 ```
 
-`fast-sandbox.cpu.max` and `fast-sandbox.memory.max` equal the compiled
-`sandboxRuntimeBudget`. Each leaf receives a CPU weight from its resolved request, a CPU quota from its limit, and a PID limit. Each leaf has `memory.max=max`. Its resident guest pages and host bookkeeping count toward the shared memory ceiling. Before reporting Ready, Fastlet verifies zero effective host swap for that pool and exercises the same `clone3(CLONE_INTO_CGROUP)` launch path used for VMMs.
+`fast-sandbox.cpu.max` and `fast-sandbox.memory.max` equal the compiled `sandboxRuntimeBudget`. When the Pod cgroup enforces a finite `pids.max`, Fastlet also caps `fast-sandbox/pids.max` to `podPidsMax - min(2048, podPidsMax/4)` so Sandbox subtrees cannot exhaust Pod-level PIDs and starve sibling infrastructure containers (`fastlet`, `fastlet-proxy`, sidecars). Each leaf receives a CPU weight from its resolved request, a CPU quota from its limit, and a PID limit. Each leaf has `memory.max=max`. Its resident guest pages and host bookkeeping count toward the shared memory ceiling. Before reporting Ready, Fastlet verifies zero effective host swap for that pool and exercises the same `clone3(CLONE_INTO_CGROUP)` launch path used for VMMs.
 
 The Sandbox subtree is a sibling of the Kubernetes container cgroups, rather
 than a child of the Fastlet container cgroup. This preserves the cgroup v2

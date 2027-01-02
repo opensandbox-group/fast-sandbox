@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,8 +19,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
@@ -89,6 +92,8 @@ type fakePuller struct {
 	fail         map[string]error
 	seed         func(stateRoot, image string) error
 	publishCalls []agentprotocol.PublishImageRequest
+	prepareCalls int
+	prepareErr   error
 }
 
 // PublishImage makes the fake puller publisher-capable so the service wires
@@ -97,6 +102,18 @@ func (f *fakePuller) PublishImage(_ context.Context, kind, key, dir string) (age
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.publishCalls = append(f.publishCalls, agentprotocol.PublishImageRequest{Kind: kind, Key: key, Dir: dir})
+	return agentpull.PublishResult{ManifestRef: "s3://bucket/publish/test/manifest.json", ArtifactDigest: "digest-test"}, nil
+}
+
+// PreparePublishImage makes the fake puller preparer-capable so the service
+// wires the prepare route (mirrors the real pull client satisfying both).
+func (f *fakePuller) PreparePublishImage(_ context.Context, _, _, _ string) (agentpull.PublishResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prepareCalls++
+	if f.prepareErr != nil {
+		return agentpull.PublishResult{}, f.prepareErr
+	}
 	return agentpull.PublishResult{ManifestRef: "s3://bucket/publish/test/manifest.json", ArtifactDigest: "digest-test"}, nil
 }
 
@@ -122,6 +139,10 @@ func (f *fakePuller) PullImage(_ context.Context, stateRoot, image string) error
 		return fail
 	}
 	return f.seed(stateRoot, image)
+}
+
+func (f *fakePuller) PullImageAtDigest(ctx context.Context, stateRoot, image, _ string) error {
+	return f.PullImage(ctx, stateRoot, image)
 }
 
 func (f *fakePuller) PullCheckpoint(_ context.Context, stateRoot, reference, _, _ string) error {
@@ -261,6 +282,111 @@ func TestServerPinImagePullsAndIsIdempotent(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, 1, fixture.puller.pullCount(testImage))
 	require.Equal(t, 2, fixture.state.Snapshot().PinCount)
+}
+
+func TestServerPinImageReplayAfterEviction(t *testing.T) {
+	for _, kind := range []string{"template", "checkpoint"} {
+		t.Run(kind, func(t *testing.T) {
+			fixture := newServerFixture(t)
+			pin := agentprotocol.PinImageRequest{Identity: identity("req-1"), Image: testImage}
+			cacheDir := filepath.Dir(agentpull.ImageRootfsPath(fixture.stateRoot, pin.Image))
+			if kind == "checkpoint" {
+				require.NoError(t, seedCache(fixture.stateRoot, pin.Image))
+				digest, ok, err := agentpull.CachedManifestDigest(fixture.stateRoot, pin.Image)
+				require.NoError(t, err)
+				require.True(t, ok)
+				pin.ManifestRef = "s3://bucket/checkpoints/test/manifest.json"
+				pin.ArtifactDigest = digest
+				require.NoError(t, os.RemoveAll(cacheDir))
+			}
+
+			status, wireError, raw := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			var original agentprotocol.PinImageResponse
+			require.NoError(t, json.Unmarshal(raw, &original))
+			require.True(t, original.Ready)
+			require.NotEmpty(t, original.ManifestDigest)
+			require.Equal(t, 1, fixture.puller.pullCount(pin.Image))
+			if kind == "checkpoint" {
+				pin.ManifestRef = "s3://bucket/checkpoints/relocated/manifest.json"
+			}
+
+			// Cache eviction leaves the completed request in the agent journal.
+			require.NoError(t, os.RemoveAll(cacheDir))
+			status, wireError, raw = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			var replayed agentprotocol.PinImageResponse
+			require.NoError(t, json.Unmarshal(raw, &replayed))
+			require.Equal(t, original, replayed)
+			ready, err := agentpull.ImageReady(fixture.stateRoot, pin.Image)
+			require.NoError(t, err)
+			require.True(t, ready)
+			require.Equal(t, 2, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			// A failed re-pull must report the error and allow the same pin to retry.
+			require.NoError(t, os.RemoveAll(cacheDir))
+			fixture.puller.fail[pin.Image] = fmt.Errorf("%w: %q", runtimecontract.ErrImageNotReady, pin.Image)
+			status, wireError, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusNotFound, status)
+			require.Equal(t, agentprotocol.ErrorNotFound, wireError.Code)
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			delete(fixture.puller.fail, pin.Image)
+			// A matching manifest alone is insufficient if an artifact
+			// disappears during restoration.
+			fixture.puller.seed = func(root, image string) error {
+				if err := seedCache(root, image); err != nil {
+					return err
+				}
+				return os.Remove(agentpull.ImageRootfsPath(root, image))
+			}
+			status, wireError, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusNotFound, status)
+			require.Equal(t, agentprotocol.ErrorNotFound, wireError.Code)
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			fixture.puller.seed = seedCache
+			status, wireError, raw = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			require.NoError(t, json.Unmarshal(raw, &replayed))
+			require.Equal(t, original, replayed)
+			ready, err = agentpull.ImageReady(fixture.stateRoot, pin.Image)
+			require.NoError(t, err)
+			require.True(t, ready)
+			require.Equal(t, 5, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+		})
+	}
+}
+
+func TestServerPinImageReplayArgumentConflict(t *testing.T) {
+	for _, field := range []string{"image", "artifactDigest"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newServerFixture(t)
+			require.NoError(t, seedCache(fixture.stateRoot, testImage))
+			digest, ok, err := agentpull.CachedManifestDigest(fixture.stateRoot, testImage)
+			require.NoError(t, err)
+			require.True(t, ok)
+			pin := agentprotocol.PinImageRequest{Identity: identity("req-1"), Image: testImage,
+				ManifestRef: "s3://bucket/checkpoints/test/manifest.json", ArtifactDigest: digest}
+			status, _, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			if field == "image" {
+				pin.Image += "-other"
+			} else {
+				pin.ArtifactDigest = hexSHA256([]byte("different manifest"))
+			}
+			status, wireError, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusConflict, status)
+			require.Equal(t, agentprotocol.ErrorConflict, wireError.Code)
+			require.Zero(t, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+		})
+	}
 }
 
 func TestServerPinImageNotPublished(t *testing.T) {
@@ -528,6 +654,39 @@ func TestPublishRouteRejectsTemplateWithoutKey(t *testing.T) {
 	require.Empty(t, fixture.puller.lastPublish(), "a rejected publish must not reach the publisher")
 }
 
+func TestPreparePublishRouteValidatesWithoutUploading(t *testing.T) {
+	fixture := newServerFixture(t)
+	status, wireErr, raw := fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-checkpoint"),
+		Kind:     agentprotocol.PublishKindCheckpoint,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusOK, status, "%s", string(raw))
+	require.Empty(t, wireErr.Code)
+	require.Equal(t, 1, fixture.puller.prepareCalls)
+	require.Empty(t, fixture.puller.lastPublish(), "prepare must not reach the upload path")
+
+	// A template prepare without a key is rejected before the preparer.
+	status, wireErr, _ = fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-template"),
+		Kind:     agentprotocol.PublishKindTemplate,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, agentprotocol.ErrorInvalidRequest, wireErr.Code)
+	require.Equal(t, 1, fixture.puller.prepareCalls)
+
+	// A read-only store maps ErrNotWritable to 403 Forbidden (matching PublishImage).
+	fixture.puller.prepareErr = agentpull.ErrNotWritable
+	status, wireErr, _ = fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-readonly"),
+		Kind:     agentprotocol.PublishKindCheckpoint,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusForbidden, status)
+	require.Equal(t, agentprotocol.ErrorForbidden, wireErr.Code)
+}
+
 func TestServerPinImageFailsWhenPullLeavesNoCommittedManifest(t *testing.T) {
 	fixture := newServerFixture(t)
 	fixture.puller.seed = func(string, string) error { return nil }
@@ -648,4 +807,166 @@ func TestServerHealthProbeSkipsTracing(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Empty(t, wireErr.Code)
 	require.Empty(t, spans.Ended(), "/v1/health probes must not emit root trace spans")
+}
+
+func TestServerClearsDrainMarkerOnStartAndDrainsInFlightOnShutdown(t *testing.T) {
+	tempDir, err := os.MkdirTemp("/tmp", "agent-shutdown-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+
+	socketPath := filepath.Join(tempDir, "runtime.sock")
+	drainMarker := filepath.Join(tempDir, agentprotocol.DrainMarkerFileName)
+	require.NoError(t, os.WriteFile(drainMarker, nil, 0o644))
+
+	stateRoot := t.TempDir()
+	state, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = state.Close() })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	puller := newFakePuller()
+	puller.seed = func(root, image string) error {
+		close(started)
+		<-release
+		return seedCache(root, image)
+	}
+
+	service := NewService(puller, state, stateRoot)
+	srv := New(service, socketPath)
+	srv.ShutdownTimeout = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ctx) }()
+
+	require.Eventually(t, func() bool {
+		if _, statErr := os.Stat(socketPath); statErr != nil {
+			return false
+		}
+		_, markerErr := os.Stat(drainMarker)
+		return errors.Is(markerErr, os.ErrNotExist)
+	}, 3*time.Second, 10*time.Millisecond, "replacement server must bind socket and clear preStop drain marker")
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+	payload, err := json.Marshal(agentprotocol.PinImageRequest{Identity: identity("req-drain"), Image: testImage})
+	require.NoError(t, err)
+	reqDone := make(chan int, 1)
+	go func() {
+		req, reqErr := http.NewRequest(http.MethodPost, "http://agent"+agentprotocol.RoutePinImage, bytes.NewReader(payload))
+		if reqErr != nil {
+			reqDone <- 0
+			return
+		}
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			reqDone <- 0
+			return
+		}
+		defer resp.Body.Close()
+		reqDone <- resp.StatusCode
+	}()
+
+	<-started
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	require.Equal(t, http.StatusOK, <-reqDone, "in-flight request must finish during graceful shutdown")
+	require.ErrorIs(t, <-serveDone, context.Canceled)
+	require.Equal(t, 45*time.Second, DefaultShutdownTimeout)
+}
+
+func TestServerMutatingRequestPropagatesTraceAndContextIdentity(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture := newServerFixture(t)
+
+	var seenIdentity observability.Identity
+	innerBackend := fixture.server.Backend
+	fixture.server.Backend = &identityRecordingBackend{
+		Backend: innerBackend,
+		onPin: func(ctx context.Context) {
+			seenIdentity = observability.IdentityFromContext(ctx)
+		},
+	}
+
+	status, wireErr, _ := fixture.do(t, agentprotocol.RoutePinImage, agentprotocol.PinImageRequest{
+		Identity: agentprotocol.Identity{RequestID: "req-trace-42", Namespace: "tenant-trace", PodUID: "pod-trace-9"},
+		Image:    testImage,
+	})
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, wireErr.Code)
+	require.Equal(t, "req-trace-42", seenIdentity.RequestID)
+	require.Equal(t, "tenant-trace", seenIdentity.Namespace)
+	require.Equal(t, "pod-trace-9", seenIdentity.FastletPodUID)
+
+	ended := spans.Ended()
+	require.NotEmpty(t, ended)
+	attrs := make(map[attribute.Key]string)
+	for _, kv := range ended[len(ended)-1].Attributes() {
+		attrs[kv.Key] = kv.Value.AsString()
+	}
+	require.Equal(t, "req-trace-42", attrs["fast_sandbox.request_id"])
+	require.Equal(t, "tenant-trace", attrs["fast_sandbox.namespace"])
+	require.Equal(t, "pod-trace-9", attrs["fast_sandbox.fastlet_pod_uid"])
+}
+
+type identityRecordingBackend struct {
+	Backend
+	onPin func(context.Context)
+}
+
+func (b *identityRecordingBackend) PinImage(ctx context.Context, req agentprotocol.PinImageRequest) (agentprotocol.PinImageResponse, error) {
+	if b.onPin != nil {
+		b.onPin(ctx)
+	}
+	return b.Backend.PinImage(ctx, req)
+}
+
+func TestServiceHealthCountsAllocatedCacheBytesAndCachesWithTTL(t *testing.T) {
+	stateRoot := t.TempDir()
+	st, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Unix(1720000000, 0)
+	svc := NewService(newFakePuller(), st, stateRoot, WithServiceClock(func() time.Time { return now }))
+
+	dir := filepath.Join(stateRoot, "images", imageKeyHex("sparse-img"))
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	sparsePath := filepath.Join(dir, "rootfs.img")
+	f, err := os.Create(sparsePath)
+	require.NoError(t, err)
+	const logicalBytes = int64(64 << 20)
+	_, err = f.WriteAt([]byte("allocated"), 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(logicalBytes))
+	require.NoError(t, f.Close())
+
+	first, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, first.CacheBytes, int64(0))
+	require.Less(t, first.CacheBytes, int64(4<<20), "CacheBytes must report allocated bytes rather than 64MiB logical sparse size")
+
+	// Write an additional file within the 5s TTL: cached value is served without re-walking.
+	extraPath := filepath.Join(dir, "extra.bin")
+	require.NoError(t, os.WriteFile(extraPath, bytes.Repeat([]byte("x"), 64<<10), 0o640))
+	now = now.Add(2 * time.Second)
+	withinTTL, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, first.CacheBytes, withinTTL.CacheBytes)
+
+	// After the 5s TTL expires, Health refreshes cacheBytes.
+	now = now.Add(4 * time.Second)
+	refreshed, err := svc.Health(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, refreshed.CacheBytes, first.CacheBytes)
 }

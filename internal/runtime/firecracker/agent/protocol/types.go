@@ -12,6 +12,10 @@ import "time"
 
 const ProtocolVersionV1 = "v1"
 
+// DrainMarkerFileName is written in the shared runtime socket directory during
+// preStop so Fastlets fence new unpinned creates before sockets close.
+const DrainMarkerFileName = "draining"
+
 // RPC routes.
 const (
 	RoutePinImage       = "/v1/pin-image"
@@ -22,6 +26,11 @@ const (
 	RouteCompatibility  = "/v1/compatibility"
 	RouteHealth         = "/v1/health"
 	RoutePublishImage   = "/v1/publish-image"
+	// RoutePreparePublishImage validates a staged artifact set and returns
+	// its final manifest reference and digest without uploading. Older
+	// agents without the route make the driver degrade native Publishing
+	// to the wait-for-Succeeded path.
+	RoutePreparePublishImage = "/v1/prepare-publish-image"
 )
 
 // Identity is the caller identity carried by every request. The server

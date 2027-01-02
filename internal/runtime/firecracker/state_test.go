@@ -173,7 +173,7 @@ func TestSaveStateReplacesWithoutTruncatingPreviousRecord(t *testing.T) {
 	require.Equal(t, 42, current.PID)
 	info, err := os.Stat(metaPath(directory))
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)

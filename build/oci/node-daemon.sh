@@ -5,8 +5,11 @@ state_root=${FAST_SANDBOX_STATE_ROOT:-/var/lib/fast-sandbox/firecracker}
 socket_dir=/run/fast-sandbox/overlaybd
 tools=/opt/fast-sandbox/oci/current/bin
 cache="$state_root/overlaybd/cache"
-mkdir -p "$socket_dir" "$cache"
-chmod 0700 "$socket_dir"
+daemon_dir="$state_root/overlaybd/daemon"
+recovery_state_dir="$daemon_dir/state"
+legacy_daemon_dir="$cache/daemon"
+mkdir -p "$socket_dir" "$cache" "$daemon_dir"
+chmod 0700 "$socket_dir" "$daemon_dir"
 exec 9>"$socket_dir/daemon.lock"
 flock -n 9 || { echo 'another node ublkd owns the socket/cache' >&2; exit 1; }
 rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock" "$socket_dir"/ublkd.*.sock
@@ -18,10 +21,79 @@ fi
 boot_sock_name="ublkd.${boot_id}.sock"
 boot_sock="$socket_dir/$boot_sock_name"
 ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
+cache_size_gb=${OVERLAYBD_CACHE_SIZE_GB:-16}
+case "$cache_size_gb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+    exit 1
+    ;;
+esac
+if [ "$cache_size_gb" -lt 1 ] 2>/dev/null; then
+  echo 'OVERLAYBD_CACHE_SIZE_GB must be a positive integer' >&2
+  exit 1
+fi
+cache_refill_size=${OVERLAYBD_CACHE_REFILL_SIZE:-1048576}
+# Photon's full_file_cache requires refillSize to be a 4 KiB-aligned power of two.
+case "$cache_refill_size" in
+  4096|8192|16384|32768|65536|131072|262144|524288|1048576|2097152|4194304|8388608|16777216|33554432|67108864) ;;
+  *)
+    echo 'OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864' >&2
+    exit 1
+    ;;
+esac
+log_path=${OVERLAYBD_LOG_PATH:-/dev/stdout}
+case "$log_path" in
+  /*) ;;
+  *)
+    echo 'OVERLAYBD_LOG_PATH must be an absolute file path' >&2
+    exit 1
+    ;;
+esac
+case "$log_path" in
+  */|*/..|*/../*|*[![:alnum:]._/+-]*)
+    echo 'OVERLAYBD_LOG_PATH must be a clean absolute file path without spaces, quotes, or .. segments' >&2
+    exit 1
+    ;;
+esac
+log_level=${OVERLAYBD_LOG_LEVEL:-1}
+case "$log_level" in
+  0|1|2|3|4|5) ;;
+  *)
+    echo 'OVERLAYBD_LOG_LEVEL must be an integer between 0 and 5' >&2
+    exit 1
+    ;;
+esac
+# OverlayBD multiplies logSizeMB by 1024*1024 into a uint32_t; cap at 2047 MiB
+# to prevent 32-bit overflow.
+log_size_mb=${OVERLAYBD_LOG_SIZE_MB:-10}
+case "$log_size_mb" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_size_mb}" -gt 4 ] || [ "$log_size_mb" -lt 1 ] || [ "$log_size_mb" -gt 2047 ]; then
+  echo 'OVERLAYBD_LOG_SIZE_MB must be an integer between 1 and 2047' >&2
+  exit 1
+fi
+log_rotate_num=${OVERLAYBD_LOG_ROTATE_NUM:-3}
+case "$log_rotate_num" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+    exit 1
+    ;;
+esac
+if [ "${#log_rotate_num}" -gt 3 ] || [ "$log_rotate_num" -lt 1 ] || [ "$log_rotate_num" -gt 100 ]; then
+  echo 'OVERLAYBD_LOG_ROTATE_NUM must be an integer between 1 and 100' >&2
+  exit 1
+fi
+if [ "$log_path" != "/dev/stdout" ] && [ "$log_path" != "/dev/stderr" ]; then
+  mkdir -p "$(dirname -- "$log_path")"
+fi
 cat > "$socket_dir/service.json" <<EOF_JSON
 {
-  "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
-  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": ${OVERLAYBD_CACHE_SIZE_GB:-16}},
+  "logConfig": {"logLevel": $log_level, "logPath": "$log_path", "logSizeMB": $log_size_mb, "logRotateNum": $log_rotate_num},
+  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": $cache_size_gb, "refillSize": $cache_refill_size},
   "gzipCacheConfig": {"enable": false},
   "credentialConfig": {"mode": "file", "path": "$socket_dir/cred.json"},
   "ioEngine": 0, "workpoolSize": 8,
@@ -30,54 +102,73 @@ cat > "$socket_dir/service.json" <<EOF_JSON
   "registryFsVersion": "v2", "serviceConfig": {"enable": false}
 }
 EOF_JSON
-# LOW=0 disables the warm pool; otherwise SIZE_GB is required. All three values must be nonnegative integers.
+# LOW=0 and HIGH=0 disable the warm pool; otherwise SIZE_GB is required and HIGH >= LOW. All three values must be non-negative integers.
 pool_low=${OVERLAYBD_POOL_LOW:-0}
 pool_high=${OVERLAYBD_POOL_HIGH:-$pool_low}
 pool_size=${OVERLAYBD_POOL_SIZE_GB:-0}
+for pool_val in "$pool_low" "$pool_high" "$pool_size"; do
+  case "$pool_val" in
+    ''|*[!0-9]*)
+      echo 'pool values must be non-negative integers' >&2
+      exit 1
+      ;;
+  esac
+done
 if ! { [ "$pool_low" -ge 0 ] && [ "$pool_high" -ge 0 ] && [ "$pool_size" -ge 0 ]; } 2>/dev/null; then
   echo 'pool values must be non-negative integers' >&2
   exit 1
-elif [ "$pool_low" != 0 ] && [ "$pool_size" = 0 ]; then
-  echo 'OVERLAYBD_POOL_SIZE_GB must be set when pool-low > 0' >&2
+elif [ "$pool_high" -lt "$pool_low" ]; then
+  echo 'OVERLAYBD_POOL_HIGH must be greater than or equal to OVERLAYBD_POOL_LOW' >&2
+  exit 1
+elif [ "$pool_high" -gt 0 ] && [ "$pool_size" -eq 0 ]; then
+  echo 'OVERLAYBD_POOL_SIZE_GB must be greater than 0 when pool-high > 0' >&2
   exit 1
 fi
 recovery_mode=${OVERLAYBD_RECOVERY_MODE:-auto}
 case "$recovery_mode" in
-  off|auto|manual) ;;
-  *) echo 'OVERLAYBD_RECOVERY_MODE must be off, auto, or manual' >&2; exit 1 ;;
+  off|auto) ;;
+  *) echo 'OVERLAYBD_RECOVERY_MODE must be off or auto' >&2; exit 1 ;;
 esac
-recovery_timeout=${OVERLAYBD_RECOVERY_TIMEOUT:-60}
-case "$recovery_timeout" in
-  ''|0*|*[!0-9]*)
-    echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
-    exit 1
-    ;;
-esac
-if ! { [ "$recovery_timeout" -ge 1 ] && [ "$recovery_timeout" -le 600 ]; } 2>/dev/null; then
-  echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
-  exit 1
-fi
-# With recovery enabled, overlaybd-ublkd completes startup recovery and pool
-# prewarm before binding ublkd.sock; scale the attestation wait accordingly so
+# With recovery enabled, overlaybd-ublkd completes startup recovery (60s window)
+# and pool prewarm before binding ublkd.sock; wait 90s (60s + 30s headroom) so
 # RootfsOnly qualification does not time out during recovery.
 socket_wait_attempts=100
-if [ "$recovery_mode" != off ]; then
-  socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
+if [ "$recovery_mode" = auto ]; then
+  socket_wait_attempts=900
 fi
-# Persist a per-node instance tag under $cache/daemon/instance-id so restarts
-# on the same node keep identical ublksrv_flags while sibling nodes sharing a
-# host kernel /dev/ublk-control (e.g. Kind) never collide.
+# Persist daemon recovery metadata outside $cache so wiping the block cache
+# across restarts preserves ublksrv_flags ownership and active device state
+# while sibling nodes sharing /dev/ublk-control (e.g. Kind) never collide.
+# Migrate legacy $cache/daemon/{state,instance-id} once for live upgrades.
+if [ ! -e "$recovery_state_dir" ] && [ -d "$legacy_daemon_dir/state" ]; then
+  mv "$legacy_daemon_dir/state" "$recovery_state_dir"
+fi
+mkdir -p "$recovery_state_dir"
+chmod 0700 "$recovery_state_dir"
+
+instance_id_file="$daemon_dir/instance-id"
+legacy_instance_id_file="$legacy_daemon_dir/instance-id"
+if [ ! -s "$instance_id_file" ] && [ -s "$legacy_instance_id_file" ]; then
+  legacy_tag=
+  IFS= read -r legacy_tag < "$legacy_instance_id_file" || true
+  if [ -n "$legacy_tag" ]; then
+    tmp_id="${instance_id_file}.tmp.$$"
+    printf '%s\n' "$legacy_tag" > "$tmp_id"
+    chmod 0600 "$tmp_id"
+    mv "$tmp_id" "$instance_id_file"
+  fi
+  rm -f "$legacy_instance_id_file"
+fi
+
 instance_tag=${OVERLAYBD_INSTANCE_TAG:-}
 if [ -z "$instance_tag" ]; then
-  mkdir -p "$cache/daemon"
-  instance_id_file="$cache/daemon/instance-id"
   if [ -s "$instance_id_file" ]; then
     IFS= read -r instance_tag < "$instance_id_file" || true
   fi
   if [ -z "$instance_tag" ]; then
     node_part=${NODE_NAME:-$(uname -n 2>/dev/null || echo node)}
     rand_part=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
-    instance_tag="${node_part}:${cache}:${rand_part}"
+    instance_tag="${node_part}:${daemon_dir}:${rand_part}"
     tmp_id="${instance_id_file}.tmp.$$"
     printf '%s\n' "$instance_tag" > "$tmp_id"
     chmod 0600 "$tmp_id"
@@ -86,11 +177,12 @@ if [ -z "$instance_tag" ]; then
 fi
 "$tools/overlaybd-ublkd" --socket-path "$boot_sock" \
      --service-config "$socket_dir/service.json" --cache-dir "$cache" \
+     --state-dir "$recovery_state_dir" \
      --pool-low "$pool_low" \
      --pool-high "$pool_high" \
      --pool-size-gb "$pool_size" \
      --recovery "$recovery_mode" \
-     --recovery-timeout "$recovery_timeout" \
+     --recovery-timeout 60 \
      --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {
@@ -127,5 +219,7 @@ if ! attest_backend; then
   rm -f "$socket_dir/ublkd.sock.qualification.json"
   echo 'WARNING: RootfsOnly qualification unavailable; continuing without an attestation record' >&2
 fi
+# Clear any preStop drain marker once ublkd is listening and attested.
+rm -f "$socket_dir/draining"
 # Preserve supervision and the real daemon exit status even without a record.
 wait "$daemon_pid"

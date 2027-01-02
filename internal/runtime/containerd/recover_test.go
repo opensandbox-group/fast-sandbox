@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // newRecoveryRuntime returns a BackendRuntime wired to the manager with a
@@ -26,7 +27,7 @@ func TestRecoverRuntimeResourcesWithoutManagerIsNoOp(t *testing.T) {
 	// run hermetic instead of touching the default host anchor root.
 	runtime.ownerAnchorRoot = t.TempDir()
 	metadata := recoverMetadataFor(&fastletnetwork.Slot{Owner: fastletnetwork.Owner{SandboxUID: recoverTestSandboxUID}})
-	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 }
 
 func TestRecoverRuntimeResourcesRetainsMatchingSandbox(t *testing.T) {
@@ -35,12 +36,12 @@ func TestRecoverRuntimeResourcesRetainsMatchingSandbox(t *testing.T) {
 	slot := acquireRecoverSlot(t, driver.networkManager)
 	metadata := recoverMetadataFor(slot)
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, driver.networkManager.Snapshot().Bound, "the bound slot must survive recovery")
 
 	// A Fastlet restart re-runs recovery against the same inventory and
 	// must stay idempotent.
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, driver.networkManager.Snapshot().Bound)
 
 	// The legacy runtime was re-anchored: its ownership is now trackable
@@ -71,7 +72,7 @@ func TestRecoverRuntimeResourcesRejectsDescriptorDrift(t *testing.T) {
 			metadata := recoverMetadataFor(slot)
 			drift.shift(metadata)
 
-			err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+			err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata})
 			require.ErrorIs(t, err, fastletnetwork.ErrStateInconsistent)
 			require.Equal(t, 1, driver.networkManager.Snapshot().Bound, "a drift failure must not release the slot")
 		})
@@ -85,7 +86,7 @@ func TestRecoverRuntimeResourcesSkipsNilInventoryEntries(t *testing.T) {
 	metadata := recoverMetadataFor(slot)
 
 	require.NoError(t, driver.recoverRuntimeResources(context.Background(),
-		[]*SandboxMetadata{nil, metadata, nil}, nil))
+		[]*SandboxMetadata{nil, metadata, nil}))
 	require.Equal(t, 1, driver.networkManager.Snapshot().Bound)
 }
 
@@ -100,7 +101,7 @@ func TestRecoverRuntimeResourcesFencesStaleOwnerGeneration(t *testing.T) {
 	metadata := recoverMetadataFor(slot)
 	metadata.Config.Identity.InstanceGeneration = 2
 
-	err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+	err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata})
 	require.ErrorIs(t, err, fastletnetwork.ErrStateInconsistent)
 	require.Equal(t, 1, driver.networkManager.Snapshot().Bound)
 }
@@ -115,7 +116,7 @@ func TestRecoverRuntimeResourcesDefaultsMissingIdentityCounters(t *testing.T) {
 	metadata.Config.Identity.InstanceGeneration = 0
 	metadata.Config.Identity.AssignmentAttempt = 0
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, driver.networkManager.Snapshot().Bound)
 }
 
@@ -133,7 +134,7 @@ func TestRecoverRuntimeResourcesConvergesResidualOwnerAnchor(t *testing.T) {
 		Identity: identityFromOwner(slot.Owner, inventoryTestPodUID), Allocation: allocationFromSlot(slot),
 	}))
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil))
 	require.Equal(t, 0, driver.networkManager.Snapshot().Bound, "the anchor's slot must be released by owner")
 	require.Equal(t, 0, driver.networkManager.Snapshot().Destroying)
 	anchor, err := store.load(recoverTestSandboxUID)
@@ -155,7 +156,7 @@ func TestRecoverRuntimeResourcesConvergesAbandonedCreatingAnchor(t *testing.T) {
 		Identity: identityFromOwner(slot.Owner, inventoryTestPodUID),
 	}))
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil))
 	require.Equal(t, 0, driver.networkManager.Snapshot().Bound)
 	anchor, err := store.load(recoverTestSandboxUID)
 	require.NoError(t, err)
@@ -179,7 +180,7 @@ func TestRecoverRuntimeResourcesFailsClosedOnCorruptOwnerAnchor(t *testing.T) {
 	metadata := recoverMetadataFor(liveSlot)
 	require.NoError(t, writeCorruptAnchor(store, "sandbox-corrupt"))
 
-	err = driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+	err = driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata})
 	require.ErrorContains(t, err, "parse owner anchor")
 	require.Equal(t, 2, manager.Snapshot().Bound, "recovery must not reach Reconcile: no slot may be destroyed")
 	anchor, err := store.load(recoverTestSandboxUID)
@@ -189,7 +190,7 @@ func TestRecoverRuntimeResourcesFailsClosedOnCorruptOwnerAnchor(t *testing.T) {
 	// Once the corruption is gone, the healthy path destroys the orphan slot
 	// through Reconcile and keeps the live attempt's bound slot.
 	require.NoError(t, store.remove("sandbox-corrupt"))
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound)
 	anchor, err = store.load(recoverTestSandboxUID)
 	require.NoError(t, err)
@@ -227,7 +228,7 @@ func TestRecoverRuntimeResourcesHoldsLiveSandboxWithPendingDeleteAnchor(t *testi
 	metadata := recoverMetadataFor(slot)
 	metadata.Config.Identity = identity
 	metadata.Allocation = allocation
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound, "a pending delete must not release the live slot")
 	require.True(t, liveStore.has(identity.SandboxUID), "an unconfirmed exit must not delete the live container")
 	anchor, err := store.load(recoverTestSandboxUID)
@@ -263,7 +264,7 @@ func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchor(t *testing.
 	metadata := recoverMetadataFor(slot)
 	metadata.Config.Identity = liveIdentity
 	metadata.Allocation = allocation
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound, "the live attempt's slot must survive")
 
 	anchor, err := store.load(recoverTestSandboxUID)
@@ -271,6 +272,30 @@ func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchor(t *testing.
 	require.NotNil(t, anchor)
 	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
 	require.Equal(t, int64(2), anchor.Identity.AssignmentAttempt, "the anchor must record the live attempt")
+}
+
+func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchorWithoutNetworkManager(t *testing.T) {
+	liveIdentity := anchoredIdentity(recoverTestSandboxUID, 1, 2)
+	liveIdentity.RouteGeneration = 1
+	driver := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(liveIdentity, fastletapi.RuntimeAllocation{})), newFakeTaskClient(), nil)
+	store := driver.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: anchoredIdentity(recoverTestSandboxUID, 1, 1),
+	}))
+
+	metadata := &SandboxMetadata{
+		Config:      fastletapi.RuntimeSandboxConfig{Identity: liveIdentity},
+		ContainerID: recoverTestSandboxUID,
+		Phase:       "running",
+	}
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}))
+
+	anchor, err := store.load(recoverTestSandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
+	require.Equal(t, int64(2), anchor.Identity.AssignmentAttempt)
 }
 
 func TestRecoverRuntimeResourcesRejectsAnchorNewerThanLiveRuntime(t *testing.T) {
@@ -290,7 +315,7 @@ func TestRecoverRuntimeResourcesRejectsAnchorNewerThanLiveRuntime(t *testing.T) 
 	}))
 
 	metadata := recoverMetadataFor(slot)
-	err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+	err := driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata})
 	require.ErrorIs(t, err, fastletnetwork.ErrStateInconsistent)
 	require.Equal(t, 1, manager.Snapshot().Bound, "an ambiguous state must not release the slot")
 }
@@ -309,7 +334,7 @@ func TestRecoverRuntimeResourcesBackfillsAnchorsForLegacyContainers(t *testing.T
 	driver := newAnchoredRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager)
 	store := driver.anchorStore()
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{recoverMetadataFor(slot)}, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{recoverMetadataFor(slot)}))
 	require.Equal(t, 1, manager.Snapshot().Bound, "a legacy container must keep its bound slot")
 
 	anchor, err := store.load(recoverTestSandboxUID)
@@ -346,7 +371,7 @@ func TestRecoverRuntimeResourcesConvergesContainerGoneResidualViaInventory(t *te
 	delete(tasks.tasks, identity.SandboxUID)
 	tasks.mu.Unlock()
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil))
 	require.Equal(t, 0, manager.Snapshot().Bound, "the anchor's slot must be released by its owner")
 	anchor, err := store.load(identity.SandboxUID)
 	require.NoError(t, err)

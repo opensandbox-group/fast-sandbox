@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
@@ -78,8 +80,10 @@ func TestBuildProgressStopsAtFailedPhase(t *testing.T) {
 				options.diskSizeGiB = 0
 				failedPhase = "validating build inputs"
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
 			output := captureCommandStdout(t, func() {
-				require.Error(t, runBuild(context.Background(), options))
+				require.Error(t, runBuild(ctx, options))
 			})
 			require.Contains(t, output, fmt.Sprintf("phase=%q status=started", failedPhase))
 			require.Contains(t, output, fmt.Sprintf("phase=%q status=failed", failedPhase))
@@ -323,6 +327,9 @@ func TestKernelVersionFromPath(t *testing.T) {
 }
 
 func TestBuildSnapfilesManifestStandaloneAndExtras(t *testing.T) {
+	if host := artifacts.HostCPUIdentity(); host.Vendor == "" || host.Vendor == "unknown" {
+		t.Skip("buildSnapfilesManifest requires Linux /proc/cpuinfo")
+	}
 	options := validBuildOptions(t)
 	options.kernelSHA256 = strings.Repeat("a", 64)
 	previous := global
@@ -373,6 +380,12 @@ func TestBuildSnapfilesManifestStandaloneAndExtras(t *testing.T) {
 func testVMManifest() artifacts.VMManifest {
 	document := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 1, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: rootfsDriveLink}, "5.10.0", "/missing/firecracker", artifacts.CPUTemplateNone)
 	document.Compatibility.FirecrackerVersion = "1.16.1"
+	if document.Compatibility.CPUFamily < 1 {
+		document.Compatibility.Vendor = "GenuineIntel"
+		document.Compatibility.CPUFamily = 6
+		document.Compatibility.CPUModel = 85
+		document.Compatibility.CPUStepping = 4
+	}
 	return document
 }
 
@@ -455,6 +468,103 @@ func TestResizeOverlayBDUpper(t *testing.T) {
 	}
 	if config.Upper.Vsize != 30 {
 		t.Errorf("updated upper vsize = %d", config.Upper.Vsize)
+	}
+}
+
+func TestBuildSnapshot(t *testing.T) {
+	captureErr := errors.New("capture failed")
+	sealErr := errors.New("seal failed")
+	for _, tc := range []struct {
+		name         string
+		keep         bool
+		wantErr      error
+		blockRemoval bool
+	}{
+		{name: "release in order"},
+		{name: "keep work dir", keep: true},
+		{name: "capture failure", wantErr: captureErr},
+		{name: "seal failure", wantErr: sealErr},
+		{name: "warn and continue", blockRemoval: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			mem := filepath.Join(work, inDiskMemfile)
+			state := filepath.Join(work, inDiskVMState)
+			data, index := buildUpperPaths(work, "snapfiles")
+			rootData, rootIndex := buildUpperPaths(work, "rootfs")
+			sentinel := filepath.Join(work, "snapfiles.config.v1.json")
+			blob := filepath.Join(t.TempDir(), "blob")
+			write := func(path string) {
+				require.NoError(t, os.WriteFile(path, []byte("contents"), 0600))
+			}
+			check := func(path string, present bool) {
+				t.Helper()
+				_, err := os.Stat(path)
+				if present {
+					require.NoError(t, err, path)
+				} else {
+					require.ErrorIs(t, err, os.ErrNotExist, path)
+				}
+			}
+			for _, path := range []string{mem, state, data, index, rootData, rootIndex, sentinel} {
+				if tc.blockRemoval && (path == mem || path == data) {
+					require.NoError(t, os.Mkdir(path, 0700))
+					write(filepath.Join(path, "sentinel"))
+				} else {
+					write(path)
+				}
+			}
+			var warnings bytes.Buffer
+			captured, sealed := false, false
+			desc, size, err := buildSnapshot(work, state, mem, tc.keep, buildSnapshotOps{
+				capture: func() (int64, error) {
+					check(mem, true)
+					check(state, true)
+					captured = true
+					if tc.wantErr == captureErr {
+						return 0, captureErr
+					}
+					return 1234, nil
+				},
+				seal: func() (ocispec.Descriptor, error) {
+					require.True(t, captured)
+					check(mem, tc.keep || tc.blockRemoval)
+					check(state, tc.keep)
+					check(data, true)
+					check(index, true)
+					sealed = true
+					if tc.wantErr == sealErr {
+						return ocispec.Descriptor{}, sealErr
+					}
+					write(blob)
+					return ocispec.Descriptor{Size: 42}, nil
+				},
+				warnings: &warnings,
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.True(t, captured)
+			require.Equal(t, tc.wantErr != captureErr, sealed)
+			if tc.wantErr == nil {
+				require.EqualValues(t, 1234, size)
+				require.EqualValues(t, 42, desc.Size)
+			}
+			check(mem, tc.keep || tc.blockRemoval || tc.wantErr == captureErr)
+			check(state, tc.keep || tc.wantErr == captureErr)
+			check(data, tc.keep || tc.blockRemoval || tc.wantErr != nil)
+			check(index, tc.keep || tc.wantErr != nil)
+			check(blob, tc.wantErr == nil)
+			check(rootData, true)
+			check(rootIndex, true)
+			check(sentinel, true)
+			if tc.blockRemoval {
+				require.Contains(t, warnings.String(), "warning: cleanup after snapshot capture: remove "+mem)
+				require.Contains(t, warnings.String(), "warning: cleanup after snapshot sealing: remove "+data)
+				check(filepath.Join(mem, "sentinel"), true)
+				check(filepath.Join(data, "sentinel"), true)
+			} else {
+				require.Empty(t, warnings.String())
+			}
+		})
 	}
 }
 
@@ -790,22 +900,53 @@ func TestWaitSerialFor(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("booting...\nReady to accept connections\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitSerialFor(logPath, defaultReadyPattern, time.Second); err != nil {
+	if err := waitSerialFor(t.Context(), logPath, defaultReadyPattern, time.Second); err != nil {
 		t.Errorf("present pattern must succeed: %v", err)
 	}
 
-	if err := waitSerialFor(logPath, "   ", time.Second); err == nil {
+	if err := waitSerialFor(t.Context(), logPath, "   ", time.Second); err == nil {
 		t.Error("blank pattern must fail")
 	}
 
+	// Incremental reads match a pattern split across separate appends.
+	splitLog := filepath.Join(dir, "split.log")
+	if err := os.WriteFile(splitLog, []byte("booting...\nReady to "), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		f, err := os.OpenFile(splitLog, os.O_WRONLY|os.O_APPEND, 0o640)
+		if err != nil {
+			return
+		}
+		_, _ = f.WriteString("accept connections\n")
+		_ = f.Close()
+	}()
+	if err := waitSerialFor(t.Context(), splitLog, defaultReadyPattern, 2*time.Second); err != nil {
+		t.Errorf("split pattern across incremental reads must succeed: %v", err)
+	}
+
+	// Context cancellation aborts immediately without waiting for timeout.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	started := time.Now()
+	if err := waitSerialFor(cancelCtx, logPath, "never appears", 5*time.Second); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled waitSerialFor error = %v, want context.Canceled", err)
+	} else if time.Since(started) > time.Second {
+		t.Errorf("canceled waitSerialFor took %s, expected immediate abort", time.Since(started))
+	}
+
 	// Timeout surfaces the log tail for diagnosis.
-	err := waitSerialFor(logPath, "never appears", 250*time.Millisecond)
+	err := waitSerialFor(t.Context(), logPath, "never appears", 250*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "did not report") || !strings.Contains(err.Error(), "booting...") {
 		t.Errorf("timeout error must include the log tail: %v", err)
 	}
 
 	// A missing log file still times out gracefully.
-	if err := waitSerialFor(filepath.Join(dir, "absent.log"), "x", 250*time.Millisecond); err == nil {
+	if err := waitSerialFor(t.Context(), filepath.Join(dir, "absent.log"), "x", 250*time.Millisecond); err == nil {
 		t.Error("missing log must time out")
 	}
 }
@@ -857,10 +998,8 @@ func TestCopyFile(t *testing.T) {
 	}
 }
 
-func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
-	options := validBuildOptions(t)
-	options.kernelSHA256 = strings.Repeat("a", 64)
-	options.guestControlPort = 1234
+func buildManifestFixture(t *testing.T) artifacts.VMManifest {
+	t.Helper()
 	// This test checks metadata, not host CPU discovery. Use a complete Full
 	// compatibility fixture so both ARM64 and amd64 execute every assertion.
 	base := artifacts.VMManifest{
@@ -870,6 +1009,60 @@ func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
 		Compatibility: artifacts.SnapshotCompatibility{CPUArch: "x86_64", FirecrackerVersion: "1.16.1", CPUTemplate: artifacts.CPUTemplateNone, Vendor: artifacts.VendorGenuineIntel, CPUFamily: 6, CPUModel: 85, CPUStepping: 7},
 	}
 	require.NoError(t, base.Validate())
+	return base
+}
+
+func TestBuildAndRestoreTransport(t *testing.T) {
+	const (
+		mmio     = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/fsb-vm-init"
+		pci      = "console=ttyS0 reboot=k panic=1 root=/dev/vda rw init=/custom-init"
+		override = "console=ttyS0 pci=off root=/dev/vda ro quiet"
+	)
+	for _, tc := range []struct {
+		name     string
+		flags    []string
+		wantPCI  bool
+		wantArgs string
+	}{
+		{name: "legacy MMIO", wantArgs: mmio},
+		{name: "explicit MMIO", flags: []string{"--enable-pci=false"}, wantArgs: mmio},
+		{name: "PCI", flags: []string{"--enable-pci", "--init-path", "/custom-init"}, wantPCI: true, wantArgs: pci},
+		{name: "explicit arguments are authoritative", flags: []string{"--enable-pci", "--boot-args", override}, wantPCI: true, wantArgs: override},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cmd cobra.Command
+			var options buildOptions
+			options.bindBuildFlags(&cmd)
+			require.NoError(t, cmd.ParseFlags(tc.flags))
+			require.Equal(t, tc.wantPCI, options.pciEnabled)
+			require.Equal(t, tc.wantArgs, options.kernelCmdline())
+			want := []string{"--id", buildVMID, "--api-sock", "api.sock"}
+			if tc.wantPCI {
+				want = append(want, "--enable-pci")
+			}
+			require.Equal(t, want, firecrackerArgs(buildVMID, "api.sock", options.pciEnabled))
+
+			options.kernelSHA256 = strings.Repeat("a", 64)
+			raw, err := completeBuildManifest(&options, time.Now(), buildManifestFixture(t))
+			require.NoError(t, err)
+			if !tc.wantPCI {
+				require.NotContains(t, string(raw), `"pciEnabled"`)
+			}
+			manifest, err := artifacts.DecodeVMManifest(raw)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPCI, manifest.Machine.PCIEnabled)
+			require.Equal(t, tc.wantArgs, manifest.Kernel.Cmdline)
+			want[1] = "restored"
+			require.Equal(t, want, firecrackerArgs("restored", "api.sock", manifest.Machine.PCIEnabled))
+		})
+	}
+}
+
+func TestBuildManifestRecordsProbedHelperImplementation(t *testing.T) {
+	options := validBuildOptions(t)
+	options.kernelSHA256 = strings.Repeat("a", 64)
+	options.guestControlPort = 1234
+	base := buildManifestFixture(t)
 	created := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 	_, err := completeBuildManifest(options, created, base)
 	require.ErrorContains(t, err, "freeze/thaw probe")
@@ -932,7 +1125,7 @@ func TestConfigureBuildVMInstallsBalloonAndEntropyBeforeBoot(t *testing.T) {
 			options.guestMAC = "02:00:00:00:00:01"
 			options.guestControlPort = 1234
 
-			err := configureBuildVM(t.Context(), client, options, "/tmp/boot-kernel", defaultBootArgs)
+			err := configureBuildVM(t.Context(), client, options, "/tmp/boot-kernel")
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
@@ -951,7 +1144,7 @@ func TestConfigureBuildVMInstallsBalloonAndEntropyBeforeBoot(t *testing.T) {
 			require.Equal(t, map[string]any{
 				"amount_mib":               float64(0),
 				"deflate_on_oom":           true,
-				"stats_polling_interval_s": float64(0),
+				"stats_polling_interval_s": float64(firecrackerconfig.DefaultBalloonStatsIdleIntervalSeconds),
 				"free_page_reporting":      true,
 			}, balloon)
 			require.Equal(t, map[string]any{}, entropy)
@@ -966,12 +1159,7 @@ func TestDefaultInitScriptChecksFreePageReporting(t *testing.T) {
 }
 
 func TestBuildManifestRecordsFreePageReporting(t *testing.T) {
-	base := artifacts.VMManifest{
-		SchemaVersion: artifacts.VMManifestVersion, Runtime: "firecracker",
-		Machine:       artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 1024, RootfsSizeMiB: 20480, RootfsDriveID: "rootfs", RootfsDrivePath: rootfsDriveLink},
-		Kernel:        artifacts.VMKernel{Version: "5.10.0"},
-		Compatibility: artifacts.SnapshotCompatibility{CPUArch: "x86_64", FirecrackerVersion: "1.16.1", CPUTemplate: artifacts.CPUTemplateNone, Vendor: artifacts.VendorGenuineIntel, CPUFamily: 6, CPUModel: 85, CPUStepping: 7},
-	}
+	base := buildManifestFixture(t)
 	created := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 	for _, want := range []bool{true, false} {
 		t.Run(strconv.FormatBool(want), func(t *testing.T) {

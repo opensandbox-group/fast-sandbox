@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -236,7 +237,8 @@ func TestLinuxNetNSDriverConcurrentPrepareInitializesHostOnce(t *testing.T) {
 	bridgeAdds := 0
 	masqueradeAdds := 0
 	for _, cmd := range runner.commands {
-		if cmd == "ip link add fsb0 type bridge" {
+		if strings.HasPrefix(cmd, "ip link add fsb0 ") {
+			require.Regexp(t, "^ip link add fsb0 address 02(:[0-9a-f]{2}){5} type bridge$", cmd)
 			bridgeAdds++
 		}
 		if strings.Contains(cmd, "iptables -t nat -A POSTROUTING") {
@@ -288,4 +290,56 @@ func TestGuestVMNetNSDriverDestroyShortCircuitsMissingNetNS(t *testing.T) {
 	}
 	require.Zero(t, iptablesExecs, "Destroy must not invoke iptables; deleting the netns reclaims netfilter tables atomically")
 	require.Equal(t, 1, netnsDeletes, "must not retry deleting an absent netns")
+}
+
+type slowConcurrencyRunner struct {
+	inFlight atomic.Int32
+	peak     atomic.Int32
+	delay    time.Duration
+}
+
+func (r *slowConcurrencyRunner) Run(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	cur := r.inFlight.Add(1)
+	for {
+		prev := r.peak.Load()
+		if cur <= prev || r.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer r.inFlight.Add(-1)
+	select {
+	case <-time.After(r.delay):
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestLinuxNetNSDriverDestroyBoundsConcurrency(t *testing.T) {
+	runner := &slowConcurrencyRunner{delay: 15 * time.Millisecond}
+	driver := NewLinuxNetNSDriver(LinuxDriverConfig{Runner: runner})
+	driver.destroySem = make(chan struct{}, 3)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	for i := range 10 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			slot := &Slot{
+				NetNSName: fmt.Sprintf("fsb-%d", idx),
+				HostVeth:  fmt.Sprintf("fh-%d", idx),
+				Bridge:    "fsb0",
+				IP:        fmt.Sprintf("172.30.0.%d", idx+2),
+			}
+			errs <- driver.Destroy(context.Background(), slot)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.LessOrEqual(t, runner.peak.Load(), int32(3), "Destroy must honor destroySem concurrency limit")
+	require.GreaterOrEqual(t, runner.peak.Load(), int32(2), "Destroy should run bounded teardowns concurrently")
 }

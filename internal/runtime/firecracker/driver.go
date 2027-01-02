@@ -21,7 +21,52 @@ import (
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/firecracker/agent/hostready"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
+
+const (
+	// defaultRuntimeDrainMarkerTTL bounds how long a preStop drain marker
+	// alone can fence a node if a pod is killed before completing termination.
+	// Once sockets actually close, the socket probes maintain the fence.
+	defaultRuntimeDrainMarkerTTL = 60 * time.Second
+	runtimeDrainFileEnv          = "FAST_SANDBOX_RUNTIME_DRAIN_FILE"
+)
+
+func runtimeDrainMarkerPaths(agentSocket, ociSocket, explicitPath string, ociEnabled bool) []string {
+	if explicitPath != "" {
+		return []string{explicitPath}
+	}
+	if envPath := strings.TrimSpace(os.Getenv(runtimeDrainFileEnv)); envPath != "" {
+		return []string{envPath}
+	}
+	var paths []string
+	if agentSocket != "" {
+		paths = append(paths, filepath.Join(filepath.Dir(agentSocket), agentprotocol.DrainMarkerFileName))
+	}
+	if ociEnabled && ociSocket != "" {
+		ociMarker := filepath.Join(filepath.Dir(ociSocket), agentprotocol.DrainMarkerFileName)
+		if len(paths) == 0 || paths[0] != ociMarker {
+			paths = append(paths, ociMarker)
+		}
+	}
+	return paths
+}
+
+func checkRuntimeDrainMarkers(paths []string, now time.Time) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || info == nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) <= defaultRuntimeDrainMarkerTTL {
+			return fmt.Errorf("node runtime is draining (%s)", path)
+		}
+	}
+	return nil
+}
 
 // bootPollInterval is the VM state polling interval after start/resume.
 const bootPollInterval = 250 * time.Millisecond
@@ -61,6 +106,8 @@ func probeFirecrackerCapabilities(
 	config runtimecatalog.FirecrackerConfig,
 	stat func(string) (os.FileInfo, error),
 	agentClientFn func() (AgentClient, error),
+	drainPaths []string,
+	now time.Time,
 ) CapabilityReport {
 	if stat == nil {
 		stat = os.Stat
@@ -106,6 +153,12 @@ func probeFirecrackerCapabilities(
 	if len(report.Missing) > 0 {
 		report.State = runtimecatalog.CapabilityDegraded
 		report.Message = fmt.Sprintf("firecracker runtime dependencies are unavailable: %v", report.Missing)
+		return report
+	}
+	if err := checkRuntimeDrainMarkers(drainPaths, now); err != nil {
+		report.State = runtimecatalog.CapabilityDegraded
+		report.Reason = "RuntimeDraining"
+		report.Message = err.Error()
 		return report
 	}
 	if agentClientFn != nil {
@@ -224,6 +277,7 @@ func removeJailRootDir(stateRoot, binaryPath, jailerPath, sandboxID string) erro
 	for _, target := range []string{rootfsDeviceName, rootfsImageName, jailerRootfsKernelName, filepath.Join(jailerChrootSnapshotsDir, vmstateSnapshotName), filepath.Join(jailerChrootSnapshotsDir, memorySnapshotName)} {
 		_ = unmountPath(filepath.Join(root, target))
 	}
+	detachJailVolumeMounts(root)
 	if err := os.RemoveAll(filepath.Dir(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -232,25 +286,32 @@ func removeJailRootDir(stateRoot, binaryPath, jailerPath, sandboxID string) erro
 
 const (
 	// socketPollInitialInterval and socketPollMaxInterval bound the exponential
-	// backoff while waiting for Firecracker to bind its API Unix socket.
+	// backoff while waiting for Firecracker to listen on its API Unix socket.
 	socketPollInitialInterval = 2 * time.Millisecond
 	socketPollMaxInterval     = 20 * time.Millisecond
 	bootPollInitialInterval   = 5 * time.Millisecond
 )
 
-// waitForAPISocket polls until the Firecracker API Unix socket exists, starting
-// at 2 ms and backing off exponentially to 20 ms so fast VMM startups do not
-// wait a full coarse poll interval.
+// Firecracker creates the socket path at bind time. The first API request
+// can still get ECONNREFUSED until the VMM calls listen.
 func waitForAPISocket(ctx context.Context, socketPath string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	dialer := net.Dialer{Deadline: time.Now().Add(timeout)}
 	interval := socketPollInitialInterval
 	for {
-		if _, err := os.Stat(socketPath); err == nil {
+		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+		if err == nil {
+			_ = conn.Close()
 			return nil
 		}
-		remaining := time.Until(deadline)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		remaining := time.Until(dialer.Deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("socket %s not ready within %s", socketPath, timeout)
+			return fmt.Errorf("socket %s not ready within %s: %w", socketPath, timeout, err)
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
+			return err
 		}
 		wait := min(interval, remaining)
 		timer := time.NewTimer(wait)

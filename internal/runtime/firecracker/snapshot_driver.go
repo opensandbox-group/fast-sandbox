@@ -10,6 +10,8 @@ package firecracker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,38 +156,30 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 	return nil
 }
 
-func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
-	touch := func(ref string) {
-		if onTouch != nil {
-			onTouch(ref)
-		}
-	}
-	if strings.TrimSpace(reference) == "" {
-		return fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
-	}
-	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
-		touch(reference)
-		return nil
-	}
-	imagesRoot := filepath.Join(stateRoot, imageCacheDir)
-	tmpDir, releaseStaging, err := acquireSnapshotCacheStaging(imagesRoot, filepath.Base(staging))
-	if err != nil {
-		return err
-	}
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.RemoveAll(tmpDir)
-		}
-		releaseStaging()
-	}()
-	mappings := map[string]string{
-		publishedRootfsName:  rootfsImageName,
-		snapshotManifestName: snapshotManifestName,
-	}
+type snapshotCacheMapping struct {
+	from string
+	to   string
+}
+
+type trackedOpenCacheFile struct {
+	file  *os.File
+	proof agentpull.VerifiedFile
+}
+
+// snapshotCacheMappings returns the ordered staging-to-cache file mappings for
+// a snapshot set, with the rootfs entry first and optional vault/policy
+// bundles included when present in staging.
+func snapshotCacheMappings(staging string, full bool) ([]snapshotCacheMapping, error) {
+	mappings := make([]snapshotCacheMapping, 0, 6)
+	mappings = append(mappings,
+		snapshotCacheMapping{from: publishedRootfsName, to: rootfsImageName},
+		snapshotCacheMapping{from: snapshotManifestName, to: snapshotManifestName},
+	)
 	if full {
-		mappings[vmstateSnapshotName] = vmstateSnapshotName
-		mappings[memorySnapshotName] = memorySnapshotName
+		mappings = append(mappings,
+			snapshotCacheMapping{from: vmstateSnapshotName, to: vmstateSnapshotName},
+			snapshotCacheMapping{from: memorySnapshotName, to: memorySnapshotName},
+		)
 	}
 	// The vault and policy files are optional bundle members; they ride
 	// into the cache so the restore path finds them next to the snapshot
@@ -194,52 +188,113 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 	// node-local cache asymmetrically against the published set.
 	for _, bundleName := range []string{vaultBundleName, policyBundleName} {
 		if _, err := os.Stat(filepath.Join(staging, bundleName)); err == nil {
-			mappings[bundleName] = bundleName
+			mappings = append(mappings, snapshotCacheMapping{from: bundleName, to: bundleName})
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
+			return nil, fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
 		}
 	}
-	type trackedOpenFile struct {
-		file  *os.File
-		proof agentpull.VerifiedFile
+	return mappings, nil
+}
+
+func stageSnapshotCacheFiles(staging, tmpDir string, mappings []snapshotCacheMapping, verified map[string]agentpull.VerifiedFile) (bool, map[string]trackedOpenCacheFile, error) {
+	trackedOpen := make(map[string]trackedOpenCacheFile)
+	pinned := true
+	for _, mapping := range mappings {
+		src := filepath.Join(staging, mapping.from)
+		if mapping.to != snapshotManifestName {
+			if f := openVerifiedStagedFile(src, verified[mapping.from]); f != nil {
+				trackedOpen[mapping.to] = trackedOpenCacheFile{file: f, proof: verified[mapping.from]}
+			}
+		}
+		dst := filepath.Join(tmpDir, mapping.to)
+		linked, err := linkOrCopyFile(src, dst)
+		if err != nil {
+			for _, entry := range trackedOpen {
+				_ = entry.file.Close()
+			}
+			return false, nil, fmt.Errorf("stage snapshot cache entry %s: %w", mapping.to, err)
+		}
+		if !linked {
+			pinned = false
+		}
+		if mapping.to != snapshotManifestName {
+			agentpull.PrepareCommittedCacheFile(dst)
+		}
 	}
-	trackedOpen := make(map[string]trackedOpenFile)
+	return pinned, trackedOpen, nil
+}
+
+// commitSnapshotCacheFiles commits the staged snapshot artifact set into the
+// node-local image cache (<StateRoot>/images/<imageKey>/). The staged files
+// are linked into a lock-owned commit directory rather than moved, so the
+// staging directory stays intact for the subsequent remote upload while the
+// shared inodes pin the cache entry against image-cache GC eviction
+// (st_nlink >= 2) until the upload window closes and staging is removed. The
+// boolean result reports whether every committed file is a real hardlink: a
+// cross-filesystem copy fallback produces nlink-1 entries the GC cannot pin,
+// so the caller must treat such a commit as unpinned and degrade local
+// consumption instead of advertising it.
+func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) (bool, error) {
+	touch := func(ref string) {
+		if onTouch != nil {
+			onTouch(ref)
+		}
+	}
+	if strings.TrimSpace(reference) == "" {
+		return false, fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
+	}
+	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
+		if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
+			return false, nil
+		}
+		touch(reference)
+		return true, nil
+	}
+	imagesRoot := filepath.Join(stateRoot, imageCacheDir)
+	tmpDir, releaseStaging, err := acquireSnapshotCacheStaging(imagesRoot, filepath.Base(staging))
+	if err != nil {
+		return false, err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+		releaseStaging()
+	}()
+	mappings, err := snapshotCacheMappings(staging, full)
+	if err != nil {
+		return false, err
+	}
+	pinned, trackedOpen, err := stageSnapshotCacheFiles(staging, tmpDir, mappings, verified)
+	if err != nil {
+		return false, err
+	}
 	defer func() {
 		for _, entry := range trackedOpen {
 			_ = entry.file.Close()
 		}
 	}()
-	for from, to := range mappings {
-		src := filepath.Join(staging, from)
-		if to != snapshotManifestName {
-			if f := openVerifiedStagedFile(src, verified[from]); f != nil {
-				trackedOpen[to] = trackedOpenFile{file: f, proof: verified[from]}
-			}
-		}
-		dst := filepath.Join(tmpDir, to)
-		if err := os.Rename(src, dst); err != nil {
-			return fmt.Errorf("stage snapshot cache entry %s: %w", to, err)
-		}
-		if to != snapshotManifestName {
-			agentpull.PrepareCommittedCacheFile(dst)
-		}
-	}
 	cacheDir := filepath.Join(imagesRoot, imageKey(reference))
 	if err := os.Rename(tmpDir, cacheDir); err != nil {
 		// A concurrent commit won the rename; if it committed the identical
-		// manifest digest, the set is already addressable.
+		// manifest digest, the set is already addressable — but this task
+		// still needs its own pin on the cached files.
 		if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
+			if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
+				return false, nil
+			}
 			touch(reference)
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("commit snapshot cache entry: %w", err)
+		return false, fmt.Errorf("commit snapshot cache entry: %w", err)
 	}
 	cleanupTmp = false
 	for to, entry := range trackedOpen {
 		agentpull.RecordVerifiedCacheFile(filepath.Join(cacheDir, to), entry.file, entry.proof.SHA256())
 	}
 	touch(reference)
-	return nil
+	return pinned, nil
 }
 
 // acquireSnapshotCacheStaging creates a lock-owned temporary directory under
@@ -350,6 +405,87 @@ func openVerifiedStagedFile(path string, proof agentpull.VerifiedFile) *os.File 
 		return nil
 	}
 	return f
+}
+
+// linkOrCopyFile links src into dst, reporting whether the result is a real
+// hardlink. A plain-copy fallback (distinct filesystems — only possible in
+// non-standard layouts, since staging and the image cache share StateRoot)
+// yields an nlink-1 file the image-cache GC cannot pin, and the caller must
+// treat the commit as unpinned.
+func linkOrCopyFile(src, dst string) (bool, error) {
+	if err := os.Link(src, dst); err == nil {
+		return true, nil
+	}
+	return false, copyFile(src, dst)
+}
+
+func relinkTempPath(staging, name string) string {
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	return filepath.Join(staging, ".relink-"+name+"-"+hex.EncodeToString(nonce[:]))
+}
+
+// relinkCommittedCacheToStaging establishes a task-owned pin on an
+// already-committed cache entry by linking each cached inode into this task's
+// staging directory (via a per-call unique temporary name and atomic rename).
+// Linking cache -> staging instead of replacing cache files leaves the
+// committed cache untouched for concurrent readers, lets multiple concurrent
+// publishing tasks stack independent hardlink pins on the same cached inodes
+// (releasing one task leaves the others pinned), and synchronizes with image
+// GC via imageCachePinMu so the cache entry cannot be evicted mid-relink.
+func relinkCommittedCacheToStaging(stateRoot, reference, staging string, full bool) bool {
+	mappings, err := snapshotCacheMappings(staging, full)
+	if err != nil {
+		return false
+	}
+	cacheDir := filepath.Join(stateRoot, imageCacheDir, imageKey(reference))
+
+	imageCachePinMu.RLock()
+	defer imageCachePinMu.RUnlock()
+
+	type relinkOp struct {
+		tmp    string
+		staged string
+	}
+	ops := make([]relinkOp, 0, len(mappings))
+	cleanup := func(pending []relinkOp) {
+		for _, op := range pending {
+			_ = os.Remove(op.tmp)
+		}
+	}
+	// Phase 1: hardlink every cached file into a unique temp name inside
+	// staging. Any failure leaves both staging and the cache untouched.
+	for _, mapping := range mappings {
+		staged := filepath.Join(staging, mapping.from)
+		stagedInfo, err := os.Stat(staged)
+		if err != nil {
+			cleanup(ops)
+			return false
+		}
+		cached := filepath.Join(cacheDir, mapping.to)
+		cachedInfo, err := os.Stat(cached)
+		if err != nil {
+			cleanup(ops)
+			return false
+		}
+		if os.SameFile(stagedInfo, cachedInfo) {
+			continue
+		}
+		tmp := relinkTempPath(staging, mapping.from)
+		if err := os.Link(cached, tmp); err != nil {
+			cleanup(ops)
+			return false
+		}
+		ops = append(ops, relinkOp{tmp: tmp, staged: staged})
+	}
+	// Phase 2: atomically swap each staging entry onto the cached inode.
+	for i, op := range ops {
+		if err := os.Rename(op.tmp, op.staged); err != nil {
+			cleanup(ops[i:])
+			return false
+		}
+	}
+	return true
 }
 
 func sameLockInode(file *os.File, path string) bool {
@@ -529,6 +665,7 @@ type dumpPlan struct {
 	spillDir             string
 	ociSnapshot          bool
 	keepPaused           bool
+	freezeRWVolumes      bool
 	spilled              bool
 	diffMemory           bool
 	diffFallbackReason   string
@@ -724,6 +861,9 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 	if plan.sharedDir == "" {
 		return plan.importIt(plan.path)
 	}
+	if err := os.MkdirAll(plan.sharedDir, 0o755); err != nil {
+		return fmt.Errorf("create shared state import directory: %w", err)
+	}
 	staging, err := os.MkdirTemp(plan.sharedDir, "state-import-")
 	if err != nil {
 		return fmt.Errorf("stage verified state for handler: %w", err)
@@ -734,7 +874,7 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 		}
 	}()
 	path := filepath.Join(staging, filepath.Base(plan.path))
-	if err := os.WriteFile(path, verified, 0600); err != nil {
+	if err := os.WriteFile(path, verified, 0o600); err != nil {
 		return fmt.Errorf("write verified state for handler: %w", err)
 	}
 	return plan.importIt(path)
@@ -855,7 +995,11 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	if !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("staged %s is not a regular file", name)
 	}
-	return info.Size(), nil
+	_, allocated, err := artifacts.AllocatedFileBytes(fullPath)
+	if err != nil {
+		return 0, err
+	}
+	return allocated, nil
 }
 
 func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
@@ -902,7 +1046,16 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 			return snapshotManifestEntries{}, err
 		}
 		rootfsSize = upper.VirtualSizeBytes
-		sizeBytes += rootfsSize
+		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			_, allocated, statErr := artifacts.AllocatedFileBytes(filepath.Join(staging, name))
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return snapshotManifestEntries{}, fmt.Errorf("stat staged %s: %w", name, statErr)
+			}
+			sizeBytes += allocated
+		}
 	}
 	return snapshotManifestEntries{
 		Files:          files,
@@ -931,11 +1084,12 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	}
 	rootfsSize := entries.RootfsSize
 	stateFiles := entries.StateFiles
-	// Modify only the actual disk capacity, preserving unknown machine fields.
+	// Preserve unknown machine fields while recording the running VM configuration.
 	machine, err := manifestSection(document, "machine")
 	if err != nil {
 		return 0, err
 	}
+	setMachinePCI(machine, state.BootPCIEnabled)
 	if rootfsSize > 0 {
 		machine["rootfsSizeMiB"], err = json.Marshal((rootfsSize + (1 << 20) - 1) >> 20)
 		if err != nil {
@@ -969,6 +1123,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	}
 	delete(platform, "snapshotMode")
 	delete(platform, "checkpoint")
+	delete(platform, "pausedVolumes")
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		platform["checkpoint"], err = json.Marshal(artifacts.CheckpointOwner{SandboxUID: state.Config.Identity.SandboxUID, Namespace: state.Config.Identity.Namespace})
 		if err != nil {
@@ -996,7 +1151,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	if _, err = artifacts.DecodeVMManifest(payload); err != nil {
 		return 0, err
 	}
-	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), append(payload, '\n'), 0644); err != nil { //nolint:gosec // published metadata, readable by the runtime-agent
+	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), append(payload, '\n'), 0o644); err != nil { //nolint:gosec // published metadata, readable by the runtime-agent
 		return 0, err
 	}
 	return entries.SizeBytes, nil
@@ -1234,9 +1389,6 @@ func pinAndVerifyDiffParent(
 	candidate resolvedDiffCandidate,
 	probeRemote func(context.Context, string, []oci.Descriptor) (bool, error),
 ) (bool, string) {
-	if !candidate.fromBaseline {
-		return true, ""
-	}
 	blobCacheRoot := filepath.Join(stateRoot, "oci/blobs")
 	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
 	pinDir := filepath.Join(staging, parentBlobPinsDirName)
@@ -1271,7 +1423,7 @@ func pinAndVerifyDiffParent(
 			cleanupPins()
 			return false, "parent_pin_failed"
 		}
-		if pinned {
+		if pinned || !candidate.fromBaseline {
 			continue
 		}
 		isProtectedBootBase := i < candidate.parent.BaseLayers && candidate.sameRepoAsBoot
@@ -1435,7 +1587,7 @@ func probeRemoteSnapfilesBlobs(ctx context.Context, repository string, blobs []o
 	return ocitemplate.ProbeRemoteBlobsExist(ctx, repository, blobs, credFn, opts...)
 }
 
-func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
+func resolveDiffSnapshotParentFor(plan *dumpPlan, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}
@@ -1534,7 +1686,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 		return nil, "", err
 	}
 	// Never upgrade an old live instance from a template inspected only now.
-	if err := setSnapshotKernelDigest(document, state.BootKernelSHA256); err != nil {
+	if err := setSnapshotKernelProvenance(document, state.BootKernelSHA256, state.bootKernelCmdline()); err != nil {
 		return nil, "", err
 	}
 	if state.Config.Desired.RootfsBootDigest != "" {
@@ -1555,7 +1707,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 }
 
 // Preserve kernel extension fields while carrying the running VM's provenance.
-func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) error {
+func setSnapshotKernelProvenance(document map[string]json.RawMessage, sum, cmdline string) error {
 	var kernel map[string]json.RawMessage
 	if err := json.Unmarshal(document["kernel"], &kernel); err != nil {
 		return err
@@ -1567,6 +1719,9 @@ func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) er
 	if sum != "" {
 		kernel["sha256"], _ = json.Marshal(sum)
 	}
+	if cmdline != "" {
+		kernel["cmdline"], _ = json.Marshal(cmdline)
+	}
 	encoded, err := json.Marshal(kernel)
 	if err != nil {
 		return err
@@ -1575,11 +1730,22 @@ func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) er
 	return nil
 }
 
+// A mutable source tag can now name a different template. Publish the transport
+// used at launch, including MMIO for instances started before PCI was recorded.
+func setMachinePCI(machine map[string]json.RawMessage, enabled bool) {
+	if enabled {
+		machine["pciEnabled"] = json.RawMessage("true")
+	} else {
+		delete(machine, "pciEnabled")
+	}
+}
+
 func setSnapshotMachineShape(document map[string]json.RawMessage, machine artifacts.VMMachine) error {
 	fields, err := manifestSection(document, "machine")
 	if err != nil {
 		return err
 	}
+	setMachinePCI(fields, machine.PCIEnabled)
 	fields["vcpuCount"], err = json.Marshal(machine.VCPUCount)
 	if err != nil {
 		return err

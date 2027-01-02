@@ -3,8 +3,10 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +17,10 @@ import (
 	"time"
 )
 
-const execRunnerWaitDelay = 2 * time.Second
+const (
+	execRunnerWaitDelay              = 2 * time.Second
+	defaultMaxConcurrentNetNSDestroy = 16
+)
 
 // Shared iproute2 literals used to build `ip` command lines.
 const (
@@ -102,6 +107,10 @@ type LinuxNetNSDriver struct {
 	readyGatewayCIDR string
 	readyPrivateCIDR string
 	readyEgress      string
+
+	// destroySem bounds concurrent iproute2 subprocess teardowns so burst
+	// sandbox deletions do not storm the kernel's global rtnl_lock / cleanup_net.
+	destroySem chan struct{}
 }
 
 func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
@@ -136,6 +145,7 @@ func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
 		resolverPath: config.ResolverPath, ipCommand: config.IPCommand,
 		iptablesCommand: config.IPTablesCommand, iptablesRestoreCommand: config.IPTablesRestoreCommand,
 		sysctlCommand: config.SysctlCommand,
+		destroySem:    make(chan struct{}, defaultMaxConcurrentNetNSDestroy),
 	}
 }
 
@@ -273,6 +283,14 @@ func (d *LinuxNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
 	if slot == nil {
 		return nil
 	}
+	if d.destroySem != nil {
+		select {
+		case d.destroySem <- struct{}{}:
+			defer func() { <-d.destroySem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	var result error
 	// Delete the host-side veth BEFORE the namespace: its peer lives inside
 	// the netns, and deleting the namespace while the veth pair is still
@@ -294,7 +312,7 @@ func (d *LinuxNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
 		_, _ = d.runner.Run(ctx, d.ipCommand, "neigh", "del", slot.IP, netDevFlag, slot.Bridge)
 	}
 	if slot.NetNSName != "" {
-		if err := deleteNetNSWithRetry(ctx, d.runner, d.ipCommand, slot.NetNSName); err != nil && !isMissingNetworkResource(err) {
+		if err := d.deleteSlotNetNS(ctx, slot); err != nil && !isMissingNetworkResource(err) {
 			result = errors.Join(result, err)
 		}
 	}
@@ -341,7 +359,11 @@ func (d *LinuxNetNSDriver) ensureHostNetwork(ctx context.Context, slot *Slot) er
 
 func (d *LinuxNetNSDriver) ensureBridge(ctx context.Context, slot *Slot) error {
 	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "show", netDevFlag, slot.Bridge); err != nil {
-		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
+		// Without an explicit MAC, Linux can change the gateway address when a
+		// slot veth leaves the bridge, stranding other slots' neighbour entries.
+		mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0}
+		_, _ = rand.Read(mac[1:])
+		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "address", mac.String(), "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
 			return addErr
 		}
 		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", ipAddSubcommand, gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil && !isAlreadyExistsNetworkError(addrErr) {
@@ -428,6 +450,23 @@ func isMissingNetworkResource(err error) bool {
 
 func isAlreadyExistsNetworkError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file exists")
+}
+
+// deleteSlotNetNS also handles copies of a slot mount inherited through the
+// containerd state directory when a Fastlet container restarts.
+func (d *LinuxNetNSDriver) deleteSlotNetNS(ctx context.Context, slot *Slot) error {
+	if slot.NetNSPath != "" {
+		_, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, "delete", slot.NetNSName)
+		if err == nil || isMissingNetworkResource(err) {
+			return nil
+		}
+		if strings.Contains(err.Error(), "Device or resource busy") {
+			if detachErr := detachNetNSAliases(slot.NetNSPath); detachErr != nil {
+				return errors.Join(err, detachErr)
+			}
+		}
+	}
+	return deleteNetNSWithRetry(ctx, d.runner, d.ipCommand, slot.NetNSName)
 }
 
 // deleteNetNSWithRetry removes a slot network namespace. The deletion races

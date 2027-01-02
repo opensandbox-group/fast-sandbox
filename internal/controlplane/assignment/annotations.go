@@ -20,6 +20,16 @@ const (
 	SnapshotCleanupFinalizer = "sandbox.fast.io/snapshot-cleanup"
 	// AnnotationSnapshotPoolRef pins the credential scope independently of the source Sandbox.
 	AnnotationSnapshotPoolRef = "sandbox.fast.io/snapshot-pool-ref"
+	// AnnotationSnapshotSourceImage pins the source Sandbox's spec.image onto a
+	// child SandboxSnapshot so detached Publishing snapshots continue guarding
+	// their parent OCI manifestRef after the source Sandbox is deleted.
+	AnnotationSnapshotSourceImage = "sandbox.fast.io/snapshot-source-image"
+	// AnnotationSnapshotRetainArtifact, when set to "true", instructs
+	// SandboxSnapshot deletion to remove the CR and best-effort node-local
+	// state without deleting the published remote OCI manifest.
+	AnnotationSnapshotRetainArtifact = "sandbox.fast.io/snapshot-retain-artifact"
+	// SnapshotRetainArtifactTrue is the enabled value for AnnotationSnapshotRetainArtifact.
+	SnapshotRetainArtifactTrue = "true"
 	// LabelCreatedBy records which component created the sandbox.
 	LabelCreatedBy = "sandbox.fast.io/created-by"
 	// AnnotationRequestID stores the FastPath Create idempotency key.
@@ -229,6 +239,22 @@ func ResolvedResourceAnnotations(policyHash string, resources *fastletapi.Resolv
 		AnnotationResolvedLimitCPU:      resources.Limits.CPU,
 		AnnotationResolvedLimitMemory:   resources.Limits.Memory,
 	}
+}
+
+// ValidateResolvedResourceAnnotations verifies that any previously recorded
+// resolved-resource annotations still match the newly resolved policy and
+// resources, rejecting post-assignment resource intent mutations (for example
+// patching spec.resources while a ResourceAware Sandbox is paused).
+func ValidateResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, policyHash string, resources *fastletapi.ResolvedSandboxResources) error {
+	if sandbox == nil || resources == nil || len(sandbox.Annotations) == 0 {
+		return nil
+	}
+	for name, want := range ResolvedResourceAnnotations(policyHash, resources) {
+		if got, recorded := sandbox.Annotations[name]; recorded && got != want {
+			return fmt.Errorf("Sandbox resource intent changed after assignment: annotation %s=%q, resolved value=%q", name, got, want)
+		}
+	}
+	return nil
 }
 
 // ProjectResolvedResourceAnnotations applies the canonical diagnostic

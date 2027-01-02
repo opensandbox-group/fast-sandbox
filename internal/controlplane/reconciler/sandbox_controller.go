@@ -23,6 +23,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
@@ -33,6 +34,7 @@ const (
 	FinalizerName           = assignment.CleanupFinalizer
 	DefaultRequeueInterval  = 5 * time.Second
 	ReadyRequeueInterval    = 30 * time.Second
+	PausedRequeueInterval   = time.Hour
 	DeletionPollInterval    = time.Second
 	ObservationPollInterval = time.Second
 	// SandboxPlacementAffinityManifestRefIndex indexes Sandboxes carrying a
@@ -58,6 +60,18 @@ type SandboxReconciler struct {
 	// executed before declaring CheckpointPublishLost. Nil uses the Pool's
 	// compiled registry Secret.
 	ProbeRemoteCheckpoint func(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) (bool, error)
+
+	// Retention configures paused checkpoint retention, resume defaults, and
+	// pause capture timeout/rollback grace. Zero uses lifecycle.DefaultRetentionConfig().
+	Retention lifecycle.RetentionConfig
+
+	// OnSandboxFinalizerRemoved is invoked after CleanupFinalizer is removed on
+	// deletion so an in-process VolumeClaimTracker releases claims immediately.
+	OnSandboxFinalizerRemoved func(namespace, name string, uid types.UID)
+}
+
+func (r *SandboxReconciler) retentionConfig() lifecycle.RetentionConfig {
+	return r.Retention.Normalized()
 }
 
 func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
@@ -86,13 +100,46 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if resetPending(&sandbox) {
 		return r.reconcileReset(ctx, orchestrator, &sandbox)
 	}
-	if expirationPending(&sandbox, r.now()) {
-		return r.reconcileExpiration(ctx, orchestrator, &sandbox)
+	// Deferred expired-assignment cleanup runs for already-superseded generations
+	// whose assignment and route generations were already released; advance it
+	// opportunistically without blocking recovery of the new generation.
+	cleanupPending, cleanupErr := r.reconcileExpiredCleanup(ctx, orchestrator, &sandbox)
+	if cleanupErr != nil {
+		klog.FromContext(ctx).Error(cleanupErr, "Deferred expired-assignment cleanup will retry while Sandbox reconciles", "sandbox", sandbox.Name)
+		cleanupPending = true
 	}
-	if terminalRuntimeFailureRecorded(&sandbox) {
-		return r.reconcileTerminalRuntimeFailure(ctx, orchestrator, &sandbox)
+	result, err := r.reconcileActive(ctx, orchestrator, request, &sandbox)
+	if cleanupPending && err == nil && !result.Requeue && (result.RequeueAfter == 0 || result.RequeueAfter > DeletionPollInterval) {
+		result.RequeueAfter = DeletionPollInterval
 	}
-	if terminalCheckpointPublishLost(&sandbox) {
+	return result, err
+}
+
+func (r *SandboxReconciler) reconcileActive(ctx context.Context, orchestrator *orchestration.Orchestrator, request ctrl.Request, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	if sandbox.Annotations[lifecycle.AnnotationExpiration] != "" {
+		return r.reconcileExpiration(ctx, orchestrator, sandbox)
+	}
+	if err := r.reconcilePauseLifecycle(ctx, orchestrator, sandbox); err != nil {
+		var invalidResume *invalidDeclarativeResumeError
+		if errors.As(err, &invalidResume) {
+			if expirationPending(sandbox, r.now(), r.retentionConfig()) {
+				return r.reconcileExpiration(ctx, orchestrator, sandbox)
+			}
+			deadline := lifecycle.EffectiveExpiration(sandbox, r.retentionConfig())
+			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), PausedRequeueInterval)}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if expirationPending(sandbox, r.now(), r.retentionConfig()) {
+		return r.reconcileExpiration(ctx, orchestrator, sandbox)
+	}
+	if terminalRuntimeFailureRecorded(sandbox) {
+		return r.reconcileTerminalRuntimeFailure(ctx, orchestrator, sandbox)
+	}
+	if terminalCheckpointPublishLost(sandbox) {
+		return ctrl.Result{}, nil
+	}
+	if lifecycle.PausedExpired(sandbox) {
 		return ctrl.Result{}, nil
 	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && orchestrator.FastPathPauseActive(request.NamespacedName) {
@@ -101,17 +148,23 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	// A persisted checkpoint commits the release. A concurrent Resume must
 	// not ensure the old identity while deletion/assignment cleanup is pending.
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing && sandbox.Status.Runtime.Checkpoint != nil {
-		return r.releasePausedRuntime(ctx, orchestrator, &sandbox, sandbox.Status.Runtime.Checkpoint.CheckpointID)
+		return r.releasePausedRuntime(ctx, orchestrator, sandbox, sandbox.Status.Runtime.Checkpoint.CheckpointID)
+	}
+	if orchestrator.FastPathResumeActive(request.NamespacedName) {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
-		if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, &sandbox); relErr != nil {
+		if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, sandbox); relErr != nil {
 			return ctrl.Result{}, relErr
 		} else {
-			sandbox = *released
+			sandbox = released
 		}
-		return r.reconcilePause(ctx, orchestrator, &sandbox)
+		if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || sandbox.DeletionTimestamp != nil || resetPending(sandbox) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return r.reconcilePause(ctx, orchestrator, sandbox)
 	}
-	return r.reconcileEnsure(ctx, orchestrator, &sandbox)
+	return r.reconcileEnsure(ctx, orchestrator, sandbox)
 }
 
 // reconcileTerminalRuntimeFailure acknowledges a Fastlet-retained terminal
@@ -248,6 +301,7 @@ func (r *SandboxReconciler) placementAffinitySnapshotSucceeded(ctx context.Conte
 			return false, err
 		}
 	}
+	manifestRef = CanonicalOCIReference(manifestRef)
 	if manifestRef == "" {
 		return false, nil
 	}
@@ -261,7 +315,7 @@ func (r *SandboxReconciler) placementAffinitySnapshotSucceeded(ctx context.Conte
 	}
 	for index := range list.Items {
 		item := &list.Items[index]
-		if item.DeletionTimestamp.IsZero() && item.Status.ManifestRef == manifestRef && item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
+		if item.DeletionTimestamp.IsZero() && CanonicalOCIReference(item.Status.ManifestRef) == manifestRef && item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
 			return true, nil
 		}
 	}
@@ -310,6 +364,12 @@ func (r *SandboxReconciler) handleAssignError(ctx context.Context, orchestrator 
 		}
 		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
 	}
+	if reason, rejected := volumeRejectionReason(err); rejected {
+		if statusErr := r.markVolumesRejected(ctx, sandbox, reason, err.Error()); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
 	if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
 		if statusErr := r.markAssignedFastletUnavailable(ctx, sandbox); statusErr != nil {
 			return ctrl.Result{}, statusErr
@@ -349,7 +409,7 @@ func (r *SandboxReconciler) handleEnsureAffinityRejection(ctx context.Context, o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -399,7 +459,7 @@ func (r *SandboxReconciler) handlePublishingLocalArtifactUnavailable(ctx context
 	case publishingProbePromoted:
 		return ctrl.Result{Requeue: true}, nil
 	case publishingProbeLost:
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 	}
 	lost, podErr := r.checkpointPodLost(ctx, assigned)
 	if podErr != nil {
@@ -436,7 +496,7 @@ func (r *SandboxReconciler) handleEnsurePodLost(ctx context.Context, orchestrato
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		default:
@@ -459,7 +519,7 @@ func (r *SandboxReconciler) handleEnsureAssignedUnavailable(ctx context.Context,
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -496,7 +556,7 @@ func (r *SandboxReconciler) handleEnsureExplicitReschedule(ctx context.Context, 
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -543,6 +603,19 @@ func (r *SandboxReconciler) handleEnsureRuntimeError(ctx context.Context, orches
 	}
 	if explicitReschedule(err) {
 		return r.handleEnsureExplicitReschedule(ctx, orchestrator, assigned, err)
+	}
+	// If a FastPath resume tombstoned its rejected assignment on Fastlet and
+	// exited before clearing AnnotationAssignment, ClearAssignment advances the
+	// consumed fences so the next reconcile restores the checkpoint on a fresh
+	// tuple instead of retrying the tombstoned identity forever.
+	var fenced *fastletapi.FastletError
+	if errors.As(err, &fenced) && fenced.Code == fastletapi.ErrorGenerationFenced &&
+		assigned.Status.Runtime.State != apiv1alpha2.RuntimeReady &&
+		orchestration.ResumeCheckpoint(assigned) != nil {
+		if _, clearErr := orchestrator.ClearAssignment(ctx, assigned, false); clearErr != nil {
+			return ctrl.Result{}, clearErr
+		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 	var failure *fastletapi.FastletError
 	if errors.As(err, &failure) && failure.Code == fastletapi.ErrorInProgress {
@@ -601,7 +674,7 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		}
@@ -656,15 +729,20 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 	}
 	if observed.Runtime.State == fastletapi.RuntimeStateFailed {
-		persisted, err := r.persistTerminalRuntimeFailure(ctx, assigned, observed)
+		if observed.Runtime.CheckpointPreserved && orchestration.ResumeCheckpoint(assigned) != nil {
+			return r.rollbackPreLaunchColdResumeFailure(ctx, orchestrator, assigned, observed)
+		}
+		persisted, prevPublishing, err := r.persistTerminalRuntimeFailure(ctx, assigned, observed)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if !persisted {
 			return ctrl.Result{Requeue: true}, nil
 		}
+		cancelSupersededPublishingUpload(ctx, orchestrator, assigned, prevPublishing)
 	} else {
-		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) {
+		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) ||
+			orchestrator.FastPathResumeActive(client.ObjectKeyFromObject(assigned)) {
 			return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 		}
 		if isSupersededDetachedCheckpoint(assigned, observed.ActiveCheckpointUID) {
@@ -701,7 +779,13 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		klog.FromContext(ctx).Info("sandbox assigned and runtime observed", "sandbox", sandbox.Name, "fastlet", assigned.Status.Placement.FastletName, "runtimeState", observed.Runtime.State)
 	}
 	if observationReady(assigned, observed) {
-		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		requeueAfter := ReadyRequeueInterval
+		if assigned.Spec.State != apiv1alpha2.SandboxStatePaused {
+			if deadline := effectiveExpiration(assigned, r.retentionConfig()); deadline != nil {
+				requeueAfter = lifecycle.RequeueAfterForExpiration(deadline, r.now(), ReadyRequeueInterval)
+			}
+		}
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 }
@@ -871,16 +955,31 @@ func ensureStatusSuperseded(assigned, current *apiv1alpha2.Sandbox) bool {
 
 // persistTerminalRuntimeFailure revalidates the durable assignment on every
 // status-update retry. A Failed observation from G7 must never be attached to
-// a concurrently persisted G8 assignment.
-func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) (bool, error) {
+// a concurrently persisted G8 assignment. When clearing a Publishing checkpoint
+// on terminal resume failure, it returns the prior checkpoint so the caller can
+// cancel the detached upload after the CAS succeeds.
+func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) (bool, *apiv1alpha2.CheckpointStatus, error) {
 	persisted := false
+	var prevPublishing *apiv1alpha2.CheckpointStatus
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		prevPublishing = nil
 		var current apiv1alpha2.Sandbox
 		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return err
 		}
 		if current.UID != sandbox.UID {
 			return assignment.ErrAssignmentAnnotationChanged
+		}
+		// Fence against a concurrent pause or checkpoint transition (e.g., a
+		// FastPath pause capturing a Publishing checkpoint on the source
+		// assignment before runtime release) so a stale Failed observation
+		// never wipes or cancels an unconsumed checkpoint.
+		if ensureStatusSuperseded(sandbox, &current) {
+			return nil
+		}
+		if sandbox.Status.Runtime.Checkpoint != nil && current.Status.Runtime.Checkpoint != nil &&
+			sandbox.Status.Runtime.Checkpoint.CheckpointID != current.Status.Runtime.Checkpoint.CheckpointID {
+			return nil
 		}
 		envelope, err := assignment.AssignmentFromAnnotation(&current)
 		if err != nil {
@@ -890,6 +989,9 @@ func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, s
 			return nil
 		}
 		before := current.DeepCopy().Status
+		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) {
+			prevPublishing = current.Status.Runtime.Checkpoint.DeepCopy()
+		}
 		orchestration.ProjectObservedStatus(&current.Status, &current, observed)
 		projectResumeFromCheckpoint(&current.Status, &current, observed)
 		current.Status.ObservedGeneration = current.Generation
@@ -903,7 +1005,10 @@ func (r *SandboxReconciler) persistTerminalRuntimeFailure(ctx context.Context, s
 		persisted = true
 		return nil
 	})
-	return persisted, err
+	if err != nil || !persisted {
+		return persisted, nil, err
+	}
+	return true, prevPublishing, nil
 }
 
 func observedMatchesAssignment(sandbox *apiv1alpha2.Sandbox, envelope *assignment.AssignmentEnvelope, observed *fastletapi.SandboxStatus) bool {
@@ -1003,6 +1108,26 @@ func (r *SandboxReconciler) markActionDesiredStateInvalid(ctx context.Context, s
 	})
 }
 
+func volumeRejectionReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, apiv1alpha2.ErrVolumesInvalid):
+		return "InvalidVolumes", true
+	case errors.Is(err, orchestration.ErrVolumesUnsupported):
+		return "VolumesUnsupported", true
+	default:
+		return "", false
+	}
+}
+
+func (r *SandboxReconciler) markVolumesRejected(ctx context.Context, sandbox *apiv1alpha2.Sandbox, reason, message string) error {
+	if sandbox.Status.Placement.FastletName == "" {
+		return r.markPending(ctx, sandbox, reason, message)
+	}
+	return r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+		setSandboxReadyCondition(status, sandbox.Generation, reason, message)
+	})
+}
+
 func observationReady(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) bool {
 	if sandbox == nil || observed == nil || observed.Runtime.State != fastletapi.RuntimeStateReady ||
 		observed.DataPlane.State != fastletapi.DataPlaneStateReady || observed.AppliedGeneration != sandbox.Generation ||
@@ -1023,10 +1148,7 @@ func observationReady(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.Sandbox
 }
 
 func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
+	now := r.now()
 	timeout := time.Duration(sandbox.Spec.RecoveryTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -1052,6 +1174,9 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 			sandbox = released
 		}
 		if sandbox.Status.Placement.FastletName != "" {
+			if err := r.ensureVolumeReconcilePendingMarked(ctx, orchestrator, sandbox); err != nil {
+				return ctrl.Result{}, err
+			}
 			if _, err := orchestrator.ClearAssignment(ctx, sandbox, true); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -1067,66 +1192,155 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 
 func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
+		if r.OnSandboxFinalizerRemoved != nil {
+			r.OnSandboxFinalizerRemoved(sandbox.Namespace, sandbox.Name, sandbox.UID)
+		}
 		return ctrl.Result{}, nil
 	}
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, sandbox.Status.Runtime.Checkpoint.DeepCopy())
 	}
-	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+	cleanupPending, cleanupErr := r.reconcileExpiredCleanup(ctx, orchestrator, sandbox)
+	claimPending, claimErr := r.reconcileDeletingExpirationClaim(ctx, orchestrator, sandbox)
+	currentDone := false
+	currentPodLost := false
+	var currentErr error
+	// Always attempt deleting the current live assignment even if an older
+	// deferred cleanup Fastlet is temporarily unreachable, while keeping the
+	// finalizer until every cleanup finishes.
+	if sandbox.Annotations[assignment.AnnotationAssignment] != "" || (!claimPending && claimErr == nil) {
+		currentDone, currentPodLost, currentErr = r.ensureRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, false)
 	}
-	if !done {
-		if statusErr := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-			setControllerStates(status, apiv1alpha2.RuntimeStopping, apiv1alpha2.DataPlaneDraining, "Sandbox deletion is in progress")
-			setSandboxReadyCondition(status, sandbox.Generation, "Deleting", "Sandbox deletion is in progress")
-		}); statusErr != nil {
-			klog.FromContext(ctx).Error(statusErr, "Failed to project deletion-in-progress status", "sandbox", sandbox.Name)
+	// When any generation's runtime absence was confirmed via Fastlet Pod loss
+	// rather than live Fastlet Release, clear the remaining assignment/placement
+	// so needsUnassignedVolumeCleanup and NodeJanitor.isSandboxAlive agree that
+	// the deleting Sandbox's volume leases must be reclaimed before finalizer removal.
+	hasPlacement := sandbox.Annotations[assignment.AnnotationAssignment] != "" || sandbox.Status.Placement.FastletName != ""
+	if currentDone && currentErr == nil && len(sandbox.Spec.Volumes) > 0 && hasPlacement && (currentPodLost || lifecycle.VolumeReconcilePending(sandbox)) {
+		cleared, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false)
+		if clearErr != nil {
+			currentErr = clearErr
+		} else {
+			sandbox = cleared
 		}
-		return ctrl.Result{RequeueAfter: DeletionPollInterval}, nil
 	}
-	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	var volumeErr error
+	if currentDone && currentErr == nil && !cleanupPending && cleanupErr == nil && !claimPending && claimErr == nil && needsUnassignedVolumeCleanup(sandbox) {
+		volumeErr = orchestrator.ReconcileDeletedSandboxVolumes(ctx, sandbox)
+	}
+	combinedErr := errors.Join(cleanupErr, claimErr, currentErr, volumeErr)
+	if combinedErr != nil || cleanupPending || claimPending || !currentDone {
+		r.projectDeletionInProgress(ctx, sandbox)
+		return ctrl.Result{RequeueAfter: DeletionPollInterval}, combinedErr
+	}
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if current.UID != sandbox.UID || current.Annotations[assignment.AnnotationAssignment] != sandbox.Annotations[assignment.AnnotationAssignment] {
+		if current.UID != sandbox.UID ||
+			current.Annotations[assignment.AnnotationAssignment] != sandbox.Annotations[assignment.AnnotationAssignment] ||
+			current.Annotations[annotationExpirationCleanup] != "" ||
+			current.Annotations[lifecycle.AnnotationExpiration] != "" {
 			return assignment.ErrAssignmentAnnotationChanged
 		}
 		controllerutil.RemoveFinalizer(&current, FinalizerName)
 		return r.Update(ctx, &current)
 	})
+	if err == nil && r.OnSandboxFinalizerRemoved != nil {
+		r.OnSandboxFinalizerRemoved(sandbox.Namespace, sandbox.Name, sandbox.UID)
+	}
+	return ctrl.Result{}, err
+}
+
+func needsUnassignedVolumeCleanup(sandbox *apiv1alpha2.Sandbox) bool {
+	if sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return false
+	}
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	if err != nil || envelope != nil || sandbox.Status.Placement.FastletName != "" {
+		return false
+	}
+	return sandboxHadVolumeAdmission(sandbox)
+}
+
+// sandboxHadVolumeAdmission distinguishes previously admitted Sandboxes
+// (Paused, Resuming/Publishing/Failed-from-checkpoint, PausedExpired, or Reset)
+// from declaratively created Sandboxes that were never admitted (such as
+// VolumesUnsupported rejections) so deleting never-admitted Sandboxes never
+// blocks on optional volumeReconcile Fastlets.
+func sandboxHadVolumeAdmission(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox.Status.Runtime.Generation >= apiv1alpha2.InitialInstanceGeneration ||
+		sandbox.Status.Runtime.Checkpoint != nil ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
+		lifecycle.PausedExpired(sandbox) ||
+		lifecycle.VolumeReconcilePending(sandbox)
+}
+
+func (r *SandboxReconciler) ensureVolumeReconcilePendingMarked(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil || len(sandbox.Spec.Volumes) == 0 || lifecycle.VolumeReconcilePending(sandbox) {
+		return nil
+	}
+	durable := r.durableClient(orchestrator)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != sandbox.UID || len(current.Spec.Volumes) == 0 || lifecycle.VolumeReconcilePending(&current) {
+			return nil
+		}
+		lifecycle.MarkVolumeReconcilePending(&current)
+		if err := durable.Update(ctx, &current); err != nil {
+			return err
+		}
+		if sandbox.Annotations == nil {
+			sandbox.Annotations = make(map[string]string)
+		}
+		sandbox.Annotations[lifecycle.AnnotationVolumeReconcilePending] = current.Annotations[lifecycle.AnnotationVolumeReconcilePending]
+		sandbox.ResourceVersion = current.ResourceVersion
+		return nil
+	})
+}
+
+func (r *SandboxReconciler) projectDeletionInProgress(ctx context.Context, sandbox *apiv1alpha2.Sandbox) {
+	if statusErr := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+		setControllerStates(status, apiv1alpha2.RuntimeStopping, apiv1alpha2.DataPlaneDraining, "Sandbox deletion is in progress")
+		setSandboxReadyCondition(status, sandbox.Generation, "Deleting", "Sandbox deletion is in progress")
+	}); statusErr != nil {
+		klog.FromContext(ctx).Error(statusErr, "Failed to project deletion-in-progress status", "sandbox", sandbox.Name)
+	}
 }
 
 func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
-	var prevPublishing *apiv1alpha2.CheckpointStatus
-	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
-		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
+	claim, encoded, err := r.claimExpiration(ctx, orchestrator, sandbox)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
-	if err != nil || !done {
-		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+	if claim == nil {
+		return ctrl.Result{}, nil
 	}
-	if sandbox.Status.Placement.FastletName != "" {
-		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
-		if err != nil {
-			return ctrl.Result{}, err
+	if detached, err := r.deferExpirationCleanup(ctx, orchestrator, sandbox, claim, encoded); err != nil {
+		return ctrl.Result{}, err
+	} else if detached {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	target, err := expirationTarget(sandbox, claim)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	podLost := false
+	if claim.Assignment != "" {
+		done, lost, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, target, false)
+		if err != nil || !done {
+			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
 		}
-		sandbox = cleared
+		podLost = lost
 	}
-	err = r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		// An expired Sandbox is terminal: a recorded checkpoint cannot be
-		// resumed any more. Store objects stay for store-lifecycle GC.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		setControllerStates(status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, "Sandbox desired lifetime expired")
-		setSandboxReadyCondition(status, sandbox.Generation, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-	})
-	if err == nil && prevPublishing != nil {
-		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
+	if err := r.completeExpiration(ctx, orchestrator, sandbox, claim, encoded, podLost); err != nil {
+		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, err
+	return ctrl.Result{}, nil
 }
 
 func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
@@ -1135,14 +1349,40 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 	} else {
 		sandbox = released
 	}
+	// Read the durable object before deciding whether a runtime/assignment
+	// exists: a concurrent FastPath Create or Resume may have written
+	// AnnotationAssignment before status.placement was projected.
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	resetTarget := sandbox.Spec.ResetRevision.DeepCopy()
+	if fresh.Spec.ResetRevision != nil {
+		resetTarget = fresh.Spec.ResetRevision.DeepCopy()
+	}
+	sandbox = &fresh
 	var prevPublishing *apiv1alpha2.CheckpointStatus
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
 	}
-	if sandbox.Status.Placement.FastletName != "" {
-		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return ctrl.Result{}, envErr
+	}
+	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
+		done, podLost, err := r.ensureRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, false)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+		}
+		if podLost {
+			if err := r.ensureVolumeReconcilePendingMarked(ctx, orchestrator, sandbox); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
 		if err != nil {
@@ -1150,25 +1390,82 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 		}
 		sandbox = cleared
 	}
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		if status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
-			status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
-		}
-		// Reset starts a fresh instance: the previous pause lineage and its
-		// checkpoint are dropped.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		status.Runtime.AcceptedResetRevision = sandbox.Spec.ResetRevision.DeepCopy()
-		setControllerStates(status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
-		setSandboxReadyCondition(status, sandbox.Generation, "ResetRequested", "Sandbox reset is pending")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, "ResetRequested", "Sandbox reset is pending")
-	}); err != nil {
+	if err := r.clearLifecycleRecords(ctx, orchestrator, sandbox); err != nil {
 		return ctrl.Result{}, err
+	}
+	committed, err := r.commitResetStatus(ctx, durable, sandbox, resetTarget)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	if prevPublishing != nil {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
 	}
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// commitResetStatus accepts spec.resetRevision only when no durable assignment
+// exists on the live Sandbox. If a concurrent FastPath Create or Resume wrote a
+// new assignment after cleanup, this returns committed=false so the next
+// reconcile deletes and clears that assignment before accepting the reset.
+func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox, resetRevision *metav1.Time) (bool, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
+			committed = false
+			return nil
+		}
+		effectiveReset := resetRevision
+		if current.Spec.ResetRevision != nil {
+			if !resetPending(&current) {
+				committed = false
+				return nil
+			}
+			effectiveReset = current.Spec.ResetRevision
+		}
+		if effectiveReset == nil {
+			committed = false
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if envelope != nil || current.Status.Placement.FastletName != "" {
+			committed = false
+			return nil
+		}
+		if current.Status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
+			current.Status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
+		}
+		// Reset starts a fresh instance: the previous pause lineage and its
+		// checkpoint are dropped.
+		current.Status.Runtime.Checkpoint = nil
+		current.Status.Runtime.PausedExpireTime = nil
+		current.Status.Runtime.PauseAttempt = 0
+		current.Status.Runtime.AcceptedResetRevision = effectiveReset.DeepCopy()
+		setControllerStates(&current.Status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
+		setSandboxReadyCondition(&current.Status, current.Generation, "ResetRequested", "Sandbox reset is pending")
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, "ResetRequested", "Sandbox reset is pending")
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
 }
 
 func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
@@ -1180,73 +1477,118 @@ func (r *SandboxReconciler) ensurePausedRuntimeDeleted(ctx context.Context, orch
 }
 
 func (r *SandboxReconciler) ensureRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
+	done, _, err := r.ensureRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, releasePaused)
+	return done, err
+}
+
+func (r *SandboxReconciler) ensureRuntimeDeletedWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, bool, error) {
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if envelope == nil {
+		if sandbox != nil && sandbox.Status.Placement.FastletName != "" {
+			if len(sandbox.Spec.Volumes) > 0 && lifecycle.VolumeReconcilePending(sandbox) {
+				return true, true, nil
+			}
+			lost, podErr := r.assignedPodLost(ctx, sandbox)
+			if podErr != nil {
+				return false, false, podErr
+			}
+			if lost {
+				return true, true, nil
+			}
+		}
 		// Status-only placement is not sufficient proof of an absent runtime.
 		_, err := assignment.EffectiveAssignment(sandbox)
-		return err == nil, err
+		return err == nil, false, err
 	}
 	// Deletion must also work before status is populated or when its projection
-	// lags a candidate switch. Repair only the projection, not the assignment.
-	projected, err := assignment.ProjectAssignmentToStatus(ctx, r.Client, client.ObjectKeyFromObject(sandbox))
-	if err != nil {
-		return false, err
+	// lags a candidate switch. Repair only the projection, never adopt a newer
+	// assignment that replaced the one being deleted. When normal deletion
+	// already sees a matching projection in the informer cache, skip the
+	// uncached API-server GET on every poll; finalizer removal remains fenced
+	// by ResourceVersion and AnnotationAssignment equality.
+	if releasePaused || !assignment.StatusMatchesEnvelope(sandbox, *envelope) {
+		projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
+		if err != nil {
+			return false, false, err
+		}
+		if projected.UID != sandbox.UID {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
+		if err != nil {
+			return false, false, err
+		}
+		if projectedEnv == nil || *projectedEnv != *envelope {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
+			return false, false, assignment.ErrAssignmentAnnotationChanged
+		}
+		*sandbox = *projected
 	}
-	if projected.UID != sandbox.UID {
-		return false, assignment.ErrAssignmentAnnotationChanged
-	}
-	*sandbox = *projected
-	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, releasePaused)
+	return r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, releasePaused)
 }
 
 // ensureAssignedRuntimeDeleted cleans up one already-resolved assignment. A
 // missing or replaced owning Pod completes acknowledgement without changing
 // the durable Sandbox decision; temporary registry loss does not.
 func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
-	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, false)
+	done, _, err := r.ensureAssignedRuntimeDeletedWithLoss(ctx, orchestrator, sandbox, false)
+	return done, err
 }
 
-func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
+func sandboxNeedsSyncDeleteWait(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && len(sandbox.Spec.Volumes) > 0
+}
+
+func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithLoss(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
+	var (
+		released bool
+		err      error
+	)
 	if releasePaused {
-		released, err := orchestrator.DeletePausedRuntime(ctx, sandbox)
-		if err != nil {
-			if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
-				return r.assignedPodLost(ctx, sandbox)
-			}
-			return false, err
-		}
-		if released {
-			return true, nil
-		}
-	} else if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
+		released, err = orchestrator.DeletePausedRuntime(ctx, sandbox)
+	} else if sandboxNeedsSyncDeleteWait(sandbox) {
+		// Wait synchronously only when CleanupFinalizer removal gates volume
+		// claim release or unassigned volume cleanup; non-volume Sandboxes use
+		// non-blocking DeleteRuntime so reconciler workers fan out bulk drains.
+		released, err = orchestrator.DeleteRuntimeAndWait(ctx, sandbox)
+	} else {
+		err = orchestrator.DeleteRuntime(ctx, sandbox)
+	}
+	if err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
-			return r.assignedPodLost(ctx, sandbox)
+			lost, podErr := r.assignedPodLost(ctx, sandbox)
+			return lost, lost, podErr
 		}
-		return false, err
+		return false, false, err
+	}
+	if released {
+		return true, false, nil
 	}
 	gone, inspectErr := orchestrator.RuntimeGone(ctx, sandbox)
 	if gone {
-		return true, nil
+		return true, false, nil
 	}
 	if inspectErr != nil {
 		if errors.Is(inspectErr, orchestration.ErrAssignedFastletUnavailable) {
 			lost, podErr := r.assignedPodLost(ctx, sandbox)
 			if podErr != nil {
-				return false, podErr
+				return false, false, podErr
 			}
 			if lost {
-				return true, nil
+				return true, true, nil
 			}
-			return false, inspectErr
+			return false, false, inspectErr
 		}
-		return false, inspectErr
+		return false, false, inspectErr
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func resetPending(sandbox *apiv1alpha2.Sandbox) bool {
@@ -1256,22 +1598,12 @@ func resetPending(sandbox *apiv1alpha2.Sandbox) bool {
 	return sandbox.Status.Runtime.AcceptedResetRevision == nil || sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
 }
 
-func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
-	expiration := effectiveExpiration(sandbox)
-	return expiration != nil && !now.Before(expiration.Time)
+func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg lifecycle.RetentionConfig) bool {
+	return lifecycle.Expired(sandbox, now, cfg)
 }
 
-// effectiveExpiration treats a reset revision newer than the absolute expiry as
-// an explicit recovery override. A later ExpireTime still takes effect because
-// it is newer than the accepted reset revision.
-func effectiveExpiration(sandbox *apiv1alpha2.Sandbox) *metav1.Time {
-	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
-		return nil
-	}
-	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
-		return nil
-	}
-	return sandbox.Spec.ExpireTime
+func effectiveExpiration(sandbox *apiv1alpha2.Sandbox, cfg lifecycle.RetentionConfig) *metav1.Time {
+	return lifecycle.EffectiveExpiration(sandbox, cfg)
 }
 
 func explicitReschedule(err error) bool {
@@ -1344,6 +1676,7 @@ func SandboxPlacementAffinityManifestRefIndexValues(object client.Object) []stri
 	if manifestRef == "" {
 		manifestRef = sandbox.Spec.Image
 	}
+	manifestRef = CanonicalOCIReference(manifestRef)
 	if manifestRef == "" {
 		return nil
 	}
@@ -1376,8 +1709,12 @@ func (r *SandboxReconciler) mapSnapshotToSandboxes(ctx context.Context, object c
 	if !ok || !snapshot.DeletionTimestamp.IsZero() || snapshot.Status.Phase != apiv1alpha2.SandboxSnapshotPhaseSucceeded || snapshot.Status.ManifestRef == "" {
 		return nil
 	}
+	manifestRef := CanonicalOCIReference(snapshot.Status.ManifestRef)
+	if manifestRef == "" {
+		return nil
+	}
 	var list apiv1alpha2.SandboxList
-	if err := r.List(ctx, &list, client.InNamespace(snapshot.Namespace), client.MatchingFields{SandboxPlacementAffinityManifestRefIndex: snapshot.Status.ManifestRef}); err != nil {
+	if err := r.List(ctx, &list, client.InNamespace(snapshot.Namespace), client.MatchingFields{SandboxPlacementAffinityManifestRefIndex: manifestRef}); err != nil {
 		klog.FromContext(ctx).Error(err, "Failed to list Sandboxes for Succeeded SandboxSnapshot event",
 			"snapshot", snapshot.Name, "namespace", snapshot.Namespace)
 		return nil

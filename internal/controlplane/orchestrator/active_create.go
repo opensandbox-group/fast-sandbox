@@ -61,3 +61,32 @@ func (o *Orchestrator) FastPathPauseActive(key types.NamespacedName) bool {
 	defer o.activePausesMu.Unlock()
 	return o.activePauses[key] > 0
 }
+
+// BeginFastPathResume marks synchronous ResumeSandbox RPC ownership so the
+// colocated reconciler yields status, checkpoint probe, placement, and runtime
+// mutations until the RPC exits. This is process-local coordination; durable
+// assignment CAS still fences separate processes, and a crash drops the
+// tracker so the controller finishes convergence seamlessly.
+func (o *Orchestrator) BeginFastPathResume(key types.NamespacedName) func() {
+	o.activeResumesMu.Lock()
+	if o.activeResumes == nil {
+		o.activeResumes = make(map[types.NamespacedName]int)
+	}
+	o.activeResumes[key]++
+	o.activeResumesMu.Unlock()
+	return sync.OnceFunc(func() {
+		o.activeResumesMu.Lock()
+		defer o.activeResumesMu.Unlock()
+		if o.activeResumes[key] <= 1 {
+			delete(o.activeResumes, key)
+		} else {
+			o.activeResumes[key]--
+		}
+	})
+}
+
+func (o *Orchestrator) FastPathResumeActive(key types.NamespacedName) bool {
+	o.activeResumesMu.Lock()
+	defer o.activeResumesMu.Unlock()
+	return o.activeResumes[key] > 0
+}

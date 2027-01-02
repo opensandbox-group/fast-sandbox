@@ -32,6 +32,7 @@ func (f *captureFixture) step(s string) error {
 	}
 	return nil
 }
+
 func (f *captureFixture) Verify(context.Context) (rootfsCaptureBoundary, error) {
 	err := f.step("verify")
 	if f.afterVerify != nil {
@@ -46,6 +47,7 @@ func (f *captureFixture) Resume(ctx context.Context) error {
 	f.recovered = ctx.Err() == nil
 	return f.step("resume")
 }
+
 func (f *captureFixture) FreezeAndWait(_ context.Context, request guestcontrol.Request) (guestcontrol.Response, error) {
 	r := captureResponse(request, guestcontrol.Held)
 	if f.mutateFreeze != nil {
@@ -53,6 +55,7 @@ func (f *captureFixture) FreezeAndWait(_ context.Context, request guestcontrol.R
 	}
 	return r, f.step("freeze")
 }
+
 func (f *captureFixture) ThawAndWait(ctx context.Context, request guestcontrol.Request) (guestcontrol.Response, error) {
 	if ctx.Err() != nil {
 		return guestcontrol.Response{}, ctx.Err()
@@ -63,6 +66,7 @@ func (f *captureFixture) ThawAndWait(ctx context.Context, request guestcontrol.R
 	}
 	return r, f.step("thaw")
 }
+
 func (f *captureFixture) transaction() rootfsCapture {
 	f.boundary = rootfsCaptureBoundary{IOEngine: "Sync", Filesystem: "ext4", FilesystemExclusive: true}
 	return rootfsCapture{
@@ -103,6 +107,7 @@ func TestRootfsCaptureRecovery(t *testing.T) {
 		})
 	}
 }
+
 func TestRootfsCaptureCanceledFlushWaitsBeforeRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -134,9 +139,12 @@ func TestRootfsCaptureRequiresQualifiedBoundary(t *testing.T) {
 		name, engine, fs string
 		exclusive, ok    bool
 	}{
-		{"sync", "Sync", "ext4", true, true}, {"async", "Async", "ext4", true, true},
-		{"unknown", "", "ext4", true, false}, {"unsupported", "Other", "ext4", true, false},
-		{"raw-writer", "Async", "ext4", false, false}, {"unqualified-fs", "Async", "xfs", true, false},
+		{"sync", "Sync", "ext4", true, true},
+		{"async", "Async", "ext4", true, true},
+		{"unknown", "", "ext4", true, false},
+		{"unsupported", "Other", "ext4", true, false},
+		{"raw-writer", "Async", "ext4", false, false},
+		{"unqualified-fs", "Async", "xfs", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &captureFixture{}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,19 +26,29 @@ const (
 	ociMaxConcurrentUploadsEnv        = "FAST_SANDBOX_OCI_MAX_CONCURRENT_UPLOADS"
 	ociProvisionalCheckpointEnv       = "FAST_SANDBOX_OCI_PROVISIONAL_CHECKPOINT"
 	ociMaxConcurrentPacksEnv          = "FAST_SANDBOX_OCI_MAX_CONCURRENT_PACKS"
+	ociCheckpointUploadDelayEnv       = "FAST_SANDBOX_OCI_CHECKPOINT_UPLOAD_DELAY"
 	defaultMaxPublishingTasks         = 8
 	defaultMaxConcurrentOCIUploads    = 2
 	defaultMaxPublishingPinnedBytes   = 16 << 30
 	defaultMaxConcurrentPacks         = 2
+	defaultDelayedUploadSoftWatermark = 60
+	defaultMaxConcurrentDeletes       = 32
+	minDeleteExecRemaining            = 2 * time.Second
+	defaultFSBVMMaxProcs              = 4
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour
 	defaultPostPublishPinTTL          = 10 * time.Minute
-	publishTaskFileName               = ".publish-task.json"
-	publishTaskRecordVersion          = 1
-	publishTaskStageProvisionalStaged = "provisional_staged"
-	publishTaskStagePackedPinned      = "packed_pinned"
-	parentRootfsPinsDirName           = ".parent-rootfs-pins"
+	// defaultNativePublishRetry*Backoff bound the upload retry of locally
+	// pinned native tasks; overridable per store for tests.
+	defaultNativePublishRetryInitialBackoff = 2 * time.Second
+	defaultNativePublishRetryMaxBackoff     = 30 * time.Second
+	publishTaskFileName                     = ".publish-task.json"
+	publishTaskRecordVersion                = 1
+	publishTaskStageProvisionalStaged       = "provisional_staged"
+	publishTaskStagePackedPinned            = "packed_pinned"
+	parentRootfsPinsDirName                 = ".parent-rootfs-pins"
+	publishingArtifactCorruptedReason       = "PublishingArtifactCorrupted"
 )
 
 type retainedPublishingPin struct {
@@ -55,12 +64,14 @@ type retainedPublishedHandle struct {
 
 type persistedPublishTask struct {
 	Version                   int                               `json:"version"`
+	Provider                  string                            `json:"provider,omitempty"`
 	Stage                     string                            `json:"stage,omitempty"`
 	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
 	SnapshotID                string                            `json:"snapshotId"`
 	Kind                      fastletapi.SnapshotKind           `json:"kind"`
 	Mode                      fastletapi.SnapshotMode           `json:"mode"`
 	TemplateName              string                            `json:"templateName,omitempty"`
+	Optimize                  *bool                             `json:"optimize,omitempty"`
 	ProducerPodUID            string                            `json:"producerPodUid,omitempty"`
 	Destination               string                            `json:"destination"`
 	Source                    string                            `json:"source,omitempty"`
@@ -84,9 +95,24 @@ type persistedPublishTask struct {
 	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
 }
 
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func isValidPersistedPublishTask(record *persistedPublishTask) bool {
 	if record == nil || record.SnapshotID == "" {
 		return false
+	}
+	if record.Provider == ArtifactProviderNative {
+		return true
 	}
 	if record.isProvisionalStaged() {
 		return true
@@ -302,7 +328,7 @@ func ociPlainHTTPForReferenceWithProvider(reference string, provider registrycon
 }
 
 func prepareCaptureStaging(staging string, owner fastletapi.SandboxIdentity) error {
-	if err := os.MkdirAll(staging, 0700); err != nil {
+	if err := os.MkdirAll(staging, 0o700); err != nil {
 		return err
 	}
 	return persistSnapshotOwner(staging, owner)
@@ -484,7 +510,7 @@ func reclaimCheckpointBlobsWith(
 	if runFSBVM != nil {
 		output, err = runFSBVM(ctx, args, nil)
 	} else {
-		output, err = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+		output, err = newFSBVMCommand(ctx, args).CombinedOutput()
 	}
 	if err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)
@@ -573,6 +599,14 @@ func verifyRecoveredProvisionalStaging(staging string, record *persistedPublishT
 		if !info.Mode().IsRegular() {
 			return fmt.Sprintf("staged provisional file %s is not a regular file", entry.label), nil
 		}
+	}
+	snapParentPath := filepath.Join(staging, ocitemplate.SnapfilesParentName)
+	if info, err := os.Stat(snapParentPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Sprintf("staged provisional file %s is not a regular file", ocitemplate.SnapfilesParentName), nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	return "", nil
 }

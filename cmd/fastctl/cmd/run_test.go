@@ -3,7 +3,9 @@ package cmd
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
@@ -14,6 +16,7 @@ import (
 type MockClient struct {
 	fastpathv2.UnimplementedFastPathServiceServer
 	CreateFunc      func(ctx context.Context, req *fastpathv2.CreateSandboxRequest) (*fastpathv2.CreateSandboxResponse, error)
+	GetFunc         func(ctx context.Context, req *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error)
 	DiagnosticsFunc func(ctx context.Context, req *fastpathv2.SandboxDiagnosticsRequest) (*fastpathv2.SandboxDiagnosticsResponse, error)
 	PauseFunc       func(ctx context.Context, req *fastpathv2.PauseSandboxRequest) (*fastpathv2.PauseSandboxResponse, error)
 	ResumeFunc      func(ctx context.Context, req *fastpathv2.ResumeSandboxRequest) (*fastpathv2.ResumeSandboxResponse, error)
@@ -37,6 +40,9 @@ func (m *MockClient) ListSandboxes(ctx context.Context, in *fastpathv2.ListSandb
 	return &fastpathv2.ListSandboxesResponse{}, nil
 }
 func (m *MockClient) GetSandbox(ctx context.Context, in *fastpathv2.GetSandboxRequest, opts ...grpc.CallOption) (*fastpathv2.GetSandboxResponse, error) {
+	if m.GetFunc != nil {
+		return m.GetFunc(ctx, in)
+	}
 	return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
 		Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
 		Ready:   true,
@@ -68,6 +74,9 @@ func (m *MockClient) GetSandboxSnapshot(ctx context.Context, in *fastpathv2.GetS
 }
 func (m *MockClient) DeleteSandboxSnapshot(ctx context.Context, in *fastpathv2.DeleteSandboxSnapshotRequest, opts ...grpc.CallOption) (*fastpathv2.DeleteSandboxSnapshotResponse, error) {
 	return &fastpathv2.DeleteSandboxSnapshotResponse{}, nil
+}
+func (m *MockClient) DeleteSnapshotManifest(ctx context.Context, in *fastpathv2.DeleteSnapshotManifestRequest, opts ...grpc.CallOption) (*fastpathv2.DeleteSnapshotManifestResponse, error) {
+	return &fastpathv2.DeleteSnapshotManifestResponse{}, nil
 }
 func (m *MockClient) PauseSandbox(ctx context.Context, in *fastpathv2.PauseSandboxRequest, opts ...grpc.CallOption) (*fastpathv2.PauseSandboxResponse, error) {
 	if m.PauseFunc != nil {
@@ -160,5 +169,79 @@ working_dir: /workspace
 	}
 	if capturedReq.WorkingDir != "/workspace" {
 		t.Errorf("expected working dir '/workspace', got '%s'", capturedReq.WorkingDir)
+	}
+}
+
+func TestPollSandboxReadyToleratesTransientUnavailable(t *testing.T) {
+	calls := 0
+	mockClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			calls++
+			if calls == 1 {
+				return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+					Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE},
+				}}, nil
+			}
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Identity: &fastpathv2.SandboxIdentity{Name: "sb-1", Uid: "uid-1"},
+				Runtime:  &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
+				Ready:    true,
+			}}, nil
+		},
+	}
+	info, err := pollSandboxReady(context.Background(), mockClient, "sb-1", "test-ns", time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected transient UNAVAILABLE to recover, got error: %v", err)
+	}
+	if calls != 2 || !info.GetReady() {
+		t.Fatalf("expected 2 polls ending ready, got calls=%d ready=%v", calls, info.GetReady())
+	}
+
+	failedClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_FAILED},
+			}}, nil
+		},
+	}
+	if _, err := pollSandboxReady(context.Background(), failedClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "terminal state") {
+		t.Fatalf("expected terminal failure error, got %v", err)
+	}
+
+	unavailablePolls := 0
+	persistentUnavailableClient := &MockClient{
+		GetFunc: func(_ context.Context, _ *fastpathv2.GetSandboxRequest) (*fastpathv2.GetSandboxResponse, error) {
+			unavailablePolls++
+			return &fastpathv2.GetSandboxResponse{Sandbox: &fastpathv2.SandboxInfo{
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_UNAVAILABLE},
+			}}, nil
+		},
+	}
+	if _, err := pollSandboxReady(context.Background(), persistentUnavailableClient, "sb-1", "test-ns", time.Millisecond); err == nil || !strings.Contains(err.Error(), "RUNTIME_STATE_UNAVAILABLE") {
+		t.Fatalf("expected bounded failure on persistent UNAVAILABLE, got %v", err)
+	}
+	if unavailablePolls != maxConsecutiveUnavailablePolls {
+		t.Fatalf("expected %d consecutive UNAVAILABLE polls before failing, got %d", maxConsecutiveUnavailablePolls, unavailablePolls)
+	}
+}
+
+func TestParsePausedRetentionFlag(t *testing.T) {
+	policy, err := parsePausedRetentionFlag("")
+	if err != nil || policy != nil {
+		t.Fatalf("expected nil policy for empty string, got (%v, %v)", policy, err)
+	}
+	policy, err = parsePausedRetentionFlag("unlimited")
+	if err != nil || policy == nil || policy.Mode != fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNLIMITED {
+		t.Fatalf("expected Unlimited policy, got (%v, %v)", policy, err)
+	}
+	policy, err = parsePausedRetentionFlag("24h")
+	if err != nil || policy == nil || policy.Mode != fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION || policy.DurationSeconds != 86400 {
+		t.Fatalf("expected 86400s Duration policy, got (%v, %v)", policy, err)
+	}
+	if _, err := parsePausedRetentionFlag("0s"); err == nil {
+		t.Fatal("expected error for 0s paused retention")
+	}
+	if _, err := parsePausedRetentionFlag("500ms"); err == nil {
+		t.Fatal("expected error for sub-second paused retention")
 	}
 }

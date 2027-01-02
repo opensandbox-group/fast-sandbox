@@ -772,13 +772,13 @@ func TestCreateSandboxSnapshotReturnsSynchronouslyAtPublishingLocalConsumable(t 
 	// Hot map is populated before return: even with an empty RouteCache (simulating
 	// Informer lag on the same replica), resolveSnapshotAffinity hits Required immediately.
 	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Client.Scheme()).Build()
-	affinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	affinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, affinity.Mode)
 	require.Equal(t, "fastlet-a", affinity.FastletName)
 	require.Equal(t, "pod-a", affinity.PodUID)
 
 	// Cross-namespace isolation on the hot map.
-	otherNS, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "other", manifestRef)
+	otherNS, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "other", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, otherNS.Mode)
 
 	// Idempotent replay of a Publishing && LocalConsumable snapshot returns immediately.
@@ -1051,4 +1051,37 @@ func TestCreateSandboxSnapshotPollObservesDurableFailureOnWedgedCreatingObservat
 	require.Nil(t, resp)
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	require.ErrorContains(t, err, "wedged snapshot exceeded deadline")
+}
+
+type recordingSnapshotCacheClient struct {
+	client.Client
+	lastListOpts client.ListOptions
+}
+
+func (c *recordingSnapshotCacheClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	var parsed client.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&parsed)
+	}
+	c.lastListOpts = parsed
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestCheckSnapshotReentrancyScopesOCISnapshotsToNamespaceAndDisablesDeepCopy(t *testing.T) {
+	server, k8sClient, _ := newSnapshotServer(t)
+	recorder := &recordingSnapshotCacheClient{Client: k8sClient}
+	server.RouteCache = recorder
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-a", Namespace: "tenant-a", UID: "uid-a"},
+	}
+
+	require.NoError(t, server.checkSnapshotReentrancy(t.Context(), sandbox, "", "tenant-a/req-1"))
+	require.Equal(t, "tenant-a", recorder.lastListOpts.Namespace)
+	require.NotNil(t, recorder.lastListOpts.UnsafeDisableDeepCopy)
+	require.True(t, *recorder.lastListOpts.UnsafeDisableDeepCopy)
+
+	require.NoError(t, server.checkSnapshotReentrancy(t.Context(), sandbox, "shared-template", "tenant-a/req-1"))
+	require.Empty(t, recorder.lastListOpts.Namespace)
+	require.NotNil(t, recorder.lastListOpts.UnsafeDisableDeepCopy)
+	require.True(t, *recorder.lastListOpts.UnsafeDisableDeepCopy)
 }

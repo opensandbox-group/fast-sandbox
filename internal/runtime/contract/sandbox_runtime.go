@@ -110,25 +110,55 @@ type Sandbox struct {
 	InfraDiagnostics []infracontract.ComponentDiagnostic
 }
 
-// RetireOwner is Fastlet's callback for completing required Action retirement
-// after a confirmed exit and before the runtime releases any resource. A
-// failure must leave those resources intact so recovery can be retried.
-type RetireOwner func(ctx context.Context, sandbox *Sandbox) error
+// CreateHooks carries optional lifecycle callbacks attached to EnsureSandbox's
+// context. Drivers must tolerate nil callbacks and fall back cleanly when no
+// hooks are attached.
+type CreateHooks struct {
+	// OnNetworkAllocated is invoked synchronously by the runtime driver once
+	// the Sandbox's private network slot is bound and its in-namespace data
+	// plane is ready, before VMM or container startup finishes. Fastlet uses it
+	// to overlap asynchronous Action Handler SetBinding with runtime startup.
+	OnNetworkAllocated func(fastletapi.NetworkAllocation)
+	// BeforeNetworkRelease is invoked by the runtime driver during EnsureSandbox
+	// failure rollback before releasing the acquired network slot. Fastlet uses
+	// it to drain any in-flight early SetBinding and send RemoveBinding before
+	// the slot IP can be recycled to another Sandbox. Returning a non-nil error
+	// keeps the network slot and durable record intact for retry cleanup.
+	BeforeNetworkRelease func(ctx context.Context) error
+}
+
+type createHooksContextKey struct{}
+
+// WithCreateHooks attaches optional CreateHooks to ctx for EnsureSandbox.
+func WithCreateHooks(ctx context.Context, hooks CreateHooks) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, createHooksContextKey{}, hooks)
+}
+
+// CreateHooksFromContext returns any CreateHooks attached to ctx.
+func CreateHooksFromContext(ctx context.Context) CreateHooks {
+	if ctx == nil {
+		return CreateHooks{}
+	}
+	hooks, _ := ctx.Value(createHooksContextKey{}).(CreateHooks)
+	return hooks
+}
 
 // SandboxRuntime is the FSEP-0006 lifecycle boundary Fastlet drives for one
 // backend. Single-instance operations address the full SandboxIdentity so
 // retries and stale calls stay fenced; ListSandboxes is a scoped, read-only
 // inventory whose completeness gates destructive reconciliation. Recover
-// reconciles that inventory, preserves recovery fences, and hands Fastlet
-// RetireOwner so Action retirement completes before resource release. Delete
-// must verify the exact identity inside the backend's deletion boundary
-// before any side effect.
+// reconciles that inventory and preserves recovery fences. Delete must verify
+// the exact identity inside the backend's deletion boundary before any side
+// effect.
 type SandboxRuntime interface {
 	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Sandbox, error)
 	InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*Sandbox, error)
 	DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
 	ListSandboxes(ctx context.Context) ([]*Sandbox, error)
-	Recover(ctx context.Context, retireOwner RetireOwner) ([]*Sandbox, error)
+	Recover(ctx context.Context) ([]*Sandbox, error)
 }
 
 // AccessProvider is the runtime-bound route eligibility check. It verifies
@@ -170,6 +200,9 @@ type NodeCapabilities struct {
 	// before remote upload completes, enabling Publishing local consumption
 	// (FSEP-0007).
 	PublishingLocalConsume bool
+	// Volumes reports that a VolumeDriver is wired into the runtime backend
+	// for persistent virtio-blk volume attachments (OSEP-0037).
+	Volumes bool
 }
 
 // HeartbeatTokens maps the node-scoped capability view onto the
@@ -190,7 +223,17 @@ func (n NodeCapabilities) HeartbeatTokens() []string {
 	if n.RootfsBootCreate {
 		tokens = append(tokens, fastletapi.CapabilityRootfsBootCreate)
 	}
+	if n.Volumes {
+		tokens = append(tokens, fastletapi.CapabilityVolumes)
+	}
 	return tokens
+}
+
+// NodeRuntimeHealthChecker probes whether node-level runtime daemons (for
+// example firecracker-runtime's agent/ublkd or a preStop drain marker) are
+// available for admitting new unpinned Sandboxes.
+type NodeRuntimeHealthChecker interface {
+	CheckNodeRuntimeHealth(ctx context.Context) error
 }
 
 // Capabilities carries the backend's optional operations. Every field except
@@ -211,6 +254,8 @@ type Capabilities struct {
 	LiveRecovery            RecoveryReconciler
 	TerminalFailure         TerminalFailureHandler
 	AsyncReaper             AsyncRuntimeReaper
+	MemoryBalloon           MemoryBalloonController
+	NodeRuntimeHealth       NodeRuntimeHealthChecker
 }
 
 // Backend is the configured runtime a Fastlet process assembles: the

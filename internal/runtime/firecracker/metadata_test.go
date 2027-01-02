@@ -76,7 +76,7 @@ func TestWriteVMMetadataRecordSchema(t *testing.T) {
 	require.Equal(t, float64(2), fields["placementAttempt"])
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0640), info.Mode().Perm())
+	require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
 }
 
 func TestWriteVMMetadataRecordOmitsZeroPlacementAttempt(t *testing.T) {

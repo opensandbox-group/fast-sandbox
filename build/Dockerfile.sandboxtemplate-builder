@@ -27,7 +27,7 @@ RUN git clone https://github.com/arcboxlabs/oci2rootfs.git /src/oci2rootfs \
     && cargo build --release --locked -p oci2rootfs-cli
 
 # --- shared Firecracker release bundle -------------------------------------
-FROM alpine:3.19 AS fc-assets
+FROM alpine:3.22 AS fc-assets
 COPY internal/firecrackervmm/releases.json /releases.json
 COPY build/firecracker/package.sh /package.sh
 RUN apk add --no-cache curl jq coreutils \
@@ -51,7 +51,6 @@ COPY api ./api
 COPY internal/artifacts ./internal/artifacts
 COPY internal/firecrackerconfig ./internal/firecrackerconfig
 COPY internal/firecrackervmm ./internal/firecrackervmm
-COPY internal/componentlog ./internal/componentlog
 COPY internal/guestnetwork ./internal/guestnetwork
 COPY internal/guestcontrol ./internal/guestcontrol
 COPY cmd/fsb-guest-control ./cmd/fsb-guest-control

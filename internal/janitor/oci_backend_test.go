@@ -117,3 +117,47 @@ func TestOCISharedSnapfilesCleanupPreservesRetainedEntries(t *testing.T) {
 	require.DirExists(t, filepath.Join(cache, "incomplete-cache"))
 	require.DirExists(t, filepath.Join(cache, ".locks"))
 }
+
+func TestOCICleanupDirectTargetInspectionRemovesAttemptsInputsAndSnapshotParent(t *testing.T) {
+	root := t.TempDir()
+	podRoot := filepath.Join(root, "oci/pods/lost-pod")
+	sbHome := filepath.Join(podRoot, "sandboxes/sb-1")
+	require.NoError(t, os.MkdirAll(sbHome, 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(podRoot, "runtime"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(podRoot, "attempts"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(podRoot, "attempts/sb-1.json"), []byte(`{}`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(podRoot, "inputs"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(podRoot, "inputs/sb-1.json"), []byte(`{}`), 0o600))
+
+	packDir := filepath.Join(root, "snapshots/lost-pod/snap-1")
+	require.NoError(t, os.MkdirAll(packDir, 0o750))
+	ownerRaw, err := json.Marshal(fastletapi.SandboxIdentity{FastletPodUID: "lost-pod"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, ".pack-owner.json"), ownerRaw, 0o600))
+
+	backend := NewOCIBackend(root)
+	resources, err := backend.Scan(context.Background())
+	require.NoError(t, err)
+	require.Len(t, resources, 2)
+
+	// Corrupt an unrelated pod's .pack-owner.json so a full b.Scan inside Cleanup would fail;
+	// direct target inspection must isolate Cleanup to the requested resource.
+	corruptPack := filepath.Join(root, "snapshots/other-pod/snap-bad")
+	require.NoError(t, os.MkdirAll(corruptPack, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(corruptPack, ".pack-owner.json"), []byte("{corrupt"), 0o600))
+
+	backend.run = func(_ context.Context, args ...string) error {
+		if len(args) >= 2 && args[len(args)-2] == "delete" {
+			return os.RemoveAll(sbHome)
+		}
+		return nil
+	}
+
+	for _, res := range resources {
+		require.NoError(t, backend.Cleanup(context.Background(), res))
+		// Re-running Cleanup after the target disappeared is an idempotent no-op.
+		require.NoError(t, backend.Cleanup(context.Background(), res))
+	}
+	require.NoDirExists(t, podRoot, "lost Pod root including attempts/inputs must be removed once sandboxes and runtime are empty")
+	require.NoDirExists(t, filepath.Join(root, "snapshots/lost-pod"), "empty snapshot Pod directory must be removed after pack cleanup")
+}

@@ -15,8 +15,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -133,7 +135,7 @@ func TestSandboxTemplateReconcileCreatesPodAndTracksPhase(t *testing.T) {
 		t.Fatalf("expected one build pod in %s, got %d", namespace, len(pods))
 	}
 	pod := &pods[0]
-	requireComponentLogging(t, &pod.Spec, "build")
+	requireNoComponentLogging(t, &pod.Spec)
 	if pod.Namespace != namespace {
 		t.Fatalf("expected the build pod in the template namespace, got %q", pod.Namespace)
 	}
@@ -288,44 +290,174 @@ func TestSandboxTemplateReconcileCreatesPodAndTracksPhase(t *testing.T) {
 }
 
 func TestSandboxTemplateReconcileFailedPod(t *testing.T) {
-	namespace, name := "tenant-a", "broken"
-	template := newSandboxTemplate(namespace, name)
-	reconciler := newSandboxTemplateReconciler(t, template)
-	key := client.ObjectKey{Namespace: namespace, Name: name}
-
-	reconcileOnce(t, reconciler, key)
-	pods := listBuilderPods(t, reconciler, namespace)
-	pod := &pods[0]
-	pod.Status.Phase = corev1.PodFailed
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name: "build",
-		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-			ExitCode: 1, Message: "boom",
-		}},
-	}}
-	if err := reconciler.Status().Update(context.Background(), pod); err != nil {
-		t.Fatalf("update pod status: %v", err)
+	waiting := func(reason, message string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: "build", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message},
+		}}
 	}
-
-	reconcileOnce(t, reconciler, key)
-	var updated apiv1alpha2.SandboxTemplate
-	if err := reconciler.Get(context.Background(), key, &updated); err != nil {
-		t.Fatalf("get template: %v", err)
+	terminated := func(name, reason, message string, exitCode int32) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: name, State: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{Reason: reason, Message: message, ExitCode: exitCode},
+		}}
 	}
-	if updated.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed {
-		t.Fatalf("expected Failed phase, got %s", updated.Status.Phase)
-	}
-	found := false
-	for _, condition := range updated.Status.Conditions {
-		if condition.Type == apiv1alpha2.SandboxTemplateConditionBuildSucceeded && condition.Status == "False" {
-			found = true
-			if condition.Message != "build pod failed (exit code 1): boom" {
-				t.Fatalf("expected failure message with exit code, got %q", condition.Message)
+	cleanExit := terminated("sidecar", "Completed", "", 0)
+	creating := waiting("ContainerCreating", "")
+	for _, test := range []struct {
+		name       string
+		reason     string
+		message    string
+		containers []corev1.ContainerStatus
+		want       string
+	}{
+		{
+			name:       "eviction while waiting",
+			reason:     "Evicted",
+			message:    "Pod ephemeral local storage usage exceeds the total limit of containers 14Gi. ",
+			containers: []corev1.ContainerStatus{creating},
+			want:       "Evicted: Pod ephemeral local storage usage exceeds the total limit of containers 14Gi.",
+		},
+		{
+			name:       "deadline with clean sidecar",
+			reason:     "DeadlineExceeded",
+			message:    "Pod was active longer than specified deadline",
+			containers: []corev1.ContainerStatus{cleanExit, creating},
+			want:       "DeadlineExceeded: Pod was active longer than specified deadline",
+		},
+		{
+			name:    "no container statuses",
+			reason:  "Evicted",
+			message: "out of storage",
+			want:    "Evicted: out of storage",
+		},
+		{
+			name:       "reason alone",
+			reason:     "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{waiting("PodInitializing", "")},
+			want:       "DeadlineExceeded",
+		},
+		{
+			name:       "duplicate waiting detail",
+			reason:     " Evicted ",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{waiting("Evicted", "out of storage")},
+			want:       "Evicted: out of storage",
+		},
+		{
+			name:       "actionable waiting error",
+			reason:     "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{cleanExit, waiting("CreateContainerConfigError", "missing secret")},
+			want:       "DeadlineExceeded | CreateContainerConfigError: missing secret",
+		},
+		{
+			name:       "nonzero exit",
+			reason:     "Evicted",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{cleanExit, terminated("build", "Error", "write failed", 1)},
+			want:       "Evicted: out of storage | Error (exit code 1): write failed",
+		},
+		{
+			name:       "eviction with terminated builder",
+			reason:     "Evicted",
+			message:    "out of storage ",
+			containers: []corev1.ContainerStatus{terminated("build", "Error", "", 143)},
+			want:       "Evicted: out of storage | Error (exit code 143)",
+		},
+		{
+			name:   "repeated container errors",
+			reason: "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "stopped", 143),
+				terminated("sidecar", "Error", "stopped", 143),
+			},
+			want: "DeadlineExceeded | Error (exit code 143): stopped",
+		},
+		{
+			name:       "only exit code is new",
+			reason:     "Error",
+			message:    "write failed",
+			containers: []corev1.ContainerStatus{terminated("build", "Error", "write failed", 1)},
+			want:       "Error: write failed | Error (exit code 1): write failed",
+		},
+		{
+			name:   "same reason with different exits",
+			reason: "Evicted",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "write failed", 1),
+				terminated("sidecar", "Error", "stopped", 143),
+			},
+			want: "Evicted | Error (exit code 1): write failed | Error (exit code 143): stopped",
+		},
+		{
+			name:   "same reason and exit with different messages",
+			reason: "Evicted",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "write failed", 1),
+				terminated("sidecar", "Error", "stopped", 1),
+			},
+			want: "Evicted | Error (exit code 1): write failed | Error (exit code 1): stopped",
+		},
+		{
+			name:   "different reasons with the same exit",
+			reason: "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "OOMKilled", "", 137),
+				terminated("sidecar", "Error", "", 137),
+			},
+			want: "DeadlineExceeded | OOMKilled (exit code 137) | Error (exit code 137)",
+		},
+		{
+			name:       "empty termination reason",
+			reason:     "Evicted",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{terminated("build", "", "boom", 1)},
+			want:       "Evicted: out of storage | (exit code 1): boom",
+		},
+		{
+			name:       "waiting reason matches pod but message differs",
+			reason:     "Evicted",
+			message:    "node low on disk",
+			containers: []corev1.ContainerStatus{waiting("Evicted", "container evicted")},
+			want:       "Evicted: node low on disk | Evicted: container evicted",
+		},
+		{
+			name:       "no pod reason with exit",
+			containers: []corev1.ContainerStatus{terminated("build", "", "boom", 1)},
+			want:       "build pod failed (exit code 1): boom",
+		},
+		{
+			name:       "no pod reason while waiting",
+			containers: []corev1.ContainerStatus{waiting("CreateContainerConfigError", "missing secret")},
+			want:       "CreateContainerConfigError: missing secret",
+		},
+		{name: "no diagnostics", want: "build pod failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "broken")
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			pods := listBuilderPods(t, r, template.Namespace)
+			require.Len(t, pods, 1)
+			pod := &pods[0]
+			pod.Status = corev1.PodStatus{
+				Phase:             corev1.PodFailed,
+				Reason:            test.reason,
+				Message:           test.message,
+				ContainerStatuses: test.containers,
+				StartTime:         ptr(metav1.Now()),
 			}
-		}
-	}
-	if !found {
-		t.Fatalf("expected a Failed BuildSucceeded condition")
+			require.NoError(t, r.Status().Update(context.Background(), pod))
+
+			reconcileOnce(t, r, key)
+			var updated apiv1alpha2.SandboxTemplate
+			require.NoError(t, r.Get(context.Background(), key, &updated))
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Equal(t, "PodFailed", condition.Reason)
+			require.Equal(t, test.want, condition.Message)
+			require.Len(t, listBuilderPods(t, r, template.Namespace), 1)
+		})
 	}
 }
 
@@ -988,6 +1120,43 @@ func TestSandboxTemplateReconcileInvalidMitmCertificateCleansStalePod(t *testing
 	}
 }
 
+// A generation that fails output validation must still replace the builder
+// of the previous generation, which would otherwise publish obsolete
+// artifacts after the template has already failed.
+func TestSandboxTemplateReconcileInvalidOutputCleansStalePod(t *testing.T) {
+	namespace, name := "tenant-a", "invalid-output"
+	template := newSandboxTemplate(namespace, name)
+	dir := t.TempDir()
+	writeArtifactStoreFile(t, dir, artifactstore.StoreKey, "s3://bucket/sandbox-images/")
+	reconciler := newSandboxTemplateReconciler(t, template)
+	reconciler.ArtifactStore = artifactstore.Loader{Dir: dir}
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+
+	reconcileOnce(t, reconciler, key)
+	if pods := listBuilderPods(t, reconciler, namespace); len(pods) != 1 {
+		t.Fatalf("expected one build pod, got %d", len(pods))
+	}
+
+	// Generation 2 publishes somewhere other than the platform store.
+	if err := reconciler.Get(context.Background(), key, template); err != nil {
+		t.Fatalf("get template: %v", err)
+	}
+	template.Generation = 2
+	template.Spec.Output.Publish = "s3://elsewhere/store"
+	if err := reconciler.Update(context.Background(), template); err != nil {
+		t.Fatalf("update template: %v", err)
+	}
+	reconcileOnce(t, reconciler, key)
+
+	updated := getSandboxTemplate(t, reconciler, key)
+	if condition := findBuildCondition(t, &updated); updated.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed || condition.Reason != "InvalidOutput" {
+		t.Fatalf("expected an InvalidOutput failure, got phase %s and %+v", updated.Status.Phase, condition)
+	}
+	if pods := listBuilderPods(t, reconciler, namespace); len(pods) != 0 {
+		t.Fatalf("expected the generation 1 build pod to be deleted, got %d pods", len(pods))
+	}
+}
+
 func TestSandboxTemplateReconcileMountsMitmCertificate(t *testing.T) {
 	namespace, name := "tenant-a", "golden-mitm"
 	template := newSandboxTemplate(namespace, name)
@@ -1085,6 +1254,52 @@ func TestSandboxTemplateReconcileDefaultsMitmCertificateKey(t *testing.T) {
 	t.Fatalf("expected a mitm-certificate secret volume, got %+v", pods[0].Spec.Volumes)
 }
 
+func TestSandboxTemplateBuildPodEphemeralStorage(t *testing.T) {
+	const (
+		oci    = apiv1alpha2.ArtifactFormatOverlayBD
+		native = apiv1alpha2.ArtifactFormatNative
+	)
+	for _, tc := range []struct {
+		name                  string
+		format                apiv1alpha2.ArtifactFormat
+		memory, rootfs, limit string
+	}{
+		{"large rootfs", oci, "8Gi", "24Gi", "42Gi"},
+		{"equal memory and rootfs", oci, "8Gi", "8Gi", "26Gi"},
+		{"small rootfs", oci, "8Gi", "4Gi", "22Gi"},
+		{"minimal rootfs", oci, "8Gi", "1Gi", "19Gi"},
+		{"smaller guest", oci, "4Gi", "8Gi", "18Gi"},
+		{"equivalent Mi", oci, "8192Mi", "1024Mi", "19Gi"},
+		{"floor", oci, "1Gi", "1Gi", "10Gi"},
+		{"invalid memory", oci, "bad", "24Gi", "26Gi"},
+		{"invalid rootfs", oci, "8Gi", "bad", "10Gi"},
+		{"native", native, "8Gi", "8Gi", "18Gi"},
+		{"native floor", native, "1Gi", "1Gi", "10Gi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := newSandboxTemplate("default", "storage")
+			template.Spec.Machine.Memory = tc.memory
+			template.Spec.Output.Format = tc.format
+			template.Spec.Output.RootfsSize = tc.rootfs
+			if tc.format == oci {
+				template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
+				template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			output, err := r.effectiveOutput(template.Spec.Output, "")
+			require.NoError(t, err)
+			require.NoError(t, r.createBuildPod(context.Background(), template, output, ""))
+			pods := listBuilderPods(t, r, template.Namespace)
+			require.Len(t, pods, 1)
+			resources := pods[0].Spec.Containers[0].Resources
+			limit := resources.Limits[corev1.ResourceEphemeralStorage]
+			request := resources.Requests[corev1.ResourceEphemeralStorage]
+			require.True(t, limit.Equal(resource.MustParse(tc.limit)), "limit = %s, want %s", limit.String(), tc.limit)
+			require.True(t, request.Equal(resource.MustParse("5Gi")), "request = %s, want 5Gi", request.String())
+		})
+	}
+}
+
 func TestSandboxTemplateOCIOutputAndDeviceMount(t *testing.T) {
 	template := newSandboxTemplate("default", "oci-template")
 	template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
@@ -1111,7 +1326,7 @@ func TestSandboxTemplateOCIOutputAndDeviceMount(t *testing.T) {
 	if !found {
 		t.Fatal("OCI builder must see dynamically created host ublk devices")
 	}
-	requireComponentLogging(t, &pod.Spec, "build")
+	requireNoComponentLogging(t, &pod.Spec)
 	output.Format = apiv1alpha2.ArtifactFormatNative
 	if _, err = r.effectiveOutput(output, "s3://native/store"); err == nil {
 		t.Fatal("native OCI output must fail")
@@ -1415,6 +1630,7 @@ func TestSandboxTemplateBuildPodMetadata(t *testing.T) {
 				template.Annotations = map[string]string{
 					"example.com/cost-center":                         "research",
 					BuildNodeSelectorAnnotation:                       `{"zone":"a"}`,
+					PCIEnabledAnnotation:                              "true",
 					sandboxTemplateManifestRefAnnot:                   "s3://stale/manifest.json",
 					sandboxTemplateArtifactDigestAnn:                  "stale-digest",
 					apiv1alpha2.SandboxTemplateArtifactModeAnnotation: "RootfsOnly",
@@ -1431,8 +1647,12 @@ func TestSandboxTemplateBuildPodMetadata(t *testing.T) {
 			if withMetadata {
 				require.Equal(t, map[string]string{"example.com/cost-center": "research"}, pods[0].Annotations)
 				require.Equal(t, "a", pods[0].Spec.NodeSelector["zone"])
+				pciEnv := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+				require.NotNil(t, pciEnv)
+				require.Equal(t, "1", pciEnv.Value)
 			} else {
 				require.Empty(t, pods[0].Annotations)
+				require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
 			}
 			updated := getSandboxTemplate(t, r, key)
 			require.Equal(t, template.Labels, updated.Labels)
@@ -1575,5 +1795,233 @@ environments:
 			require.Len(t, pods, 1)
 			require.Equal(t, test.want, pods[0].Spec.NodeSelector)
 		})
+	}
+}
+
+func TestSandboxTemplatePCIEnabledAnnotation(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		format     apiv1alpha2.ArtifactFormat
+		mode       apiv1alpha2.SandboxSnapshotMode
+		publish    string
+		annotation *string
+		wantEnv    bool
+	}{
+		{
+			name:    "native-absent-defaults-to-mmio",
+			format:  apiv1alpha2.ArtifactFormatNative,
+			publish: "s3://bucket/sandbox-images/",
+		},
+		{
+			name:       "native-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
+			name:       "native-rootfs-only-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			mode:       apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
+			name:       "native-false-keeps-mmio",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("false"),
+		},
+		{
+			name:       "overlaybd-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatOverlayBD,
+			publish:    "oci://registry.example.com/templates/alpine",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
+			name:    "overlaybd-absent-keeps-mmio",
+			format:  apiv1alpha2.ArtifactFormatOverlayBD,
+			publish: "oci://registry.example.com/templates/alpine",
+		},
+		{
+			name:       "overlaybd-false-keeps-mmio",
+			format:     apiv1alpha2.ArtifactFormatOverlayBD,
+			publish:    "oci://registry.example.com/templates/alpine",
+			annotation: ptr("false"),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "pci-optin")
+			template.Spec.Output.Format = test.format
+			template.Spec.Output.Mode = test.mode
+			template.Spec.Output.Publish = test.publish
+			if test.format == apiv1alpha2.ArtifactFormatOverlayBD {
+				template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "docker-creds"}
+			}
+			if test.annotation != nil {
+				template.Annotations = map[string]string{PCIEnabledAnnotation: *test.annotation}
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, updated.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.NotContains(t, pods[0].Annotations, PCIEnabledAnnotation)
+
+			wantName, otherName := "FSB_NATIVE_PCI_ENABLED", "FSB_PCI_ENABLED"
+			if test.format == apiv1alpha2.ArtifactFormatOverlayBD {
+				wantName, otherName = otherName, wantName
+			}
+			require.Nil(t, builderEnvEntry(&pods[0], otherName))
+			entry := builderEnvEntry(&pods[0], wantName)
+			if test.wantEnv {
+				require.NotNil(t, entry)
+				require.Equal(t, "1", entry.Value)
+			} else {
+				require.Nil(t, entry)
+			}
+		})
+	}
+}
+
+func TestSandboxTemplateInvalidPCIEnabledFailsBeforeCreatingPod(t *testing.T) {
+	for _, value := range []string{"yes", "", "1", "0", "True", " true "} {
+		t.Run("value="+value, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "bad-pci")
+			template.Annotations = map[string]string{PCIEnabledAnnotation: value}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, reasonInvalidPCIEnabled, condition.Reason)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, PCIEnabledAnnotation)
+			require.Contains(t, condition.Message, `"true" or "false"`)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Still invalid: stays Failed without a Pod.
+			reconcileOnce(t, r, key)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Fixing the annotation retries the same generation.
+			updated = getSandboxTemplate(t, r, key)
+			updated.Annotations[PCIEnabledAnnotation] = "true"
+			require.NoError(t, r.Update(context.Background(), &updated))
+			reconcileOnce(t, r, key)
+
+			healed := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, healed.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			entry := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+			require.NotNil(t, entry)
+			require.Equal(t, "1", entry.Value)
+		})
+	}
+}
+
+func TestSandboxTemplateInvalidPCIEnabledRecoveryForOverlayBD(t *testing.T) {
+	for _, fix := range []struct {
+		name  string
+		apply func(annotations map[string]string)
+	}{
+		{name: "set-false", apply: func(a map[string]string) { a[PCIEnabledAnnotation] = "false" }},
+		{name: "remove-annotation", apply: func(a map[string]string) { delete(a, PCIEnabledAnnotation) }},
+	} {
+		t.Run(fix.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "oci-pci")
+			template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
+			template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
+			template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "docker-creds"}
+			template.Annotations = map[string]string{PCIEnabledAnnotation: "yes"}
+
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, reasonInvalidPCIEnabled, condition.Reason)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, PCIEnabledAnnotation)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Still invalid: stays Failed without a Pod.
+			reconcileOnce(t, r, key)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Fixing the annotation retries the same generation on MMIO.
+			updated = getSandboxTemplate(t, r, key)
+			fix.apply(updated.Annotations)
+			require.NoError(t, r.Update(context.Background(), &updated))
+			reconcileOnce(t, r, key)
+
+			healed := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, healed.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
+			require.Nil(t, builderEnvEntry(&pods[0], builderOCIPCIEnabledEnvName))
+		})
+	}
+}
+
+func TestBuildPodNameAndTemplateLabelValueTrimTrailingPunctuationOnTruncation(t *testing.T) {
+	// Index 39 is '.' so name[:40] ends with '.'; appending "-<hash>" without trimming would produce invalid ".-".
+	base39 := strings.Repeat("a", 39)
+	dotAt40A := base39 + ".alpha-suffix"
+	dotAt40B := base39 + ".bravo-suffix"
+
+	tmplA := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: dotAt40A, Generation: 3},
+	}
+	tmplB := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: dotAt40B, Generation: 3},
+	}
+
+	podNameA := buildPodName(tmplA)
+	podNameB := buildPodName(tmplB)
+	require.NotContains(t, podNameA, ".-")
+	require.NotEqual(t, podNameA, podNameB, "sha256 must cover the full original template name")
+	require.Empty(t, validation.IsDNS1123Subdomain(podNameA))
+	require.Empty(t, validation.IsDNS1123Subdomain(podNameB))
+
+	// Trailing '-' at index 39 must keep the historical "<prefix>--<hash>" Pod
+	// name and label value so rolling controller upgrades still match in-flight
+	// builder Pods.
+	hyphenAt40 := base39 + "-alpha-suffix"
+	hyphenTmpl := &apiv1alpha2.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: hyphenAt40, Generation: 3},
+	}
+	hyphenPodName := buildPodName(hyphenTmpl)
+	require.Contains(t, hyphenPodName, base39+"--")
+	require.Empty(t, validation.IsDNS1123Subdomain(hyphenPodName))
+
+	labelDot := templateLabelValue(dotAt40A)
+	labelHyphen := templateLabelValue(hyphenAt40)
+	require.Contains(t, labelDot, base39+".-")
+	require.Contains(t, labelHyphen, base39+"--")
+	require.Empty(t, validation.IsValidLabelValue(labelDot))
+	require.Empty(t, validation.IsValidLabelValue(labelHyphen))
+}
+
+func TestEffectiveOutputRejectsBlankPublishSecretRefAcrossFormats(t *testing.T) {
+	r := &SandboxTemplateReconciler{}
+	for _, secretName := range []string{"", "   "} {
+		_, err := r.effectiveOutput(apiv1alpha2.OutputSpec{
+			Format:           apiv1alpha2.ArtifactFormatNative,
+			Publish:          "s3://bucket/store",
+			PublishSecretRef: &corev1.LocalObjectReference{Name: secretName},
+		}, "s3://bucket/store")
+		require.ErrorContains(t, err, "publishSecretRef")
 	}
 }

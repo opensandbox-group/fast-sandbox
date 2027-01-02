@@ -27,22 +27,14 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		return nil, status.Error(codes.InvalidArgument, "create is required")
 	}
 	req := proto.Clone(in.Create).(*pb.CreateSandboxRequest)
-	if err := s.validateCreateRequest(req); err != nil {
+	parsed, err := s.parseCreateRequest(req)
+	if err != nil {
 		return nil, err
 	}
 	ns := req.Namespace
-	intent := &pb.CreateRootfsSandboxRequest{Source: in.Source}
-	if supplied := req.GetResources().GetLimits(); supplied != nil {
-		var err error
-		supplied.Cpu, err = canonicalOverrideQuantity(supplied.Cpu, resource.DecimalSI)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		supplied.Memory, err = canonicalOverrideQuantity(supplied.Memory, resource.BinarySI)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		intent.Create = &pb.CreateSandboxRequest{Resources: req.Resources}
+	intent, err := canonicalRootfsCreateIntent(req, in)
+	if err != nil {
+		return nil, err
 	}
 	wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(intent)
 	if err != nil {
@@ -57,14 +49,31 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		if pinned == "" || prior.Spec.Resources == nil || !strings.HasSuffix(prior.Annotations[assignment.AnnotationCreateSpecHash], ":"+intentHash) {
 			return nil, status.Error(codes.AlreadyExists, "request ID belongs to a different create intent")
 		}
+		hint := createAffinityHint{resolved: true}
+		pinnedAffinity, affinityErr := assignment.PlacementAffinityFromAnnotation(&prior)
+		if affinityErr != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "invalid placement affinity on existing Sandbox: %v", affinityErr)
+		}
+		if pinnedAffinity != nil && pinnedAffinity.Mode == assignment.PlacementAffinityModeRequired {
+			hint.affinity = placement.FastletAffinity{
+				Mode:        placement.AffinityRequired,
+				FastletName: pinnedAffinity.FastletName,
+				PodUID:      pinnedAffinity.FastletPodUID,
+			}
+			hint.sourceSnapshotName = pinnedAffinity.SourceSnapshotName
+		} else if existingAssignment, assignErr := assignment.AssignmentFromAnnotation(&prior); assignErr == nil && existingAssignment == nil {
+			if _, _, sourceHint, resolveErr := s.resolveRootfsSource(ctx, req, in); resolveErr == nil {
+				hint = sourceHint
+			}
+		}
 		limits := prior.Spec.Resources.Limits
 		req.Resources = &pb.SandboxResourceRequirements{Limits: &pb.ComputeResourceProfile{Cpu: limits.CPU.String(), Memory: limits.Memory.String()}}
-		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID, placement.FastletAffinity{}, "")
+		return s.createSandbox(ctx, req, parsed, pinned, intentHash, prior.UID, hint)
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
-	sum, defaults, affinity, err := s.resolveRootfsSource(ctx, req, in)
+	sum, defaults, affinityHint, err := s.resolveRootfsSource(ctx, req, in)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +100,49 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 	limits.Limits.Cpu = resources.Limits.CPU.String()
 	limits.Limits.Memory = resources.Limits.Memory.String()
 	req.Resources = limits
-	return s.createSandbox(ctx, req, sum, intentHash, "", affinity, in.GetSnapshotName())
+	return s.createSandbox(ctx, req, parsed, sum, intentHash, "", affinityHint)
+}
+
+func canonicalRootfsCreateIntent(req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (*pb.CreateRootfsSandboxRequest, error) {
+	intent := &pb.CreateRootfsSandboxRequest{Source: in.Source}
+	if supplied := req.GetResources().GetLimits(); supplied != nil {
+		var err error
+		supplied.Cpu, err = canonicalOverrideQuantity(supplied.Cpu, resource.DecimalSI)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		supplied.Memory, err = canonicalOverrideQuantity(supplied.Memory, resource.BinarySI)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		intent.Create = &pb.CreateSandboxRequest{Resources: req.Resources}
+	}
+	if artifact := in.GetArtifact(); artifact != nil {
+		intent.Source = &pb.CreateRootfsSandboxRequest_Artifact{
+			Artifact: &pb.RootfsArtifactSource{
+				ManifestRef:    strings.TrimSpace(artifact.GetManifestRef()),
+				ArtifactDigest: strings.ToLower(strings.TrimSpace(artifact.GetArtifactDigest())),
+			},
+		}
+		var inheritedCPU, inheritedMem string
+		var err error
+		if req.GetResources().GetLimits().GetCpu() == "" {
+			inheritedCPU, err = canonicalOverrideQuantity(strings.TrimSpace(in.GetSourceLimits().GetCpu()), resource.DecimalSI)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+		if req.GetResources().GetLimits().GetMemory() == "" {
+			inheritedMem, err = canonicalOverrideQuantity(strings.TrimSpace(in.GetSourceLimits().GetMemory()), resource.BinarySI)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+		if inheritedCPU != "" || inheritedMem != "" {
+			intent.SourceLimits = &pb.ComputeResourceProfile{Cpu: inheritedCPU, Memory: inheritedMem}
+		}
+	}
+	return intent, nil
 }
 
 // Preserve omission in the intent hash. CanonicalizeBytes serializes the
@@ -109,45 +160,65 @@ func canonicalOverrideQuantity(value string, format resource.Format) (string, er
 	return string(number) + string(suffix), nil
 }
 
-func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (string, *pb.ComputeResourceProfile, placement.FastletAffinity, error) {
+func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (string, *pb.ComputeResourceProfile, createAffinityHint, error) {
 	var ref, sum, native string
-	var affinity placement.FastletAffinity
+	hint := createAffinityHint{resolved: true}
 	defaults := in.GetSourceLimits()
 	var err error
 	switch {
 	case in.GetSnapshotName() != "":
+		var affinity placement.FastletAffinity
 		ref, sum, native, defaults, affinity, err = s.resolveRootfsSnapshotSource(ctx, req.Namespace, in.GetSnapshotName(), defaults)
 		if err != nil {
-			return "", nil, placement.FastletAffinity{}, err
+			return "", nil, createAffinityHint{}, err
+		}
+		hint = createAffinityHint{
+			resolved:              true,
+			affinity:              affinity,
+			sourceSnapshotName:    in.GetSnapshotName(),
+			matchedActiveSnapshot: in.GetSnapshotName(),
 		}
 	case in.GetTemplateName() != "":
 		var tmpl api.SandboxTemplate
 		if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: in.GetTemplateName()}, &tmpl); err != nil {
-			return "", nil, placement.FastletAffinity{}, grpcKubernetesError(err)
+			return "", nil, createAffinityHint{}, grpcKubernetesError(err)
 		}
 		if tmpl.Status.Phase != api.SandboxTemplatePhaseSucceeded || tmpl.Status.Mode != api.SandboxSnapshotModeRootfsOnly || !tmpl.DeletionTimestamp.IsZero() {
-			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly template")
+			return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly template")
 		}
 		ref, sum, native = tmpl.Status.ManifestRef, tmpl.Status.ArtifactDigest, tmpl.Spec.Image
 		if tmpl.Spec.IndexKey != "" {
 			native = tmpl.Spec.IndexKey
 		}
 		defaults = &pb.ComputeResourceProfile{Cpu: tmpl.Spec.Machine.VCPU, Memory: tmpl.Spec.Machine.Memory}
+	case in.GetArtifact() != nil:
+		artifact := in.GetArtifact()
+		ref = strings.TrimSpace(artifact.GetManifestRef())
+		sum = strings.ToLower(strings.TrimSpace(artifact.GetArtifactDigest()))
+		decoded, decodeErr := hex.DecodeString(sum)
+		if decodeErr != nil || len(decoded) != 32 {
+			return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "artifact.artifact_digest must be a 64-character hex sha256")
+		}
+		if strings.HasPrefix(ref, "s3://") && strings.TrimPrefix(ref, "s3://") != "" &&
+			!strings.HasPrefix(req.Image, ocitemplate.Prefix) && !strings.HasPrefix(req.Image, "s3://") {
+			native = req.Image
+		}
+		hint = createAffinityHint{resolved: false}
 	default:
-		return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "snapshot_name or template_name required")
+		return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "snapshot_name, template_name, or artifact required")
 	}
 	decoded, err := hex.DecodeString(sum)
 	if err != nil || len(decoded) != 32 {
-		return "", nil, placement.FastletAffinity{}, status.Error(codes.FailedPrecondition, "source has no valid artifact digest")
+		return "", nil, createAffinityHint{}, status.Error(codes.FailedPrecondition, "source has no valid artifact digest")
 	}
 	if strings.HasPrefix(ref, ocitemplate.Prefix) {
 		if ref != req.Image || ocitemplate.ValidateDigestReference(ref, sum) != nil {
-			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source OCI identity mismatch")
+			return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "source OCI identity mismatch")
 		}
 	} else if !strings.HasPrefix(ref, "s3://") || native != req.Image {
-		return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source native identity mismatch")
+		return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "source native identity mismatch")
 	}
-	return sum, defaults, affinity, nil
+	return sum, defaults, hint, nil
 }
 
 func (s *Server) resolveRootfsSnapshotSource(ctx context.Context, namespace, snapshotName string, defaults *pb.ComputeResourceProfile) (string, string, string, *pb.ComputeResourceProfile, placement.FastletAffinity, error) {

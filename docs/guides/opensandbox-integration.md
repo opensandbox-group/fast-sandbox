@@ -274,18 +274,16 @@ See [Private Registries](private-registries.md).
 
 The Fast Sandbox runtime model does not provide:
 
-- per-Sandbox Kubernetes volumes;
-- persistent Sandbox storage;
+- per-Sandbox Kubernetes volumes on containerd-backed runtimes (direct `firecracker` Pools support per-Sandbox volume attachments via `spec.volumes`);
 - per-request Registry credentials;
 - per-Sandbox node placement;
-- live migration or state preservation after Fastlet loss;
+- live migration or in-memory state preservation after unscheduled Fastlet loss;
 - generic interpretation of Infra Component protocols.
 
 OpenSandbox should reject unsupported request fields explicitly instead of
 silently dropping them.
 
-Pause, resume, and snapshots are available on Firecracker pools; see
-[Pause, resume, and snapshot integration](pause-resume-snapshot-integration.md).
+Direct `firecracker` Pools support both native S3-backed and OverlayBD OCI (`oci://...`) templates, pause/resume checkpoints, live snapshots (`Full` and `RootfsOnly`), and per-Sandbox `spec.volumes`; see [OverlayBD OCI quick start](overlaybd-oci-sandboxes.md) and [Pause, resume, and snapshot integration](pause-resume-snapshot-integration.md).
 
 ## End-to-end validation
 

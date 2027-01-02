@@ -662,7 +662,7 @@ func guestIPLabel(slot *fastletnetwork.Slot) string {
 	if slot.GuestIP != "" {
 		return slot.GuestIP
 	}
-	if ip, err := fastletnetwork.GuestVMIP(slot); err == nil {
+	if ip, err := fastletnetwork.BakedGuestIP(slot); err == nil {
 		return ip
 	}
 	return "?"
@@ -891,9 +891,11 @@ func (env *e2eEnvironment) spec(index int) *fastletapi.RuntimeSandboxConfig {
 		},
 		Limits:     fastletapi.SandboxRuntimeLimits{CPU: "1", Memory: "512Mi"},
 		CPURequest: "1",
-		Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID, Name: sandboxID, Namespace: "e2e",
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: sandboxID, Name: sandboxID, Namespace: "e2e",
 			InstanceGeneration: 1, RuntimeInstanceID: fmt.Sprintf("e2e-ri-%d", index), AssignmentAttempt: 1,
-			FastletPodUID: env.podUID},
+			FastletPodUID: env.podUID,
+		},
 	}
 	if env.infraEnabled {
 		spec.Desired.InfraRevision = env.infraMgr.Revision()

@@ -56,10 +56,13 @@ class Client:
         metadata: Optional[Mapping[str, str]] = None,
         failure_policy: str = "Manual",
         recovery_timeout_seconds: int = 60,
-        action_bindings: Optional[Iterable[tuple[str, str]]] = None,
+        action_bindings: Optional[
+            Iterable[tuple[str, str] | tuple[str, str, str]]
+        ] = None,
         completion: str = "Ready",
         cpu_limit: str = "",
         memory_limit: str = "",
+        paused_retention: Optional[int | str] = None,
     ) -> Sandbox:
         selected_namespace = namespace or self.namespace
         selected_request_id = request_id or name
@@ -84,6 +87,8 @@ class Client:
         if cpu_limit:
             request.resources.limits.cpu = cpu_limit
             request.resources.limits.memory = memory_limit
+        if paused_retention is not None:
+            request.paused_retention.CopyFrom(_paused_retention(paused_retention))
         response = self._stub.CreateSandbox(
             request,
             metadata=grpc_metadata(),
@@ -119,6 +124,50 @@ class Client:
         )
         return response is not None
 
+    def pause(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        request_id: str = "",
+        expected_uid: str = "",
+        expected_generation: int = 0,
+        optimize: bool = False,
+    ):
+        return self._stub.PauseSandbox(
+            fastpath_pb2.PauseSandboxRequest(
+                request_id=request_id,
+                sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
+                expected_generation=expected_generation,
+                optimize=optimize,
+            ),
+            metadata=grpc_metadata(),
+        )
+
+    def resume(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        request_id: str = "",
+        expected_uid: str = "",
+        expected_generation: int = 0,
+        expected_checkpoint_id: str = "",
+        expires_at_unix_seconds: Optional[int] = None,
+    ):
+        kwargs = {
+            "request_id": request_id,
+            "sandbox": _sandbox_reference(name, namespace or self.namespace, expected_uid),
+            "expected_generation": expected_generation,
+            "expected_checkpoint_id": expected_checkpoint_id,
+        }
+        if expires_at_unix_seconds is not None:
+            kwargs["expires_at_unix_seconds"] = expires_at_unix_seconds
+        return self._stub.ResumeSandbox(
+            fastpath_pb2.ResumeSandboxRequest(**kwargs),
+            metadata=grpc_metadata(),
+        )
+
     def replace_action_bindings(
         self,
         name: str,
@@ -134,7 +183,9 @@ class Client:
                 sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
                 expected_generation=expected_generation,
                 action_bindings=fastpath_pb2.ReplaceActionBindings(
-                    items=_action_bindings(action_bindings),
+                    items=_action_bindings(
+                        action_bindings, allow_sensitive_input=False
+                    ),
                 ),
             ),
             metadata=grpc_metadata(),
@@ -194,6 +245,23 @@ def _create_completion(value: str) -> int:
     raise ValueError("completion must be Ready or RuntimeReady")
 
 
+def _paused_retention(value: int | str):
+    if isinstance(value, bool):
+        raise ValueError("paused_retention must be a positive integer (seconds) or 'unlimited'")
+    if isinstance(value, str):
+        if value.strip().lower() == "unlimited":
+            return fastpath_pb2.PausedRetentionPolicy(
+                mode=fastpath_pb2.PAUSED_RETENTION_MODE_UNLIMITED,
+            )
+        raise ValueError("paused_retention string must be 'unlimited'")
+    if isinstance(value, int) and value > 0:
+        return fastpath_pb2.PausedRetentionPolicy(
+            mode=fastpath_pb2.PAUSED_RETENTION_MODE_DURATION,
+            duration_seconds=value,
+        )
+    raise ValueError("paused_retention must be a positive integer (seconds) or 'unlimited'")
+
+
 def _sandbox_reference(name: str, namespace: str, expected_uid: str = ""):
     return fastpath_pb2.SandboxReference(
         namespaced_name=fastpath_pb2.NamespacedName(namespace=namespace, name=name),
@@ -201,7 +269,9 @@ def _sandbox_reference(name: str, namespace: str, expected_uid: str = ""):
     )
 
 
-def _action_bindings(values: Iterable[tuple]):
+def _action_bindings(
+    values: Iterable[tuple], *, allow_sensitive_input: bool = True
+):
     result = []
     for item in values:
         if len(item) == 2:
@@ -209,6 +279,12 @@ def _action_bindings(values: Iterable[tuple]):
             sensitive = ""
         elif len(item) == 3:
             handler, value, sensitive = item
+            if not isinstance(sensitive, str):
+                raise TypeError("Action Binding input and sensitive_input must be opaque strings")
+            if sensitive and not allow_sensitive_input:
+                raise ValueError(
+                    "replace_action_bindings does not accept non-empty sensitive_input"
+                )
         else:
             raise TypeError("Action Binding must be a (handler, input) or (handler, input, sensitive_input) tuple")
         if not isinstance(value, str) or not isinstance(sensitive, str):

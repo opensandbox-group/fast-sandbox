@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -33,9 +34,61 @@ import (
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/guestnetwork"
 )
+
+func TestOCIBuildPCIOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		env       string
+		nativeEnv string
+		wantPCI   bool
+	}{
+		{name: "default MMIO"},
+		{name: "explicit MMIO", env: "0"},
+		{name: "native setting is scoped", nativeEnv: "1"},
+		{name: "PCI", env: "1", wantPCI: true},
+		{name: "both enabled", env: "1", nativeEnv: "1", wantPCI: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(pciEnv, tc.env)
+			t.Setenv(nativePCIEnv, tc.nativeEnv)
+			spec := apiv1alpha2.SandboxTemplateSpec{
+				Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "512Mi"},
+				Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: "1Gi", Publish: "oci://example.test/template"},
+				Envs:    []corev1.EnvVar{{Name: pciEnv, Value: "1"}},
+			}
+			dir := t.TempDir()
+			args, err := prepareFSBVMBuildArgs(spec, dir, "/vmlinux-6.1", "source", "", dir, "", nil, builderRegistryPolicy{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPCI, slices.Contains(args, "--enable-pci"))
+			i := slices.Index(args, "--boot-args")
+			require.GreaterOrEqual(t, i, 0)
+			require.Greater(t, len(args), i+1)
+			require.Equal(t, !tc.wantPCI, slices.Contains(strings.Fields(args[i+1]), "pci=off"))
+			script := renderGuestInitWithControl(spec, true, "")
+			for _, check := range []string{"/sys/bus/pci/rescan", "/sys/bus/virtio/drivers/virtio_blk", "/sys/bus/pci/drivers/virtio-pci"} {
+				require.Equal(t, tc.wantPCI, strings.Contains(script, check), check)
+			}
+		})
+	}
+}
+
+func TestPrepareFSBVMBuildArgsDefaultsEmptyRootfsSizeTo30Gi(t *testing.T) {
+	for _, rawSize := range []string{"", "   "} {
+		spec := apiv1alpha2.SandboxTemplateSpec{
+			Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "512Mi"},
+			Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: rawSize, Publish: "oci://example.test/template"},
+		}
+		dir := t.TempDir()
+		args, err := prepareFSBVMBuildArgs(spec, dir, "/vmlinux-6.1", "source", "", dir, "", nil, builderRegistryPolicy{})
+		require.NoError(t, err)
+		idx := slices.Index(args, "--disk-size-gb")
+		require.GreaterOrEqual(t, idx, 0)
+		require.Greater(t, len(args), idx+1)
+		require.Equal(t, "30", args[idx+1])
+	}
+}
 
 func TestOCIBuildUsesRemoteSourceWithoutDownloadingSourceLayers(t *testing.T) {
 	for _, test := range []struct {
@@ -147,10 +200,10 @@ fi
 				Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: "1Gi", Publish: "oci://" + host + "/template"},
 			}
 			spec.Readiness.WarmupSeconds = 600
-			stdout, stderr := captureOCIChildOutput(t)
-			readLogs := captureOCIBuildLogs(t)
+			t.Setenv("FAST_SANDBOX_LOG_CONFIG", filepath.Join(dir, "nonexistent-logging.yaml"))
+			readStdout, readStderr := captureOCIBuildOutput(t)
 			err = buildOCITemplate(context.Background(), spec, dir, test.kernel)
-			logs := readLogs()
+			logs := readStderr()
 			failedPhase := ""
 			if test.wantErr == "" {
 				require.NoError(t, err)
@@ -169,19 +222,16 @@ fi
 			for _, sensitive := range []string{"secret", "--auth-file", "--source", "--destination"} {
 				require.NotContains(t, logs, sensitive)
 			}
-			for _, marker := range []string{"build stdout", "build stderr", "push stderr", "manifestRef"} {
-				require.NotContains(t, logs, marker, "child output must not be redirected to the component log")
+			for _, marker := range []string{"build stdout", "manifestRef"} {
+				require.NotContains(t, logs, marker, "stdout and push JSON must not leak to stderr")
 			}
-			raw, err = os.ReadFile(stdout.Name())
-			require.NoError(t, err)
-			require.Equal(t, "build stdout\n", string(raw), "push JSON must remain captured, not streamed")
-			raw, err = os.ReadFile(stderr.Name())
-			require.NoError(t, err)
-			wantStderr := "build stderr\n"
+			require.Contains(t, logs, "build stderr\n", "build diagnostics must appear alongside builder logs on stderr")
 			if test.failure != "build" {
-				wantStderr += "push stderr\n"
+				require.Contains(t, logs, "push stderr\n", "push diagnostics must appear alongside builder logs on stderr")
+			} else {
+				require.NotContains(t, logs, "push stderr")
 			}
-			require.Equal(t, wantStderr, string(raw), "push diagnostics must remain separate from JSON stdout")
+			require.Equal(t, "build stdout\n", readStdout(), "push JSON must remain captured, not streamed")
 			raw, err = os.ReadFile(filepath.Join(dir, "fsb-args"))
 			require.NoError(t, err)
 			args := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -243,8 +293,10 @@ fi
 	}
 }
 
-func captureOCIChildOutput(t *testing.T) (*os.File, *os.File) {
+func captureOCIBuildOutput(t *testing.T) (func() string, func() string) {
 	t.Helper()
+	state := klog.CaptureState()
+	t.Cleanup(state.Restore)
 	dir := t.TempDir()
 	stdout, err := os.Create(filepath.Join(dir, "stdout"))
 	require.NoError(t, err)
@@ -255,27 +307,22 @@ func captureOCIChildOutput(t *testing.T) (*os.File, *os.File) {
 	oldStdout, oldStderr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = stdout, stderr
 	t.Cleanup(func() { os.Stdout, os.Stderr = oldStdout, oldStderr })
-	return stdout, stderr
+	read := func(f *os.File) func() string {
+		return func() string {
+			t.Helper()
+			klog.Flush()
+			raw, err := os.ReadFile(f.Name())
+			require.NoError(t, err)
+			return string(raw)
+		}
+	}
+	return read(stdout), read(stderr)
 }
 
 func captureOCIBuildLogs(t *testing.T) func() string {
 	t.Helper()
-	state := klog.CaptureState()
-	t.Cleanup(state.Restore)
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "logging.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf("directory: %q\nalsoStderr: false\n", dir)), 0600))
-	t.Setenv(componentlog.ConfigEnv, configPath)
-	closeLogs, err := componentlog.Configure("sandboxtemplate-builder")
-	require.NoError(t, err)
-	t.Cleanup(closeLogs)
-	return func() string {
-		t.Helper()
-		klog.Flush()
-		raw, err := os.ReadFile(filepath.Join(dir, "sandboxtemplate-builder.log"))
-		require.NoError(t, err)
-		return string(raw)
-	}
+	_, readStderr := captureOCIBuildOutput(t)
+	return readStderr
 }
 
 func requireOCIBuildPhases(t *testing.T, logs, failedPhase string) {
@@ -295,7 +342,7 @@ func requireOCIBuildPhases(t *testing.T, logs, failedPhase string) {
 		if !strings.Contains(line, `"OCI template build stage"`) {
 			continue
 		}
-		require.Regexp(t, `^[IE]\d{4} \d{2}:\d{2}:\d{2}\.\d{6} `, line, "component logging must retain timestamps")
+		require.Regexp(t, `^[IE]\d{4} \d{2}:\d{2}:\d{2}\.\d{6} `, line, "builder stderr logging must retain timestamps")
 		match := fields.FindStringSubmatch(line)
 		require.Len(t, match, 5, line)
 		got = append(got, match[1]+" "+match[2])

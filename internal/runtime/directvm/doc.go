@@ -16,9 +16,9 @@
 //     CleanupTerminalFailure verify the full SandboxIdentity before acting.
 //   - Complete inventory gating: an unreadable InstanceStore inventory aborts
 //     Recover before destructive network slot reconciliation can run.
-//   - Exit confirmation before retirement and cleanup: VMM.Stop proves exit,
-//     RetireOwner runs before VMM.Cleanup and resource release, and failed
-//     releases keep the durable record for retry.
+//   - Exit confirmation before cleanup: VMM.Stop proves exit before
+//     VMM.Cleanup and resource release, and failed releases keep the durable
+//     record for retry.
 //   - Fence-aware traffic eligibility: GetAccessDescriptor requires an
 //     unfenced, verified-running attempt whose bound network slot belongs to
 //     the exact same identity.

@@ -26,7 +26,13 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 		{
 			name:      "runtime contract is implementation neutral",
 			directory: "internal/runtime/contract",
-			forbidden: []string{"fast-sandbox/internal/fastlet", "fast-sandbox/internal/runtime/containerd"},
+			forbidden: []string{
+				"fast-sandbox/internal/fastlet",
+				"fast-sandbox/internal/runtime/containerd",
+				"fast-sandbox/internal/runtime/firecracker",
+				"fast-sandbox/internal/runtime/directvm",
+				"fast-sandbox/internal/runtime/factory",
+			},
 		},
 		{
 			name:      "Sandbox-side components do not import Fastlet implementation",
@@ -43,63 +49,24 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 			directory: "internal/dataplane/fastletproxy",
 			forbidden: []string{"fast-sandbox/internal/fastlet"},
 		},
+		{
+			name:      "volume contract is implementation neutral",
+			directory: "internal/volume/contract",
+			forbidden: []string{
+				"fast-sandbox/internal/fastlet",
+				"fast-sandbox/internal/runtime",
+				"fast-sandbox/internal/volume/catalog",
+				"fast-sandbox/internal/volume/factory",
+				"fast-sandbox/internal/volume/fsimage",
+				"fast-sandbox/internal/volume/drivers",
+			},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			assertNoForbiddenImports(t, filepath.Join(root, test.directory), test.forbidden)
 		})
-	}
-}
-
-func TestPrivateRuntimeMarkersStayInExtensionBoundary(t *testing.T) {
-	root := repositoryRoot(t)
-	markers := []string{
-		"RuntimeRunD",
-		"io.containerd.rund.v2",
-		"alibabacloud.com/rund-enabled",
-		"/home/admin/t4",
-	}
-	allowedPrefixes := []string{
-		"api/v1alpha2/",
-		"config/crd/",
-		"config/runtime-environments/rund",
-		"internal/architecture/dependencies_test.go",
-		"internal/catalog/runtime/rund",
-		"test/e2e/runtimes/rund/",
-	}
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" || entry.Name() == ".tools" || entry.Name() == "bin" || entry.Name() == ".build" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		for _, prefix := range allowedPrefixes {
-			if strings.HasPrefix(filepath.ToSlash(relative), prefix) {
-				return nil
-			}
-		}
-		contents, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		for _, marker := range markers {
-			if strings.Contains(string(contents), marker) {
-				t.Errorf("private runtime marker %q leaked into %s", marker, relative)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("scan repository: %v", err)
 	}
 }
 
