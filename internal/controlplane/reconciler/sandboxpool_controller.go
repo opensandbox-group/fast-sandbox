@@ -408,9 +408,22 @@ type poolFastletPods struct {
 	upgradeDraining bool
 }
 
+type fastletPoolIndex interface {
+	FreshHostMemoryPressureNodes(now time.Time, staleAfter time.Duration) map[string]struct{}
+	PreparedFastletCount(namespace, poolName, infraRevision string) int32
+	GetPoolFastlets(namespace, poolName string) []placement.FastletInfo
+}
+
 func (r *SandboxPoolReconciler) listAndRetireFastlets(ctx context.Context, pool *apiv1alpha2.SandboxPool) (poolFastletPods, error) {
 	var childPods corev1.PodList
-	if err := r.durableReader().List(ctx, &childPods, client.InNamespace(pool.Namespace), client.MatchingLabels(poolLabels(pool.Name))); err != nil {
+	reader := r.durableReader()
+	if r.resourceAwarePoolScaling(pool) {
+		// ResourceAware mutation paths (Pod creation, obsolete Pod deletion, and
+		// drain-completion removal) re-validate against DurableReader before acting,
+		// so steady-state reconciles can read from the informer cache.
+		reader = r.Client
+	}
+	if err := reader.List(ctx, &childPods, client.InNamespace(pool.Namespace), client.MatchingLabels(poolLabels(pool.Name))); err != nil {
 		return poolFastletPods{}, err
 	}
 	upgradeDraining := slices.ContainsFunc(childPods.Items, func(pod corev1.Pod) bool {
@@ -507,14 +520,18 @@ func (r *SandboxPoolReconciler) calculatePoolDemandWithFastlets(
 		resourceAwareScaling: r.resourceAwarePoolScaling(pool),
 	}
 	if r.Registry != nil {
-		allFastlets := r.Registry.GetAllFastlets()
-		demand.blockedNodes = placement.FreshHostMemoryPressureNodes(
-			allFastlets, now, placement.DefaultObservationStaleAfter,
-		)
-		demand.hasPoolFastletSnapshot = true
-		for index := range allFastlets {
-			if allFastlets[index].Namespace == pool.Namespace && allFastlets[index].PoolName == pool.Name {
-				demand.poolFastlets = append(demand.poolFastlets, allFastlets[index])
+		if indexed, ok := r.Registry.(fastletPoolIndex); ok {
+			demand.blockedNodes = indexed.FreshHostMemoryPressureNodes(now, placement.DefaultObservationStaleAfter)
+		} else {
+			allFastlets := r.Registry.GetAllFastlets()
+			demand.blockedNodes = placement.FreshHostMemoryPressureNodes(
+				allFastlets, now, placement.DefaultObservationStaleAfter,
+			)
+			demand.hasPoolFastletSnapshot = true
+			for index := range allFastlets {
+				if allFastlets[index].Namespace == pool.Namespace && allFastlets[index].PoolName == pool.Name {
+					demand.poolFastlets = append(demand.poolFastlets, allFastlets[index])
+				}
 			}
 		}
 	}
@@ -831,7 +848,31 @@ func resourceFastletsForPoolChildren(
 	pods []corev1.Pod,
 ) map[string]placement.FastletInfo {
 	observed := make(map[string]placement.FastletInfo, len(pods))
-	if registry == nil {
+	if registry == nil || len(pods) == 0 {
+		return observed
+	}
+	if indexed, ok := registry.(fastletPoolIndex); ok {
+		children := make(map[string]struct{}, len(pods))
+		for index := range pods {
+			pod := &pods[index]
+			podNamespace := pod.Namespace
+			if podNamespace == "" {
+				podNamespace = pool.Namespace
+			}
+			if podNamespace != pool.Namespace {
+				continue
+			}
+			children[podIdentity(pod)] = struct{}{}
+		}
+		if len(children) == 0 {
+			return observed
+		}
+		for _, info := range indexed.GetPoolFastlets(pool.Namespace, pool.Name) {
+			identity := info.PodName + "/" + info.PodUID
+			if _, exists := children[identity]; exists {
+				observed[identity] = info
+			}
+		}
 		return observed
 	}
 	for index := range pods {
@@ -2492,6 +2533,9 @@ func (r *SandboxPoolReconciler) ensureFastletSettingsConfigMap(
 func (r *SandboxPoolReconciler) preparedFastletCount(pool *apiv1alpha2.SandboxPool, revision string) int32 {
 	if r.Registry == nil {
 		return 0
+	}
+	if indexed, ok := r.Registry.(fastletPoolIndex); ok {
+		return indexed.PreparedFastletCount(pool.Namespace, pool.Name, revision)
 	}
 	var count int32
 	for _, info := range r.Registry.GetAllFastlets() {

@@ -2624,6 +2624,42 @@ func TestReconcileUsesIndexedResourceAwareDemand(t *testing.T) {
 	require.Equal(t, pod.Annotations[placement.AnnotationPodTemplateHash], h.pool.Status.FastletRevision)
 }
 
+func TestReconcileUsesCachedPodsForSteadyStateResourceAwarePool(t *testing.T) {
+	ctx := t.Context()
+	h := newPlannedUpgradeHarness(t, 0, 2, false)
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 2}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+
+	// First reconcile creates the initial Fastlet Pod at the current revision.
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	pods := h.pods(t)
+	require.Len(t, pods, 1)
+	pod := &pods[0]
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "10.0.2.1"
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, h.client.Status().Update(ctx, pod))
+	observeRolloutFastlet(t, h, pod, 0)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Status.FastletRevision = pod.Annotations[placement.AnnotationPodTemplateHash]
+	require.NoError(t, h.client.Status().Update(ctx, h.pool))
+
+	var livePodLists int
+	h.reconciler.DurableReader = interceptor.NewClient(h.client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				livePodLists++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Zero(t, livePodLists, "steady-state ResourceAware reconcile should list child Pods from informer cache")
+}
+
 type poolSandboxReader struct {
 	client.Reader
 	sandboxes client.Reader
