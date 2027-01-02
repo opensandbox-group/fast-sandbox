@@ -12,7 +12,8 @@ import (
 
 const (
 	buildRestorePhase = "verifying sealed template restore"
-	buildRestoreDir   = "verify"
+	// Match the cold-boot "fc" directory length to fit the same Unix socket limit.
+	buildRestoreDir = "vr"
 )
 
 func validateBuildRestoreOptions(options *buildOptions) error {

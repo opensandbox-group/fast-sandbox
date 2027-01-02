@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -73,11 +72,22 @@ func TestBuildRestoreIntegration(t *testing.T) {
 		{name: "invalid-verified", verify: true, corrupt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, err := os.MkdirTemp("/tmp", "fsb-restore-") // keep Unix socket paths short
+			root, err := os.MkdirTemp("/tmp", "fsb-restore-")
 			require.NoError(t, err)
-			global.buildWorkDir, global.buildOutputDir = filepath.Join(root, "work"), filepath.Join(root, "artifacts")
+			const maxUnixSocketPath = 107
+			padding := maxUnixSocketPath - len(filepath.Join(root, "w", "fc", apiSocketName))
+			workDir := filepath.Join(root, strings.Repeat("w", 1+padding))
+			require.Len(t, filepath.Join(workDir, "fc", apiSocketName), maxUnixSocketPath)
+			// The random suffix added by createBuildWorkDir varies in length.
+			prepareWorkDir := func(_ string, _ bool, undo *rollback) (string, error) {
+				if err := os.Mkdir(workDir, 0o700); err != nil {
+					return "", err
+				}
+				undo.push("work dir "+workDir, func() error { return os.RemoveAll(workDir) })
+				return workDir, nil
+			}
+			global.buildOutputDir = filepath.Join(root, "artifacts")
 			final := artifactLayout{root: filepath.Join(global.buildOutputDir, sanitizeFileName(base.output))}
-			var workDir string
 			t.Cleanup(func() {
 				checkBuildRestoreResources(t, root, workDir)
 				if t.Failed() {
@@ -88,32 +98,23 @@ func TestBuildRestoreIntegration(t *testing.T) {
 			})
 			options := base
 			options.verifyRestore = tc.verify
-			options.snapfilesProgress = func(phase string) error {
-				if phase != packPhaseAdding {
+			if tc.corrupt {
+				options.snapfilesProgress = func(phase string) error {
+					if phase == packPhaseAdding {
+						return os.WriteFile(filepath.Join(workDir, "snapshot", inDiskVMState), []byte("invalid Firecracker vmstate"), 0o600)
+					}
 					return nil
 				}
-				entries, err := os.ReadDir(global.buildWorkDir)
-				if err != nil {
-					return err
-				}
-				if len(entries) != 1 || !entries[0].IsDir() {
-					return fmt.Errorf("expected one build workspace under %s", global.buildWorkDir)
-				}
-				workDir = filepath.Join(global.buildWorkDir, entries[0].Name())
-				if tc.corrupt {
-					return os.WriteFile(filepath.Join(workDir, "snapshot", inDiskVMState), []byte("invalid Firecracker vmstate"), 0o600)
-				}
-				return nil
 			}
 			var buildErr error
 			log := captureCommandStdout(t, func() {
 				start := time.Now()
 				if tc.corrupt {
-					buildErr = runBuild(t.Context(), &options)
+					buildErr = runBuildWithWorkDir(t.Context(), &options, prepareWorkDir)
 					return
 				}
 				stop, peak := sampleBuildRestoreDiskUsage(root)
-				buildErr = runBuild(t.Context(), &options)
+				buildErr = runBuildWithWorkDir(t.Context(), &options, prepareWorkDir)
 				close(stop)
 				t.Logf("build elapsed=%s sampled peak disk=%d bytes (100 ms interval)", time.Since(start).Round(time.Millisecond), <-peak)
 			})
@@ -128,13 +129,12 @@ func TestBuildRestoreIntegration(t *testing.T) {
 				require.DirExists(t, final.root)
 				if tc.verify {
 					require.Contains(t, log, `phase="verifying sealed template restore" status=completed`)
+				} else {
+					require.NotContains(t, log, buildRestorePhase)
 				}
-				if tc.corrupt {
-					checkBuildRestoreArtifactIntegrity(t, final)
-				}
+				checkBuildRestoreArtifactIntegrity(t, final)
 			}
 			require.Contains(t, log, `phase="probing guest-control helper" status=completed`)
-			require.NotEmpty(t, workDir)
 			require.NoDirExists(t, workDir)
 			staged, err := filepath.Glob(filepath.Join(global.buildOutputDir, ".*.tmp-*"))
 			require.NoError(t, err)
@@ -174,17 +174,10 @@ func checkBuildRestoreResources(t *testing.T, root, workDir string) {
 		fields := strings.Fields(line)
 		require.False(t, len(fields) > 4 && strings.HasPrefix(fields[4], prefix), "leaked build mount: %s", line)
 	}
-	workDirs, err := filepath.Glob(filepath.Join(global.buildWorkDir, "*"))
-	require.NoError(t, err)
-	if workDir != "" {
-		workDirs = append(workDirs, workDir)
-	}
-	for _, dir := range workDirs {
-		for _, runtime := range []string{"fc", buildRestoreDir} {
-			socket := filepath.Join(dir, runtime, apiSocketName)
-			process, err := findProcessByArgs("--api-sock", socket)
-			require.ErrorIs(t, err, os.ErrNotExist, "leaked build process %v serving %s", process, socket)
-		}
+	for _, runtime := range []string{"fc", buildRestoreDir} {
+		socket := filepath.Join(workDir, runtime, apiSocketName)
+		process, err := findProcessByArgs("--api-sock", socket)
+		require.ErrorIs(t, err, os.ErrNotExist, "leaked build process %v serving %s", process, socket)
 	}
 }
 

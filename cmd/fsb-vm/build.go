@@ -556,11 +556,15 @@ func prepareBuildSource(ctx context.Context, repository ocitemplate.MetadataRepo
 	}
 }
 
-// runBuild executes the build pipeline in strict order; any failure rolls
+func runBuild(ctx context.Context, options *buildOptions) error {
+	return runBuildWithWorkDir(ctx, options, createBuildWorkDir)
+}
+
+// runBuildWithWorkDir executes the build pipeline in strict order; any failure rolls
 // the partially built state back in reverse (VMM, mounts, devices, workdir).
 // A rollback that cannot release a resource keeps everything it depends on
 // and reports it alongside the build error.
-func runBuild(ctx context.Context, options *buildOptions) (err error) {
+func runBuildWithWorkDir(ctx context.Context, options *buildOptions, prepareWorkDir func(string, bool, *rollback) (string, error)) (err error) {
 	progress := &buildProgress{output: os.Stdout}
 	progress.start("validating build inputs")
 	defer func() { progress.finish(err) }()
@@ -610,7 +614,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 	stagingRoot := layout.root
 	undo.push("staging "+stagingRoot, func() error { return os.RemoveAll(stagingRoot) })
 
-	workDir, err := createBuildWorkDir(artifactName, options.keepWorkDir, undo)
+	workDir, err := prepareWorkDir(artifactName, options.keepWorkDir, undo)
 	if err != nil {
 		return err
 	}
