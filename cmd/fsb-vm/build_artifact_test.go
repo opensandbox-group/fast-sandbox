@@ -12,6 +12,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSanitizeFileName(t *testing.T) {
@@ -467,16 +468,18 @@ func TestTemplatePairValidatesLocalLayersBeforeIndex(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			layer, err := layout.installBytes([]byte("layer"), overlaybdPlainLayerMediaType)
-			if err != nil {
-				t.Fatal(err)
-			}
+			base, err := layout.installBytes([]byte("rootfs base"), overlaybdPlainLayerMediaType)
+			require.NoError(t, err)
+			rootUpper, err := layout.installBytes([]byte("sealed rootfs upper"), overlaybdZfileLayerMediaType)
+			require.NoError(t, err)
+			snapLayer, err := layout.installBytes([]byte("sealed snapfiles"), overlaybdZfileLayerMediaType)
+			require.NoError(t, err)
 			names, err := parseOutput("build:test")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if missing {
-				if err := os.Remove(layout.blobPath(layer.Digest)); err != nil {
+				if err := os.Remove(layout.blobPath(rootUpper.Digest)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -484,7 +487,7 @@ func TestTemplatePairValidatesLocalLayersBeforeIndex(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, desc, err := assembleManifest(config, []ocispec.Descriptor{layer}, nil)
+			raw, desc, err := assembleManifest(config, []ocispec.Descriptor{base}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -492,7 +495,7 @@ func TestTemplatePairValidatesLocalLayersBeforeIndex(t *testing.T) {
 			if err := os.WriteFile(source.ManifestPath, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
-			_, err = writeTemplatePair(layout, names, []ocispec.Descriptor{layer}, layer, "source:test", &source, 0)
+			pair, err := writeTemplatePair(layout, names, []ocispec.Descriptor{base, rootUpper}, snapLayer, "source:test", &source, 2)
 			if missing {
 				if err == nil {
 					t.Fatal("missing local layer must fail")
@@ -500,9 +503,18 @@ func TestTemplatePairValidatesLocalLayersBeforeIndex(t *testing.T) {
 				if _, err := os.Stat(layout.manifestPath("index.json")); !os.IsNotExist(err) {
 					t.Fatalf("invalid layout was indexed: %v", err)
 				}
-			} else if err != nil {
-				t.Fatal(err)
+				return
 			}
+			require.NoError(t, err)
+			rootfs, err := layout.readBuildImage(names.rootfsName(), pair.rootfs)
+			require.NoError(t, err)
+			require.Equal(t, []OverlayBDBSConfigLower{{File: layout.blobPath(base.Digest)}, {File: layout.blobPath(rootUpper.Digest)}}, localLowers(rootfs))
+			snapfiles, err := layout.readBuildImage(names.snapfilesName(), pair.snapfiles)
+			require.NoError(t, err)
+			require.Equal(t, []OverlayBDBSConfigLower{{File: layout.blobPath(snapLayer.Digest)}}, localLowers(snapfiles))
+			_, err = layout.readBuildImage(names.rootfsName(), pair.snapfiles)
+			require.ErrorContains(t, err, "digest mismatch")
+			require.ErrorContains(t, err, templateManifestName(names.rootfsName()))
 		})
 	}
 }

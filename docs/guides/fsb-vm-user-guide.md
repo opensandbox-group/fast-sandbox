@@ -205,6 +205,7 @@ sudo "$FSB_VM" build \
 | `--keep-work-dir` | `false` | 成功后保留构建临时目录 |
 | `--no-compress` | `false` | 提交层时禁用 zfile 压缩 |
 | `--guest-control-port` | `0`（禁用） | 冷启动 probe：通过 vsock 校验经 `--inject-dir` 注入的 guest-control helper；只接受保留端口 `1234`。probe 成功后模板 manifest 记录 `guestControl` 能力，probe 失败则构建失败 |
+| `--verify-restore` | `false` | 在本地交付前从已封存的 Full 模板恢复 VM 并再次探测 Guest。需同时指定 `--guest-control-port 1234`、包含 guest-control helper 的 `--inject-dir`，以及启动 helper 的 `--init-script-file`。 |
 
 `build` 不会自动执行源镜像 OCI config 中的 Entrypoint、Cmd 或 Env。对于非 Redis 工作负载，应使用 `--init-script-file` 提供 init，并让脚本在服务真正就绪后输出与 `--ready-pattern` 完全匹配的稳定文本。`--init-path` 必须是无空白的 clean 绝对 guest 路径；写入受 `os.Root` 约束，不会跟随镜像中的符号链接逃逸到宿主机。每次 build 使用独立临时目录；同一 `--output` 的并发构建通过非阻塞锁立即拒绝第二个请求。
 
@@ -333,6 +334,8 @@ $BUILD_OUTPUT_DIR/application_v1/
 ```
 
 普通 OCI 输入的 `source-*.json` 是转换后的 Native OverlayBD manifest；`index.json` 中的 `source_ref` 仍保留用户传入的原始引用。产物经过校验后原子发布；同名最终目录已存在时构建会失败，不会覆盖。
+
+启用 `--verify-restore` 后，`build` 在构建主机上使用同一个 Firecracker 二进制文件，从已封存的 rootfs 和 snapfiles 层恢复 VM。恢复后的 helper 必须报告 manifest 中记录的版本，并通过 vsock 成功完成 ext4 根文件系统的冻结和解冻。探测通过且临时 VM、挂载和设备全部释放后，正式目录才会出现。恢复或回收失败时，构建会在交付前退出。此检查验证同一主机上的 Guest 和根文件系统可用性。Registry 拉取、跨节点兼容性和应用健康各有独立的集成验收。
 
 `build` 当前只创建本地产物，不会上传 registry。
 

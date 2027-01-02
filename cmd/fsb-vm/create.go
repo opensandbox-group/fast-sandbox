@@ -79,10 +79,17 @@ func (r *rollback) pushDescribed(describe func() string, undo func() error) {
 }
 
 func (r *rollback) run() error {
+	return r.runFrom(0)
+}
+
+// runFrom releases a stage while leaving its backing resources registered
+// for later rollback. A failed release protects the earlier steps as well.
+func (r *rollback) runFrom(start int) error {
 	steps := r.steps
-	r.steps = nil
-	for index := len(steps) - 1; index >= 0; index-- {
+	r.steps = steps[:start]
+	for index := len(steps) - 1; index >= start; index-- {
 		if err := steps[index].undo(); err != nil {
+			r.disarm()
 			kept := make([]string, 0, index+1)
 			for _, step := range steps[:index+1] {
 				kept = append(kept, step.describe())

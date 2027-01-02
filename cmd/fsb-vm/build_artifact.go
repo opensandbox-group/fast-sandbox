@@ -127,6 +127,28 @@ func sanitizeFileName(name string) string {
 	return unsafeNameChars.ReplaceAllString(name, "_")
 }
 
+func templateManifestName(name string) string {
+	return sanitizeFileName(name) + ".json"
+}
+
+// readBuildImage is limited to the just-written build manifests and their
+// known digests. writeTemplatePairLayers already verified their local blobs.
+func (l artifactLayout) readBuildImage(name string, expected digest.Digest) (fetchedImage, error) {
+	path := l.manifestPath(templateManifestName(name))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fetchedImage{}, fmt.Errorf("read build manifest %s: %w", path, err)
+	}
+	if actual := digest.FromBytes(raw); actual != expected {
+		return fetchedImage{}, fmt.Errorf("build manifest %s digest mismatch: got %s, want %s", path, actual, expected)
+	}
+	var manifest ocispec.Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fetchedImage{}, fmt.Errorf("decode build manifest %s: %w", path, err)
+	}
+	return fetchedImage{Layers: manifest.Layers, Layout: l}, nil
+}
+
 // sourceManifestName derives the stored file name of the downloaded source
 // manifest from its reference (tag or digest).
 func sourceManifestName(reference string) string {

@@ -33,7 +33,8 @@ const (
 	defaultReadyPattern = "Ready to accept connections"
 
 	// buildVMID is the Firecracker --id of the one-shot build VM.
-	buildVMID = "fsb-vm-build"
+	buildVMID               = "fsb-vm-build"
+	buildGuestControlSocket = "guest-control.sock"
 )
 
 func (options *buildOptions) kernelCmdline() string {
@@ -203,7 +204,7 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 
 	if options.guestControlPort != 0 {
 		progress.start("probing guest-control helper")
-		options.guestControlVersion, err = probeRootfsHelper(ctx, filepath.Join(runtimeDir, "guest-control.sock"), options.guestControlPort)
+		options.guestControlVersion, err = probeRootfsHelper(ctx, filepath.Join(runtimeDir, buildGuestControlSocket), options.guestControlPort)
 		if err != nil {
 			return "", "", err
 		}
@@ -231,7 +232,7 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 func configureBuildVM(ctx context.Context, client *firecrackerClient, options *buildOptions, pinnedKernel string) error {
 	vsockPath := ""
 	if options.guestControlPort != 0 {
-		vsockPath = "guest-control.sock"
+		vsockPath = buildGuestControlSocket
 	}
 	ops := firecrackerconfig.BuildBoot(firecrackerconfig.BuildBootSpec{
 		KernelPath:    pinnedKernel,

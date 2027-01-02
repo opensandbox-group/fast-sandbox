@@ -188,7 +188,7 @@ sudo "$FSB_VM" build \
 - `<registry-repository>:v1.0.0_rootfs`;
 - `<registry-repository>:v1.0.0_snapfiles`.
 
-`build` streams phase logs to stdout before the final artifact summary. Each entry includes a UTC timestamp, cumulative build time (`[build ...]`), phase name, status (`started`, `completed`, or `failed`), and phase duration. Stages cover source resolution and layer preparation, rootfs preparation, runtime injection, guest startup and readiness, the optional guest-control probe, snapshot capture and packaging, layer sealing, and local artifact finalization. A phase starts before its blocking work, so a stalled build leaves the active phase visible. Guest serial output remains in the build work directory; it is not streamed.
+`build` streams phase logs to stdout before the final artifact summary. Each entry includes a UTC timestamp, cumulative build time (`[build ...]`), phase name, status (`started`, `completed`, or `failed`), and phase duration. Stages cover source resolution and layer preparation, rootfs preparation, runtime injection, guest startup and readiness, the optional guest-control probe, snapshot capture and packaging, layer sealing, optional sealed-template restore verification, and local artifact finalization. A failed restore verification also logs its reason. A phase starts before its blocking work, so a stalled build leaves the active phase visible. Guest serial output stays in the build work directory.
 
 For OCI template builds, `sandboxtemplate-builder` also records its own preparation, `fsb-vm build`, publication, and result-reporting phases directly to stderr with `elapsedMs` and `durationMs` fields (it is excluded from [component file logging](component-logging.md) so `kubectl logs` captures both builder stages and `fsb-vm` output together). Registry publication is a separate `fsb-vm push` command; its stdout remains a single JSON result, without progress text.
 
@@ -210,6 +210,7 @@ Common build options:
 | `--keep-work-dir` | `false` | Keep build scratch after success |
 | `--no-compress` | `false` | Disable zfile compression when committing layers |
 | `--guest-control-port` | `0` (disabled) | Cold-boot probe that validates the guest-control helper injected via `--inject-dir` over vsock; only the reserved port `1234` is accepted. On success the template manifest records the `guestControl` capability; a failed probe fails the build |
+| `--verify-restore` | `false` | Before local publication, restore the sealed Full template and probe the guest again. Requires `--guest-control-port 1234`, `--inject-dir` with the guest-control helper, and `--init-script-file` that starts the helper. |
 
 `build` does not execute the source image's OCI Entrypoint, Cmd, or Env automatically. For non-Redis workloads, provide `--init-script-file` and make the script print a stable string matching `--ready-pattern` only after the service is ready. `--init-path` must be a clean absolute guest path without whitespace; `os.Root`-confined writes prevent image symlinks from escaping onto the host. Every build uses an independent temporary scratch directory, and a non-blocking per-output lock rejects a second concurrent build of the same `--output`.
 
@@ -340,6 +341,8 @@ $BUILD_OUTPUT_DIR/application_v1/
 ```
 
 For ordinary OCI input, `source-*.json` is the converted Native OverlayBD manifest, while `source_ref` in `index.json` retains the original user-supplied reference. The artifact is published atomically after validation. A pre-existing final directory causes the build to fail rather than overwrite it.
+
+With `--verify-restore`, `build` restores the sealed rootfs and snapfiles layers on the build host using the same Firecracker binary. The restored helper must report the recorded version and successfully freeze and thaw the ext4 root filesystem over vsock. The final directory appears only after the probe passes and the temporary VM, mount, and devices are released. A restore or cleanup failure fails the build before publication. This local check covers guest and root filesystem readiness on the build host. Registry pulls, cross-node compatibility, and application health are separate integration checks.
 
 `build` creates local artifacts only; it does not upload them to a registry.
 

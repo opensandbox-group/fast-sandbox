@@ -64,7 +64,7 @@ func TestBuildProgressDurations(t *testing.T) {
 	progress := &buildProgress{
 		output: &output, started: started, phaseStarted: started.Add(2 * time.Second), phase: "pulling source image",
 	}
-	progress.log(started.Add(4250*time.Millisecond), "completed")
+	progress.log(started.Add(4250*time.Millisecond), "completed", nil)
 	require.Equal(t, "2026-01-02T01:04:09.25Z [build 4.25s] phase=\"pulling source image\" status=completed duration=2.25s\n", output.String())
 }
 
@@ -151,7 +151,7 @@ func validBuildOptions(t *testing.T) *buildOptions {
 	}
 }
 
-func TestBuildDiskSizeFlag(t *testing.T) {
+func TestBuildFlags(t *testing.T) {
 	command := newBuildCommand()
 	flag := command.Flags().Lookup("disk-size-gb")
 	if flag == nil || flag.DefValue != "20" {
@@ -163,6 +163,13 @@ func TestBuildDiskSizeFlag(t *testing.T) {
 	if command.Flags().Lookup("username") == nil {
 		t.Fatal("--username flag must exist")
 	}
+	restore := command.Flags().Lookup("verify-restore")
+	require.NotNil(t, restore)
+	require.Equal(t, "false", restore.DefValue)
+	require.NoError(t, command.ParseFlags([]string{"--verify-restore"}))
+	verify, err := command.Flags().GetBool("verify-restore")
+	require.NoError(t, err)
+	require.True(t, verify)
 	convertorFlag := rootCmd.PersistentFlags().Lookup("overlaybd-convertor")
 	if convertorFlag == nil || convertorFlag.DefValue != defaultConvertor {
 		t.Fatalf("--overlaybd-convertor default = %v", convertorFlag)
@@ -224,6 +231,16 @@ func TestValidateBuildOptions(t *testing.T) {
 			"--kernel-version",
 		},
 		{"missing init script", mutate(func(o *buildOptions) { o.initScriptFile = filepath.Join(t.TempDir(), "init.sh") }), "init script"},
+		{"restore without port", mutate(func(o *buildOptions) { o.verifyRestore = true }), "--guest-control-port 1234"},
+		{"restore with wrong port", mutate(func(o *buildOptions) { o.verifyRestore, o.guestControlPort = true, 42 }), "reserved port 1234"},
+		{"restore without injection", mutate(func(o *buildOptions) { o.verifyRestore, o.guestControlPort = true, 1234 }), "--inject-dir and --init-script-file"},
+		{"restore without init", mutate(func(o *buildOptions) {
+			o.verifyRestore, o.guestControlPort, o.injectDir = true, 1234, t.TempDir()
+		}), "--init-script-file"},
+		{"restore with missing injection directory", mutate(func(o *buildOptions) {
+			o.verifyRestore, o.guestControlPort = true, 1234
+			o.injectDir, o.initScriptFile = filepath.Join(t.TempDir(), "missing"), "init.sh"
+		}), "--inject-dir"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,6 +250,15 @@ func TestValidateBuildOptions(t *testing.T) {
 			}
 		})
 	}
+
+	guest := validBuildOptions(t)
+	guest.guestControlPort = 1234
+	require.NoError(t, validateBuildOptions(guest), "port alone still enables the cold-boot probe")
+	guest.verifyRestore = true
+	guest.injectDir = t.TempDir()
+	guest.initScriptFile = filepath.Join(t.TempDir(), "init.sh")
+	require.NoError(t, os.WriteFile(guest.initScriptFile, []byte("#!/bin/sh\nexec /usr/local/bin/fsb-guest-control\n"), 0o600))
+	require.NoError(t, validateBuildOptions(guest))
 
 	options := validBuildOptions(t)
 	options.username = "alice:secret:with:colons"
