@@ -1,12 +1,14 @@
 package sandboxproxy
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -16,11 +18,63 @@ import (
 	"fast-sandbox/internal/observability"
 )
 
-const DefaultAddress = ":8080"
+const (
+	DefaultAddress   = ":8080"
+	proxyCopyBufSize = 32 * 1024
+)
 
 var defaultTransport = &http.Transport{
 	Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
-	MaxIdleConns: 512, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
+	MaxIdleConns: 4096, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
+}
+
+type sliceBufferPool struct {
+	pool sync.Pool
+}
+
+func newSliceBufferPool(size int) *sliceBufferPool {
+	return &sliceBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				buf := make([]byte, size)
+				return &buf
+			},
+		},
+	}
+}
+
+func (p *sliceBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *sliceBufferPool) Put(buf []byte) {
+	if cap(buf) < proxyCopyBufSize {
+		return
+	}
+	buf = buf[:proxyCopyBufSize]
+	p.pool.Put(&buf)
+}
+
+var sharedCopyBufferPool = newSliceBufferPool(proxyCopyBufSize)
+
+type proxyStateKey struct{}
+
+type proxyRequestState struct {
+	transport    http.RoundTripper
+	upstream     string
+	token        string
+	metricResult *string
+	requestErr   *error
+}
+
+type contextRoundTripper struct{}
+
+func (contextRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	state, ok := req.Context().Value(proxyStateKey{}).(*proxyRequestState)
+	if !ok || state == nil || state.transport == nil {
+		return nil, errors.New("sandbox proxy upstream transport is not configured")
+	}
+	return state.transport.RoundTrip(req)
 }
 
 type Proxy struct {
@@ -28,6 +82,48 @@ type Proxy struct {
 	Verifier    *routeauth.Verifier
 	Transport   http.RoundTripper
 	FastletPort int
+
+	reverseProxyOnce sync.Once
+	reverseProxy     *httputil.ReverseProxy
+}
+
+func (p *Proxy) getReverseProxy() *httputil.ReverseProxy {
+	p.reverseProxyOnce.Do(func() {
+		p.reverseProxy = &httputil.ReverseProxy{
+			Transport:     contextRoundTripper{},
+			BufferPool:    sharedCopyBufferPool,
+			FlushInterval: -1,
+			Rewrite: func(proxyRequest *httputil.ProxyRequest) {
+				state, _ := proxyRequest.In.Context().Value(proxyStateKey{}).(*proxyRequestState)
+				proxyRequest.Out.URL.Scheme = "http"
+				if state != nil {
+					proxyRequest.Out.URL.Host = state.upstream
+				}
+				// ReverseProxy drops query parameters it cannot parse before
+				// Rewrite runs; the proxy does not read them, so forward the
+				// query as received.
+				proxyRequest.Out.URL.RawQuery = proxyRequest.In.URL.RawQuery
+				proxyRequest.Out.Host = proxyRequest.In.Host
+				stripForwardingAuthority(proxyRequest.Out.Header)
+				if state != nil {
+					proxyRequest.Out.Header.Set(dataplane.HeaderRouteCredential, state.token)
+				}
+				observability.InjectHTTP(proxyRequest.Out.Context(), proxyRequest.Out.Header)
+			},
+			ErrorHandler: func(response http.ResponseWriter, req *http.Request, proxyErr error) {
+				if state, ok := req.Context().Value(proxyStateKey{}).(*proxyRequestState); ok && state != nil {
+					if state.metricResult != nil {
+						*state.metricResult = "upstream_error"
+					}
+					if state.requestErr != nil {
+						*state.requestErr = proxyErr
+					}
+				}
+				writeProxyError(response, http.StatusBadGateway, dataplane.ProxyErrorUpstreamUnavailable, "assigned Fastlet Proxy unavailable: "+proxyErr.Error())
+			},
+		}
+	})
+	return p.reverseProxy
 }
 
 func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -36,7 +132,9 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	metricResult := "success"
 	var requestErr error
 	defer func() {
-		span.SetAttributes(attribute.String("fast_sandbox.proxy_result", metricResult))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("fast_sandbox.proxy_result", metricResult))
+		}
 		observability.End(span, requestErr)
 		observeSandboxProxy(metricResult, started)
 	}()
@@ -84,10 +182,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeResolveError(writer, err)
 		return
 	}
-	request = request.WithContext(observability.WithIdentity(request.Context(), observability.Identity{
-		Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
-		AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
-	}))
+	if span.IsRecording() {
+		request = request.WithContext(observability.WithIdentity(request.Context(), observability.Identity{
+			Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
+			AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
+		}))
+	}
 	if componentName == "" {
 		claims, err = p.Verifier.Verify(token)
 		if err != nil {
@@ -107,10 +207,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			writeResolveError(writer, err)
 			return
 		}
-		request = request.WithContext(observability.WithIdentity(request.Context(), observability.Identity{
-			Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
-			AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
-		}))
+		if span.IsRecording() {
+			request = request.WithContext(observability.WithIdentity(request.Context(), observability.Identity{
+				Namespace: route.Namespace, SandboxUID: route.SandboxUID, FastletPodUID: route.FastletPodUID,
+				AssignmentAttempt: route.AssignmentAttempt, RouteGeneration: route.RouteGeneration, TargetPort: targetPort,
+			}))
+		}
 		if !claimsMatchRoute(claims, targetPort, componentName, route) {
 			metricResult = metricResultCredentialRejected
 			requestErr = errors.New("route credential rejected")
@@ -127,27 +229,14 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if transport == nil {
 		transport = defaultTransport
 	}
-	proxy := &httputil.ReverseProxy{
-		Transport: transport, FlushInterval: -1,
-		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
-			proxyRequest.Out.URL.Scheme = "http"
-			proxyRequest.Out.URL.Host = upstream
-			// ReverseProxy drops query parameters it cannot parse before
-			// Rewrite runs; the proxy does not read them, so forward the
-			// query as received.
-			proxyRequest.Out.URL.RawQuery = proxyRequest.In.URL.RawQuery
-			proxyRequest.Out.Host = proxyRequest.In.Host
-			stripForwardingAuthority(proxyRequest.Out.Header)
-			proxyRequest.Out.Header.Set(dataplane.HeaderRouteCredential, token)
-			observability.InjectHTTP(proxyRequest.Out.Context(), proxyRequest.Out.Header)
-		},
-		ErrorHandler: func(response http.ResponseWriter, _ *http.Request, proxyErr error) {
-			metricResult = "upstream_error"
-			requestErr = proxyErr
-			writeProxyError(response, http.StatusBadGateway, dataplane.ProxyErrorUpstreamUnavailable, "assigned Fastlet Proxy unavailable: "+proxyErr.Error())
-		},
+	state := &proxyRequestState{
+		transport:    transport,
+		upstream:     upstream,
+		token:        token,
+		metricResult: &metricResult,
+		requestErr:   &requestErr,
 	}
-	proxy.ServeHTTP(writer, request)
+	p.getReverseProxy().ServeHTTP(writer, request.WithContext(context.WithValue(request.Context(), proxyStateKey{}, state)))
 }
 
 func parseSandboxTarget(path string) (sandboxUID string, port uint32, component string, err error) {

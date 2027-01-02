@@ -218,3 +218,39 @@ func TestStoreResumeBeforeApplyFencesOlderGeneration(t *testing.T) {
 	_, err = s.Apply(testRoute(2))
 	require.NoError(t, err)
 }
+
+func TestStoreBoundsDeletedTombstonesWhilePreservingActiveRoutes(t *testing.T) {
+	s := NewStore()
+	s.maxDeletedTombstones = 4
+
+	active := testRoute(1)
+	active.SandboxUID = "uid-active"
+	_, err := s.Apply(active)
+	require.NoError(t, err)
+
+	for i := range 10 {
+		uid := "uid-del-" + string(rune('a'+i))
+		route := testRoute(1)
+		route.SandboxUID = uid
+		_, err = s.Apply(route)
+		require.NoError(t, err)
+		_, err = s.Delete(uid, 1)
+		require.NoError(t, err)
+	}
+
+	s.writeMu.Lock()
+	require.LessOrEqual(t, len(s.deletedOrder), 4)
+	require.LessOrEqual(t, len(s.highWater), 5, "only active route plus bounded deleted tombstones should remain")
+	s.writeMu.Unlock()
+
+	// Recent deletions remain fenced.
+	recent := testRoute(1)
+	recent.SandboxUID = "uid-del-j"
+	_, err = s.Apply(recent)
+	require.ErrorIs(t, err, ErrRouteStale)
+
+	// Active route remains intact.
+	got, err := s.Lookup("uid-active")
+	require.NoError(t, err)
+	require.Equal(t, "uid-active", got.SandboxUID)
+}

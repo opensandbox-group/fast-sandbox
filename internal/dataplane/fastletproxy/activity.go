@@ -38,6 +38,37 @@ func newActivityHub() *activityHub {
 	}
 }
 
+func (h *activityHub) recordEntry(entry *routeEntry) {
+	if h == nil || entry == nil || entry.route.SandboxUID == "" || h.watcherCount.Load() == 0 {
+		return
+	}
+	now := h.now()
+	nowNano := now.UnixNano()
+	last := entry.lastActivityNano.Load()
+	if last != 0 && h.coalesce > 0 && nowNano-last < h.coalesce.Nanoseconds() {
+		return
+	}
+	if !entry.lastActivityNano.CompareAndSwap(last, nowNano) {
+		return
+	}
+	h.emit(ActivityEvent{
+		SandboxUID:        entry.route.SandboxUID,
+		TimestampUnixNano: nowNano,
+	})
+}
+
+func (h *activityHub) emit(event ActivityEvent) {
+	h.mu.Lock()
+	for _, ch := range h.watchers {
+		select {
+		case ch <- event:
+		default:
+			// Never block the data plane on a slow subscriber.
+		}
+	}
+	h.mu.Unlock()
+}
+
 func (h *activityHub) record(sandboxUID string) {
 	if h == nil || sandboxUID == "" || h.watcherCount.Load() == 0 {
 		return
@@ -101,7 +132,18 @@ func (s *Store) RecordActivity(sandboxUID string) {
 	if s == nil {
 		return
 	}
+	if entry, ok := s.loadEntryPtr(sandboxUID); ok {
+		s.activity.recordEntry(entry)
+		return
+	}
 	s.activity.record(sandboxUID)
+}
+
+func (s *Store) recordActivityEntry(entry *routeEntry) {
+	if s == nil || entry == nil {
+		return
+	}
+	s.activity.recordEntry(entry)
 }
 
 // SubscribeActivity registers a watcher for coalesced inbound request activity.

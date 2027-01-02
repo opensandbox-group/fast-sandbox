@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -104,10 +105,84 @@ func (i *Issuer) Issue(claims Claims) (string, Claims, error) {
 	return signed + "." + base64.RawURLEncoding.EncodeToString(signature), claims, nil
 }
 
+const (
+	verifiedCacheShards      = 64
+	verifiedCacheMaxPerShard = 256
+)
+
+type verifiedTokenShard struct {
+	mu      sync.RWMutex
+	entries map[string]Claims
+	ring    [verifiedCacheMaxPerShard]string
+	next    int
+}
+
+type verifiedTokenCache struct {
+	shards [verifiedCacheShards]verifiedTokenShard
+}
+
+func newVerifiedTokenCache() *verifiedTokenCache {
+	c := &verifiedTokenCache{}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[string]Claims, 16)
+	}
+	return c
+}
+
+func (c *verifiedTokenCache) shardFor(token string) *verifiedTokenShard {
+	// Hash the signature suffix (highest entropy; tokens share a common prefix).
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	start := 0
+	if len(token) > 32 {
+		start = len(token) - 32
+	}
+	h := fnvOffset64
+	for i := start; i < len(token); i++ {
+		h ^= uint64(token[i])
+		h *= fnvPrime64
+	}
+	return &c.shards[h&(verifiedCacheShards-1)]
+}
+
+func (c *verifiedTokenCache) get(token string) (Claims, bool) {
+	if c == nil {
+		return Claims{}, false
+	}
+	shard := c.shardFor(token)
+	shard.mu.RLock()
+	claims, ok := shard.entries[token]
+	shard.mu.RUnlock()
+	return claims, ok
+}
+
+func (c *verifiedTokenCache) put(token string, claims Claims) {
+	if c == nil {
+		return
+	}
+	shard := c.shardFor(token)
+	shard.mu.Lock()
+	if _, exists := shard.entries[token]; !exists {
+		if evicted := shard.ring[shard.next]; evicted != "" {
+			delete(shard.entries, evicted)
+		}
+		shard.ring[shard.next] = token
+		shard.next++
+		if shard.next == len(shard.ring) {
+			shard.next = 0
+		}
+		shard.entries[token] = claims
+	}
+	shard.mu.Unlock()
+}
+
 type Verifier struct {
 	publicKeys []ed25519.PublicKey
 	now        func() time.Time
 	leeway     time.Duration
+	cache      *verifiedTokenCache
 }
 
 func NewVerifier(publicKey ed25519.PublicKey, now func() time.Time) (*Verifier, error) {
@@ -132,7 +207,7 @@ func NewVerifierSet(publicKeys []ed25519.PublicKey, now func() time.Time) (*Veri
 	if now == nil {
 		now = time.Now
 	}
-	return &Verifier{publicKeys: keys, now: now}, nil
+	return &Verifier{publicKeys: keys, now: now, cache: newVerifiedTokenCache()}, nil
 }
 
 func (v *Verifier) WithLeeway(leeway time.Duration) *Verifier {
@@ -147,6 +222,12 @@ func (v *Verifier) WithLeeway(leeway time.Duration) *Verifier {
 func (v *Verifier) Verify(token string) (Claims, error) {
 	if v == nil {
 		return Claims{}, fmt.Errorf("%w: verifier is not configured", ErrInvalidCredential)
+	}
+	if cached, ok := v.cache.get(token); ok {
+		if !v.now().Add(-v.leeway).Before(time.Unix(cached.ExpiresAt, 0)) {
+			return Claims{}, ErrExpiredCredential
+		}
+		return cached, nil
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != tokenVersion {
@@ -167,6 +248,7 @@ func (v *Verifier) Verify(token string) (Claims, error) {
 	if !v.now().Add(-v.leeway).Before(time.Unix(claims.ExpiresAt, 0)) {
 		return Claims{}, ErrExpiredCredential
 	}
+	v.cache.put(token, claims)
 	return claims, nil
 }
 

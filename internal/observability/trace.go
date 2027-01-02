@@ -108,8 +108,7 @@ func start(ctx context.Context, name string, kind trace.SpanKind, attributes ...
 		return ctx, span                             //nolint:spancheck // keep unsampled SpanContext on ctx for outbound InjectHTTP
 	}
 	if identity, ok := ctx.Value(identityContextKey{}).(Identity); ok {
-		identityAttributes, _ := identityFields(identity)
-		attributes = append(attributes, identityAttributes...)
+		attributes = append(attributes, identityAttributes(identity)...)
 	}
 	ctx, span := otel.Tracer(instrumentationName).Start(ctx, name, //nolint:spancheck // start helpers return the span; callers end it via observability.End
 		trace.WithSpanKind(kind),
@@ -152,15 +151,15 @@ func WithIdentity(ctx context.Context, identity Identity) context.Context {
 	if hasExisting {
 		identity = mergeIdentity(existing, identity)
 	}
-	attributes, _ := identityFields(identity)
-	if len(attributes) > 0 {
-		trace.SpanFromContext(ctx).SetAttributes(attributes...)
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		if attributes := identityAttributes(identity); len(attributes) > 0 {
+			span.SetAttributes(attributes...)
+		}
 	}
 	ctx = context.WithValue(ctx, identityContextKey{}, identity)
 	// Append only newly added or changed fields to klog so nested WithIdentity
 	// calls across RPC, manager, and runtime layers do not emit duplicate keys.
-	_, values := identityFields(diffIdentity(existing, identity))
-	if len(values) > 0 {
+	if values := identityLogValues(diffIdentity(existing, identity)); len(values) > 0 {
 		ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues(values...))
 	}
 	return ctx
@@ -229,36 +228,68 @@ func StartHTTPServer(request *http.Request, component string) (*http.Request, tr
 	return request.WithContext(ctx), span
 }
 
-func identityFields(identity Identity) ([]attribute.KeyValue, []any) {
+func identityAttributes(identity Identity) []attribute.KeyValue {
 	attributes := make([]attribute.KeyValue, 0, 9)
-	values := make([]any, 0, 18)
-	addString := func(key string, value string) {
-		if value == "" {
-			return
-		}
-		attributes = append(attributes, attribute.String("fast_sandbox."+key, value))
-		values = append(values, key, value)
+	if identity.RequestID != "" {
+		attributes = append(attributes, attribute.String("fast_sandbox.request_id", identity.RequestID))
 	}
-	addInt64 := func(key string, value int64) {
-		if value <= 0 {
-			return
-		}
-		attributes = append(attributes, attribute.Int64("fast_sandbox."+key, value))
-		values = append(values, key, value)
+	if identity.Namespace != "" {
+		attributes = append(attributes, attribute.String("fast_sandbox.namespace", identity.Namespace))
 	}
-	addString("request_id", identity.RequestID)
-	addString("namespace", identity.Namespace)
-	addString("sandbox_name", identity.SandboxName)
-	addString("sandbox_uid", identity.SandboxUID)
-	addString("fastlet_pod_uid", identity.FastletPodUID)
-	addInt64("instance_generation", identity.InstanceGeneration)
-	addInt64("assignment_attempt", identity.AssignmentAttempt)
-	addInt64("route_generation", identity.RouteGeneration)
+	if identity.SandboxName != "" {
+		attributes = append(attributes, attribute.String("fast_sandbox.sandbox_name", identity.SandboxName))
+	}
+	if identity.SandboxUID != "" {
+		attributes = append(attributes, attribute.String("fast_sandbox.sandbox_uid", identity.SandboxUID))
+	}
+	if identity.FastletPodUID != "" {
+		attributes = append(attributes, attribute.String("fast_sandbox.fastlet_pod_uid", identity.FastletPodUID))
+	}
+	if identity.InstanceGeneration > 0 {
+		attributes = append(attributes, attribute.Int64("fast_sandbox.instance_generation", identity.InstanceGeneration))
+	}
+	if identity.AssignmentAttempt > 0 {
+		attributes = append(attributes, attribute.Int64("fast_sandbox.assignment_attempt", identity.AssignmentAttempt))
+	}
+	if identity.RouteGeneration > 0 {
+		attributes = append(attributes, attribute.Int64("fast_sandbox.route_generation", identity.RouteGeneration))
+	}
 	if identity.TargetPort > 0 {
 		attributes = append(attributes, attribute.Int64("fast_sandbox.target_port", int64(identity.TargetPort)))
+	}
+	return attributes
+}
+
+func identityLogValues(identity Identity) []any {
+	values := make([]any, 0, 18)
+	if identity.RequestID != "" {
+		values = append(values, "request_id", identity.RequestID)
+	}
+	if identity.Namespace != "" {
+		values = append(values, "namespace", identity.Namespace)
+	}
+	if identity.SandboxName != "" {
+		values = append(values, "sandbox_name", identity.SandboxName)
+	}
+	if identity.SandboxUID != "" {
+		values = append(values, "sandbox_uid", identity.SandboxUID)
+	}
+	if identity.FastletPodUID != "" {
+		values = append(values, "fastlet_pod_uid", identity.FastletPodUID)
+	}
+	if identity.InstanceGeneration > 0 {
+		values = append(values, "instance_generation", identity.InstanceGeneration)
+	}
+	if identity.AssignmentAttempt > 0 {
+		values = append(values, "assignment_attempt", identity.AssignmentAttempt)
+	}
+	if identity.RouteGeneration > 0 {
+		values = append(values, "route_generation", identity.RouteGeneration)
+	}
+	if identity.TargetPort > 0 {
 		values = append(values, "target_port", identity.TargetPort)
 	}
-	return attributes, values
+	return values
 }
 
 func mergeIdentity(existing, update Identity) Identity {

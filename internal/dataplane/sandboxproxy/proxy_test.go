@@ -43,6 +43,11 @@ func (r *fakeResolver) ResolveFresh(context.Context, string) (Route, error) {
 	return r.fresh, nil
 }
 
+func TestDefaultTransportPoolSizing(t *testing.T) {
+	require.GreaterOrEqual(t, defaultTransport.MaxIdleConns, 4096)
+	require.GreaterOrEqual(t, defaultTransport.MaxIdleConnsPerHost, 64)
+}
+
 func TestSandboxProxyFallsBackOnStaleWatchAndForwardsToAssignedFastlet(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		require.Equal(t, "/health", request.URL.Path)
